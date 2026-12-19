@@ -107,6 +107,7 @@ void display_info(void)
 	field("stream", DIAG "stream");
 	field("planes", DIAG "planes");
 	field("bandwidth", DIAG "bandwidth");
+	field("idle", DIAG "idle");
 	field("cadence", DIAG "cadence");
 	field("consoles", "/sys/class/tty/console/active");
 	field("VT", "/sys/class/tty/tty0/active");

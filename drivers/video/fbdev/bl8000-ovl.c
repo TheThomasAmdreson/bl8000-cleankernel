@@ -9,6 +9,7 @@
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/iopoll.h>
+#include <linux/ioport.h>
 #include <linux/irqflags.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
@@ -72,6 +73,10 @@ struct bl8000_route {
 struct bl8000_compositor {
 	struct clk **gates;
 	struct regmap *mmsys;
+	void __iomem *infra;
+	int infra_error;
+	bool idle_120;
+	bool first_frame;
 	void __iomem *main;
 	void __iomem *aux;
 	void __iomem *rdma;
@@ -359,6 +364,7 @@ void bl8000_scanout_first_frame(void)
 	int i;
 
 	mutex_lock(&plane_lock);
+	c->first_frame = true;
 	if (c->pending) {
 		c->pending = false;
 		for (i = 0; i < 2; i++) {
@@ -531,6 +537,231 @@ out:
 }
 static struct kobj_attribute planes_attr = __ATTR_RO(planes);
 
+/*
+ * Read-only evidence for a fixed 120 Hz scanout. The clock callback in
+ * Image +753988 uses MMSYS and a separate INFRACFG_AO_MEM resource.
+ * Reserve just the two words used there, not the shared 4 KiB bank.
+ */
+#define IDLE_INFRA_BASE		0x10002000
+#define IDLE_INFRA_OFFSET	0x178
+#define IDLE_INFRA_ADDR		(IDLE_INFRA_BASE + IDLE_INFRA_OFFSET)
+#define IDLE_INFRA_BYTES	8
+#define IDLE_GOLDEN_COUNT	12
+
+static int __init idle_map_infra(struct bl8000_compositor *c)
+{
+	struct device_node *np;
+	struct resource res;
+	bool valid;
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,infracfg_ao_mem");
+	valid = np && of_device_is_available(np) &&
+		!of_address_to_resource(np, 0, &res) &&
+		res.start == IDLE_INFRA_BASE && resource_size(&res) == SZ_4K;
+	of_node_put(np);
+	if (!valid)
+		return -ENODEV;
+	if (!request_mem_region(IDLE_INFRA_ADDR, IDLE_INFRA_BYTES,
+				"bl8000-idle-observer"))
+		return -EBUSY;
+	c->infra = ioremap(IDLE_INFRA_ADDR, IDLE_INFRA_BYTES);
+	if (!c->infra) {
+		release_mem_region(IDLE_INFRA_ADDR, IDLE_INFRA_BYTES);
+		return -ENOMEM;
+	}
+	return 0;
+}
+
+/* CLK/PG gates are rechecked by read_route() before every MMIO sample. */
+static bool idle_ready(struct bl8000_compositor *c)
+{
+	if (!c->idle_120 || keep_overlay || !c->first_frame || !c->sampled ||
+	    !c->moving || c->error || c->pending || !c->gates ||
+	    IS_ERR_OR_NULL(c->mmsys) || IS_ERR_OR_NULL(c->rdma) ||
+	    IS_ERR_OR_NULL(c->main) || IS_ERR_OR_NULL(c->aux) ||
+	    (c->slots != BIT(0) && c->slots != BIT(2)))
+		return false;
+	if (c->layers == 2)
+		return c->retired && c->written;
+	return c->layers == 1 && !c->retired && !c->written;
+}
+
+static int idle_check_route(struct bl8000_compositor *c)
+{
+	struct bl8000_route r;
+	int ret = read_route(c, &r);
+
+	if (ret)
+		return ret;
+	if (known_layers(&r, c->base) != 1 ||
+	    main_slot(&r, c->base) != c->slots)
+		return -ESTALE;
+	/* Normalise only the one verified change made at first frame. */
+	if (c->retired)
+		r.aux.src = c->boot.aux.src;
+	return same_route(c, &r) ? 0 : -ESTALE;
+}
+
+/* LK +be90..+c17c. Image +723400..+72368c, +72697c..+726b5c.
+ * These are comparison vectors, never programming tables.
+ */
+static const u16 idle_offsets[IDLE_GOLDEN_COUNT] = {
+	0x030, 0x034, 0x03c, 0x040, 0x0a8, 0x0ac,
+	0x0b0, 0x0d0, 0x0d4, 0x0d8, 0x0dc, 0x0e8,
+};
+
+static const u32 idle_lk60[IDLE_GOLDEN_COUNT] = {
+	0x83cb03a6, 0x83a6035b, 0x00000100, 0x88c00000,
+	0x08bf0416, 0x03a703a6, 0x00000000, 0x0460043b,
+	0x043b03f0, 0x03f003f0, 0x043b043b, 0x01c0019a,
+};
+
+static const u32 idle_image120[IDLE_GOLDEN_COUNT] = {
+	0x8797074c, 0x874c06b7, 0x00000100, 0x08c00000,
+	0x08bf082d, 0x074d074c, 0x00000000, 0x08c20877,
+	0x087707e2, 0x07e207e2, 0x08770877, 0x03810336,
+};
+
+struct bl8000_idle_regs {
+	u32 f4, f8, infra178, infra17c;
+	u32 values[IDLE_GOLDEN_COUNT];
+	u32 line, option, fifo_min, irq, main_irq, aux_irq, y0, y1;
+	int infra_error;
+};
+
+static const char *idle_golden(const struct bl8000_idle_regs *s)
+{
+	if (s->option & BIT(29)) {
+		if (!memcmp(s->values, idle_lk60, sizeof(idle_lk60)))
+			return "lk60";
+		if (s->line == 2214 &&
+		    !memcmp(s->values, idle_image120, sizeof(idle_image120)))
+			return "image120";
+	}
+	return "mixed";
+}
+
+static int idle_snapshot(struct bl8000_compositor *c,
+			 struct bl8000_idle_regs *s)
+{
+	unsigned int i;
+	int ret;
+
+	lockdep_assert_held(&plane_lock);
+	if (!idle_ready(c))
+		return -ENOLINK;
+	ret = idle_check_route(c);
+	if (ret)
+		return ret;
+	/* A short progress check only. The much longer frame-rate estimate
+	 * stays with the separate cadence attribute, not every log sample.
+	 */
+	s->y0 = readl(c->rdma + RDMA_OUT_Y);
+	if (s->y0 > BL_HEIGHT)
+		return -EIO;
+	ret = readl_poll_timeout(c->rdma + RDMA_OUT_Y, s->y1,
+				 s->y1 < BL_HEIGHT && s->y1 != s->y0, 80, 2000);
+	if (ret)
+		return ret;
+	ret = idle_check_route(c);
+	if (ret)
+		return ret;
+	ret = regmap_read(c->mmsys, 0xf4, &s->f4);
+	if (!ret)
+		ret = regmap_read(c->mmsys, 0xf8, &s->f8);
+	if (ret)
+		return ret;
+	if (s->f4 == U32_MAX || s->f8 == U32_MAX)
+		return -EIO;
+	for (i = 0; i < ARRAY_SIZE(idle_offsets); i++) {
+		s->values[i] = readl(c->rdma + idle_offsets[i]);
+		if (s->values[i] == U32_MAX)
+			return -EIO;
+	}
+	s->line = readl(c->rdma + 0x1c);
+	s->option = readl(c->rdma + 0x1a8);
+	s->fifo_min = readl(c->rdma + 0x44);
+	s->irq = readl(c->rdma + RDMA_IRQ);
+	s->main_irq = readl(c->main + OVL_IRQ);
+	s->aux_irq = readl(c->aux + OVL_IRQ);
+	if (s->line == U32_MAX || s->option == U32_MAX ||
+	    s->fifo_min == U32_MAX ||
+	    s->irq == U32_MAX || s->main_irq == U32_MAX ||
+	    s->aux_irq == U32_MAX)
+		return -EIO;
+	s->infra_error = c->infra_error;
+	if (!s->infra_error && IS_ERR_OR_NULL(c->infra))
+		s->infra_error = -ENODEV;
+	if (!s->infra_error) {
+		s->infra178 = readl(c->infra);
+		s->infra17c = readl(c->infra + 4);
+		if (s->infra178 == U32_MAX || s->infra17c == U32_MAX)
+			s->infra_error = -EIO;
+	}
+	return idle_check_route(c);
+}
+
+static ssize_t idle_show(struct kobject *kobj, struct kobj_attribute *attr,
+			 char *buf)
+{
+	struct bl8000_idle_regs s = { };
+	const char *infra = "unavailable";
+	const u32 *r = s.values;
+	char raw[24] = "-";
+	bool mm;
+	ssize_t n;
+	int ret;
+
+	(void)kobj;
+	(void)attr;
+	mutex_lock(&plane_lock);
+	ret = idle_snapshot(&comp, &s);
+	mutex_unlock(&plane_lock);
+	if (ret)
+		return scnprintf(buf, PAGE_SIZE,
+				 "eligible=0 sample=none err=%d sodi=unknown infra=unavailable golden=unavailable\n",
+				 ret);
+
+	mm = (s.f4 & 0x3300) == 0x1100 && (s.f8 & 0x54a603) == 0x40002;
+	if (!s.infra_error) {
+		infra = (s.infra178 & 0xc) || (s.infra17c & 0x3000) ?
+			"different" : "match";
+		scnprintf(raw, sizeof(raw), "%x,%x", s.infra178, s.infra17c);
+	}
+	n = scnprintf(buf, PAGE_SIZE,
+		      "eligible=1 sample=%s err=0 hz=120 y=%u,%u sodi=%s mm_f4_f8=%x,%x infra=%s infra_err=%d infra_178_17c=%s ",
+		      s.infra_error ? "partial" : "ok", s.y0, s.y1,
+		      mm ? "match" : "different", s.f4, s.f8,
+		      infra, s.infra_error, raw);
+	n += scnprintf(buf + n, PAGE_SIZE - n,
+		       "golden=%s gmc=%x,%x,%x fifo=%x low=%x threshold=%x,%x b0=%x dvfs=%x,%x,%x,%x e8=%x line=%x option=%x irq=%x,%x,%x\n",
+		       idle_golden(&s), r[0], r[1], r[2], r[3], s.fifo_min,
+		       r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11],
+		       s.line, s.option, s.irq, s.main_irq, s.aux_irq);
+	return n;
+}
+static struct kobj_attribute idle_attr = __ATTR_RO(idle);
+
+static void __init idle_register(struct bl8000_compositor *c,
+				 struct kobject *dir,
+				 const struct bl8000_video *video,
+				 const struct bl8000_panel_mode *v)
+{
+	c->idle_120 = !keep_overlay && video->confirmed && !c->error &&
+		      c->sampled && c->moving && v && v->hz == 120 &&
+		      v->vfp == 40 && v->vsa == 2 && v->vbp == 38 &&
+		      v->hactive == BL_WIDTH && v->vactive == BL_HEIGHT;
+	c->infra_error = c->idle_120 ? idle_map_infra(c) : -ENODEV;
+	if (!sysfs_create_file(dir, &idle_attr.attr))
+		return;
+	if (c->infra) {
+		iounmap(c->infra);
+		c->infra = NULL;
+		release_mem_region(IDLE_INFRA_ADDR, IDLE_INFRA_BYTES);
+	}
+	pr_warn("BL8000: idle diagnostics unavailable\n");
+}
+
 static struct regmap *__init mmsys_regmap(void)
 {
 	struct device_node *np;
@@ -649,6 +880,7 @@ void __init bl8000_scanout_init(struct kobject *dir,
 	if (sysfs_create_file(dir, &cadence_attr.attr))
 		pr_warn("BL8000: scan diagnostics unavailable\n");
 	bl8000_bandwidth_init(dir, v, c->layers);
+	idle_register(c, dir, video, v);
 	pr_info("BL8000: layers=%u slots=%x stage=%s error=%d\n",
 		c->layers, c->slots, c->step, c->error);
 }

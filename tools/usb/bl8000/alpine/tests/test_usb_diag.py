@@ -31,6 +31,9 @@ def c_function(text, signature):
 
 
 charge = c_function(power, "static ssize_t chg_state_show(")
+cable = c_function(power, "static ssize_t cable_state_show(")
+assert "__ATTR_RO_MODE(cable_state, 0400)" in power
+assert "mt6360_pmu_reg_" not in cable
 assert "__ATTR_RO_MODE(chg_state, 0400)" in power
 assert "__ATTR_RO_MODE(link_state, 0400)" in link
 assert charge.count("mt6360_pmu_reg_read(") == 1
@@ -62,7 +65,13 @@ struct device_attribute;
 #define spin_lock_init(p) assert(!pthread_mutex_init(p, NULL))
 #define spin_lock(p) mutex_lock(p)
 #define spin_unlock(p) mutex_unlock(p)
-struct mt6360_bc12 { pthread_mutex_t lock; bool removing; void *pmu; };
+#define READ_ONCE(v) (v)
+struct mt6360_bc12 {
+    pthread_mutex_t lock;
+    bool removing, attach, online;
+    int type, detected;
+    void *pmu;
+};
 static int raw_value, transfers;
 static int mt6360_pmu_reg_read(void *pmu, int reg)
 {
@@ -72,7 +81,7 @@ static int mt6360_pmu_reg_read(void *pmu, int reg)
     ++transfers;
     return raw_value;
 }
-""" + section(power, "#define MT6360_CHG_STATUS", "#define MT6360_CHRDET_STATUS") + charge + r"""
+""" + section(power, "#define MT6360_CHG_STATUS", "#define MT6360_CHRDET_STATUS") + charge + cable + r"""
 enum usb_role { USB_ROLE_NONE, USB_ROLE_HOST, USB_ROLE_DEVICE };
 """ + section(header, "struct ssusb_link_snapshot {", "\n\n/**") + r"""
 struct ssusb_mtk {
@@ -170,7 +179,17 @@ int main(void)
     }
     raw_value = -EIO;
     assert(chg_state_show(&dev, NULL, buf) == -EIO && transfers == 257);
+    bc.attach = bc.online = true;
+    bc.detected = 1;
+    bc.type = 2;
+    assert(cable_state_show(&dev, NULL, buf) > 0);
+    assert(!strcmp(buf, "attach=1 online=1 detected=1 type=2\n"));
+    bc.detected = -EIO;
+    snprintf(expected, sizeof(expected), "attach=1 online=1 detected=%d type=2\n", -EIO);
+    assert(cable_state_show(&dev, NULL, buf) > 0);
+    assert(!strcmp(buf, expected) && transfers == 257);
     bc.removing = true;
+    assert(cable_state_show(&dev, NULL, buf) == -ENODEV && transfers == 257);
     assert(chg_state_show(&dev, NULL, buf) == -ENODEV && transfers == 257);
     assert(!pthread_mutex_destroy(&bc.lock));
 
@@ -200,7 +219,7 @@ int main(void)
     assert(!pthread_join(reader, NULL));
     assert(reports == 2505 && controller.snapshot.transitions == 2505);
     assert(!pthread_mutex_destroy(&controller.snapshot_lock));
-    puts("MT6360 256 codes, refusal/error and MTU3 snapshot/notification fixtures passed.");
+    puts("MT6360 256 codes, cached cable state, refusal/error and MTU3 snapshot/notification fixtures passed.");
     return 0;
 }
 """
