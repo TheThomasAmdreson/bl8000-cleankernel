@@ -200,7 +200,7 @@ static unsigned int main_slot(const struct bl8000_route *r, u32 base)
 	if ((slot != 0 && slot != 2) || !(p->en & 1) ||
 	    (p->src & 0xf) != 1 || (p->ext & 7) ||
 	    (p->path & BIT(4)) || !(p->dma & 1) ||
-	    p->size != LK_SIZE || p->offset || p->pitch_hi ||
+	    p->size != LK_SIZE || p->offset || p->pitch_hi != BIT(20) ||
 	    (p->pitch & 0xffff) != BL_PITCH)
 		return 0;
 	if ((a->ext & 7) || ((a->src & 0xf) &&
@@ -218,7 +218,8 @@ static bool linear_plane(const struct bl8000_plane *p, bool aux)
 	       !!(p->path & BIT(2)) == aux &&
 	       p->src == BIT(layer) && !(p->ext & 7) &&
 	       p->cfg == LK_BGRA && p->size == LK_SIZE && !p->offset &&
-	       !p->pitch_hi && p->pitch == (aux ? BL_WIDTH * 4 : BL_PITCH) &&
+	       p->pitch_hi == BIT(20) &&
+	       p->pitch == (aux ? BL_WIDTH * 4 : BL_PITCH) &&
 	       !p->clip && p->dma == 1;
 }
 

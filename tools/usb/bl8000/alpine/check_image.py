@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Read-only, offline checks for the BL8000 0.4.1 boot profiles."""
+"""Read-only, offline checks for the BL8000 0.4.1.1 boot profiles."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -65,7 +65,7 @@ def verify(image, mode, config=None, image_raw=None, phone=None, keep_overlay=Fa
     raw = pack.gunzip(kernel)
     pack.require(raw[56:60] == b"ARM\x64" and
                  struct.unpack_from("<Q", raw, 8)[0] == 0x80000, "arm64 header")
-    pack.require(b"Linux version 4.19.191-bl8000-0.4.1 " in raw and b"r383902)" in raw,
+    pack.require(b"Linux version 4.19.191-bl8000-0.4.1.1 " in raw and b"r383902)" in raw,
                  "unexpected kernel build or compiler")
     if image_raw is not None:
         pack.require(image_raw == raw, "Image does not match the build")

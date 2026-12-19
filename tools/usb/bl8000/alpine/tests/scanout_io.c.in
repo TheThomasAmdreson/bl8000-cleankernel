@@ -127,6 +127,7 @@ static void populate_plane(u32 *bank, bool aux, u32 address)
 	bank[OVL_SRC / 4] = aux ? 2 : 1;
 	layer[OVL_CONFIG / 4] = 0x21ff;
 	layer[OVL_SIZE / 4] = 0x099c0438;
+	layer[OVL_PITCH_MSB / 4] = BIT(20);
 	layer[OVL_PITCH / 4] = aux ? 4320 : 4352;
 	layer[OVL_ADDR / 4] = address;
 	layer[OVL_DMA / 4] = 1;
@@ -239,6 +240,7 @@ static void test_rejections(void)
 		{ &aux_regs[(OVL_ADDR + 32) / 4], 0x7e5c4000 },
 		{ &main_regs[OVL_ADDR / 4], 0x7db8a000 },
 		{ &main_regs[OVL_PITCH / 4], 4320 },
+		{ &main_regs[OVL_PITCH_MSB / 4], 0 },
 		{ &aux_regs[(OVL_PITCH + 32) / 4], 4352 },
 		{ &aux_regs[(OVL_PITCH_MSB + 32) / 4], 1 },
 		{ &aux_regs[(OVL_OFFSET + 32) / 4], 1 },
