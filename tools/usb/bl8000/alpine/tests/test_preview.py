@@ -107,7 +107,14 @@ static void mock_sleep(int seconds)
     sleeps++;
 }
 void display_info(void) { assert(!preview_open); reports++; }
-int kms_cmd(bool bars) { (void)bars; abort(); }
+static enum kms_action last_action;
+static int kms_error;
+int kms_cmd(enum kms_action action)
+{
+    assert(painter_lock && !display_lock && !preview_open && !fb_open);
+    last_action = action;
+    return kms_error;
+}
 static int screen(const char *action) { (void)action; abort(); }
 static int get_level(void) { abort(); }
 static int set_level(int n) { (void)n; abort(); }
@@ -134,7 +141,19 @@ int main(void)
     assert(display_cmd(3, args) == 1 && calls == 2);
     assert(!painter_lock && !fb_open && !preview_open && !display_lock);
     assert(sleeps == 1 && reports == 1);
-    puts("Timed pattern CLI: isolated full write, close and negative cases passed.");
+    char *test[] = { "phone", "kms", "flip", NULL };
+    assert(!display_cmd(3, test) && last_action == KMS_FLIP && !painter_lock);
+    assert(display_cmd(4, test) == 2 && !painter_lock);
+    test[2] = "unknown";
+    assert(display_cmd(3, test) == 2 && !painter_lock);
+    test[2] = "bars";
+    assert(!display_cmd(3, test) && last_action == KMS_BARS && !painter_lock);
+    assert(!display_cmd(2, test) && last_action == KMS_INFO && !painter_lock);
+    test[2] = "flip";
+    kms_error = -ETIMEDOUT;
+    assert(display_cmd(3, test) == 1 && last_action == KMS_FLIP && !painter_lock);
+    assert(!display_lock && !preview_open && !fb_open);
+    puts("Timed pattern CLI and KMS info/bars/flip lock and dispatch checks passed.");
     return 0;
 }
 '''
@@ -147,5 +166,5 @@ with tempfile.TemporaryDirectory() as tmp:
     proc = subprocess.run([exe], capture_output=True, text=True)
     if proc.returncode:
         raise RuntimeError(proc.stderr)
-    assert proc.stderr.count('See phone display.') == 3
+    assert proc.stderr.count('See phone display.') == 4
     print(proc.stdout.splitlines()[-1])

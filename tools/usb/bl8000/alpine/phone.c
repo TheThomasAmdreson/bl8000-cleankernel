@@ -225,7 +225,7 @@ int main(int argc, char **argv)
 		return request_action(cmd);
 	puts("phone status | keys | power | watchdog | authorize | hostkey");
 	puts("phone display | brightness [0..255] | pattern [bars|black|white|red|green|blue]");
-	puts("phone screen [on|off|toggle] | kms [bars]");
+	puts("phone screen [on|off|toggle] | kms [bars|flip]");
 	puts("phone storage | touch");
 	puts("phone heat | history | idle [auto|observe|compare]");
 	puts("phone poweroff | reboot | fastboot");

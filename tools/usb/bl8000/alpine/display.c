@@ -261,9 +261,16 @@ int display_cmd(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "kms") || !strcmp(argv[1], "pattern")) {
 		bool kms = !strcmp(argv[1], "kms");
+		enum kms_action action = KMS_INFO;
 
-		if (kms && argc == 3 && strcmp(argv[2], "bars"))
-			return 2;
+		if (kms && argc == 3) {
+			if (!strcmp(argv[2], "bars"))
+				action = KMS_BARS;
+			else if (!strcmp(argv[2], "flip"))
+				action = KMS_FLIP;
+			else
+				return 2;
+		}
 		/* Do not delay Power and brightness during the timed display. */
 		lock = open(RUN "preview.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
 		if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) {
@@ -272,7 +279,7 @@ int display_cmd(int argc, char **argv)
 				close(lock);
 			goto error;
 		}
-		ret = kms ? kms_cmd(argc == 3) : draw_pattern(argc == 3 ? argv[2] : "bars");
+		ret = kms ? kms_cmd(action) : draw_pattern(argc == 3 ? argv[2] : "bars");
 		close(lock);
 		if (ret)
 			goto error;

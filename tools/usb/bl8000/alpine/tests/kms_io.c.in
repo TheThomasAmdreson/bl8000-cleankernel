@@ -11,6 +11,24 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "pixels.h"
+#include <poll.h>
+#include <time.h>
+#include <sys/stat.h>
+#ifdef __linux__
+#include <sys/sysmacros.h>
+#endif
+static int mock_path(const char *path, struct stat *st);
+static int mock_fstat(int fd, struct stat *st);
+static int mock_clock(clockid_t id, struct timespec *t);
+static int mock_poll(struct pollfd *p, nfds_t n, int timeout);
+static ssize_t mock_read(int fd, void *p, size_t count);
+#define stat(path, s) mock_path((path), (s))
+#define lstat(path, s) mock_path((path), (s))
+#define fstat mock_fstat
+#define clock_gettime mock_clock
+#define poll mock_poll
+#define read mock_read
+
 
 static int mock_open(const char *path, int flags);
 static int mock_close(int fd);
@@ -139,41 +157,200 @@ static void check_bounds(void)
 	assert(!bl_atomic_check(&dev, &s));
 }
 
-static int opens, closes, start, stop, dirty, maps;
-static u32 *gem;
-static bool busy, wrong_driver, invalid_pitch, fail_dirty;
+static int opens, closes, start, stop, dirty, maps, unmaps, active;
+static uint32_t *gem, *second;
+static unsigned int allocated, registered, rmfb, destroyed, submitted, delivered;
+static uint64_t queued;
+static int64_t fake_us;
+static bool interrupted, read_again;
+enum problem {
+	GOOD, NON_CARD, OTHER_PARENT, REPLACED, BUSY, OTHER_DRIVER, WRONG_MODE,
+	NO_CAP, BAD_PITCH, SAME_HANDLE, SAME_OFFSET, SAME_FB, NO_MAP, FAIL_SET,
+	FAIL_DIRTY, FAIL_FLIP, FAIL_CLOCK, CLOCK_BACK, WRONG_CLOCK, FUTURE,
+	EXPIRED, BAD_USECS, NO_EVENT, POLL_FAILURE, TRUNCATED, BAD_LENGTH, BAD_TYPE,
+	BAD_CRTC, STALE, OUT_OF_ORDER, EXTRA, MULTIPLE, NOT_COPIED, NOT_CURRENT,
+	FAIL_STOP, FAIL_RMFB, FAIL_DESTROY, INTERRUPTS
+};
+static enum problem issue;
+static struct drm_mode_modeinfo selected_mode;
+
+static void reset_test(enum problem test)
+{
+	assert(!main_fb.kms_front && !scan_lock && opens == closes);
+	assert(!active && !queued);
+	issue = test;
+	start = stop = dirty = maps = unmaps = 0;
+	allocated = registered = rmfb = destroyed = submitted = delivered = 0;
+	interrupted = read_again = false;
+	fake_us = 63000000;
+}
+
+static int mock_path(const char *path, struct stat *st)
+{
+	*st = (struct stat){ .st_dev = 4, .st_ino = 700, .st_mode = S_IFDIR };
+	if (!strcmp(path, CARD)) {
+		st->st_mode = issue == NON_CARD ? S_IFREG : S_IFCHR;
+		st->st_rdev = makedev(226U, 0U);
+	} else if (!strcmp(path, "/sys/class/drm/card0/device")) {
+		if (issue == OTHER_PARENT)
+			st->st_ino++;
+	} else {
+		assert(!strcmp(path, "/sys/class/graphics/fb0"));
+	}
+	return 0;
+}
+
+static int mock_fstat(int fd, struct stat *st)
+{
+	assert(fd == 8);
+	mock_path(CARD, st);
+	if (issue == REPLACED)
+		st->st_ino++;
+	return 0;
+}
 
 static int mock_open(const char *path, int flags)
 {
-	assert(!strcmp(path, CARD) && (flags & O_NOFOLLOW));
+	assert((flags & O_NOFOLLOW) && (flags & O_CLOEXEC));
+	if (!strcmp(path, DISPLAY_STATUS)) {
+		assert((flags & O_ACCMODE) == O_RDONLY);
+		return 9;
+	}
+	assert(!strcmp(path, CARD) && (flags & O_NONBLOCK) && (flags & O_ACCMODE) == O_RDWR);
+	assert(issue != NON_CARD && issue != OTHER_PARENT);
 	opens++;
 	return 8;
 }
 
 static int mock_close(int fd)
 {
-	assert(fd == 8);
+	if (fd == 9)
+		return 0;
+	assert(fd == 8 && opens == closes + 1);
+	/* Last close is a safety net if the simulated driver rejects STOP. */
+	if (active) {
+		assert(issue == FAIL_STOP);
+		active = 0;
+		bl8000_display_restore();
+	}
+	queued = 0;
 	closes++;
 	return 0;
 }
 
+static int mock_clock(clockid_t id, struct timespec *t)
+{
+	assert(id == CLOCK_MONOTONIC);
+	if (issue == FAIL_CLOCK && submitted) {
+		errno = EIO;
+		return -1;
+	}
+	int64_t us = fake_us - (issue == CLOCK_BACK && submitted ? 1 : 0);
+
+	t->tv_sec = (time_t)(us / 1000000);
+	t->tv_nsec = (long)((us % 1000000) * 1000);
+	return 0;
+}
+
+static int mock_poll(struct pollfd *p, nfds_t n, int timeout)
+{
+	assert(n == 1 && p->fd == 8 && p->events == POLLIN && timeout > 0);
+	if (!queued) {
+		assert(timeout == 700);
+		if (issue == EXTRA && delivered) {
+			p->revents = POLLIN;
+			return 1;
+		}
+		fake_us += 1000LL * timeout;
+		return 0;
+	}
+	assert(timeout <= 1000);
+	if (issue == NO_EVENT) {
+		fake_us += 1000LL * timeout;
+		return 0;
+	}
+	if (issue == INTERRUPTS && submitted == 1) {
+		if (!interrupted) {
+			assert(timeout == 1000);
+			interrupted = true;
+			fake_us += 100000;
+			errno = EINTR;
+			return -1;
+		}
+		assert(timeout == (read_again ? 850 : 900));
+	}
+	fake_us += issue == EXPIRED ? 1000001 : 50000;
+	p->revents = issue == POLL_FAILURE ? POLLHUP : POLLIN;
+	return 1;
+}
+
+static ssize_t mock_read(int fd, void *p, size_t count)
+{
+	if (fd == 9)
+		return snprintf(p, count, "stage=active result=0 link=0 panel=DJ "
+				"kms_front=%d kms_copies=%u kms_error=0 preview=0\n",
+				main_fb.kms_front, main_fb.kms_copies);
+	assert(fd == 8 && queued && count >= 2 * sizeof(struct drm_event_vblank));
+	if (issue == INTERRUPTS && !read_again) {
+		read_again = true;
+		errno = EAGAIN;
+		return -1;
+	}
+	struct drm_event_vblank e = {
+		.base = { .type = DRM_EVENT_FLIP_COMPLETE, .length = sizeof(e) },
+		.user_data = queued, .crtc_id = 42, .sequence = 0,
+		.tv_sec = (uint32_t)(fake_us / 1000000),
+		.tv_usec = (uint32_t)(fake_us % 1000000),
+	};
+
+	assert(queued == COOKIE_BASE + delivered + 1);
+	queued = 0;
+	delivered++;
+	switch (issue) {
+	case BAD_LENGTH: e.base.length--; break;
+	case BAD_TYPE: e.base.type = DRM_EVENT_VBLANK; break;
+	case BAD_CRTC: e.crtc_id = 44; break;
+	case STALE: if (delivered == 2) e.user_data--; break;
+	case OUT_OF_ORDER: e.user_data++; break;
+	case WRONG_CLOCK: e.tv_sec--; break;
+	case FUTURE: e.tv_sec++; break;
+	case BAD_USECS: e.tv_usec = 1000000U; break;
+	default: break;
+	}
+	memcpy(p, &e, sizeof(e));
+	if (issue == MULTIPLE) {
+		memcpy((u8 *)p + sizeof(e), &e, sizeof(e));
+		return 2 * sizeof(e);
+	}
+	return sizeof(e) - (issue == TRUNCATED);
+}
+
 static int mock_ioctl(int fd, unsigned long op, void *arg)
 {
-	assert(fd == 8);
+	assert(fd == 8 && issue != REPLACED);
 	switch (op) {
 	case DRM_IOCTL_VERSION: {
 		struct drm_version *v = arg;
-		const char *name = wrong_driver ? "unrelated" : "bl8000-lk";
+		const char *name = issue == OTHER_DRIVER ? "unrelated" : "bl8000-lk";
 
 		assert(v->name_len > strlen(name));
 		v->name_len = strlen(name);
 		memcpy(v->name, name, strlen(name));
 		break;
 	}
+	case DRM_IOCTL_GET_CAP: {
+		struct drm_get_cap *cap = arg;
+
+		assert(cap->capability == DRM_CAP_DUMB_BUFFER ||
+		       cap->capability == DRM_CAP_TIMESTAMP_MONOTONIC ||
+		       cap->capability == DRM_CAP_CRTC_IN_VBLANK_EVENT);
+		cap->value = issue != NO_CAP || cap->capability != DRM_CAP_TIMESTAMP_MONOTONIC;
+		break;
+	}
 	case DRM_IOCTL_MODE_GETRESOURCES: {
 		struct drm_mode_card_res *res = arg;
 
-		assert(res->count_connectors == 1 && res->count_crtcs == 1);
+		assert(issue != OTHER_DRIVER && res->count_connectors == 1 && res->count_crtcs == 1);
 		*(u32 *)(uintptr_t)res->connector_id_ptr = 34;
 		*(u32 *)(uintptr_t)res->crtc_id_ptr = 42;
 		break;
@@ -190,9 +367,13 @@ static int mock_ioctl(int fd, unsigned long op, void *arg)
 			struct drm_mode_modeinfo *m = (void *)(uintptr_t)con->modes_ptr;
 
 			assert(con->count_modes == 1 && m);
-			m->clock = 339927;
-			m->hdisplay = BL_W;
-			m->vdisplay = BL_H;
+			*m = (struct drm_mode_modeinfo){
+				.clock = issue == WRONG_MODE ? 343815 : 343814,
+				.hdisplay = BL_W, .hsync_start = BL_W + 22,
+				.hsync_end = BL_W + 26, .htotal = 1128,
+				.vdisplay = BL_H, .vsync_start = BL_H + 40,
+				.vsync_end = BL_H + 42, .vtotal = 2540, .vrefresh = 120,
+			};
 		}
 		con->count_modes = 1;
 		break;
@@ -201,32 +382,41 @@ static int mock_ioctl(int fd, unsigned long op, void *arg)
 		struct drm_mode_crtc *c = arg;
 
 		assert(c->crtc_id == 42);
-		c->mode_valid = busy || main_fb.kms_front;
-		c->fb_id = c->mode_valid ? 80 : 0;
+		c->mode_valid = issue == BUSY || active;
+		c->fb_id = issue == BUSY ? 99U : (u32)active;
+		if (active)
+			c->mode = selected_mode;
+		if (issue == NOT_CURRENT && submitted && active)
+			c->fb_id = 80;
 		break;
 	}
 	case DRM_IOCTL_MODE_CREATE_DUMB: {
 		struct drm_mode_create_dumb *d = arg;
 
+		assert(issue != BUSY && issue != OTHER_DRIVER && issue != NO_CAP && issue != WRONG_MODE);
 		assert(d->width == BL_W && d->height == BL_H && d->bpp == 32);
-		d->handle = 22;
-		d->pitch = invalid_pitch ? BL_PITCH : PITCH;
+		assert(allocated < 2);
+		d->handle = issue == SAME_HANDLE ? 22 : 22 + allocated;
+		d->pitch = issue == BAD_PITCH ? BL_PITCH : PITCH;
 		d->size = DUMB_BYTES;
+		allocated++;
 		break;
 	}
 	case DRM_IOCTL_MODE_MAP_DUMB: {
 		struct drm_mode_map_dumb *m = arg;
 
-		assert(m->handle == 22);
-		m->offset = 0x100000000ULL;
+		assert(m->handle == 21 + allocated);
+		m->offset = 0x100000000ULL + (m->handle - 22U) *
+			(issue == SAME_OFFSET ? 4096U : DUMB_BYTES);
 		break;
 	}
 	case DRM_IOCTL_MODE_ADDFB2: {
 		struct drm_mode_fb_cmd2 *f = arg;
 
-		assert(f->handles[0] == 22 && f->pitches[0] == PITCH);
+		assert(f->handles[0] == 22 + registered && f->pitches[0] == PITCH);
 		assert(f->pixel_format == DRM_FORMAT_XRGB8888);
-		f->fb_id = 80;
+		f->fb_id = issue == SAME_FB ? 80 : 80 + registered;
+		registered++;
 		break;
 	}
 	case DRM_IOCTL_MODE_SETCRTC: {
@@ -234,13 +424,24 @@ static int mock_ioctl(int fd, unsigned long op, void *arg)
 
 		assert(c->crtc_id == 42);
 		if (!c->mode_valid) {
-			assert(!c->fb_id && !c->count_connectors);
-			bl8000_display_restore();
+			assert(!c->fb_id && !c->count_connectors && active);
 			stop++;
+			if (issue == FAIL_STOP) {
+				errno = EIO;
+				return -1;
+			}
+			bl8000_display_restore();
+			active = 0;
 		} else {
-			assert(c->fb_id == 80 && c->mode.clock == 339927);
+			assert(c->fb_id == 80 && c->mode.clock == 343814);
 			assert(c->count_connectors == 1 && *(u32 *)(uintptr_t)c->set_connectors_ptr == 34);
+			if (issue == FAIL_SET) {
+				errno = EIO;
+				return -1;
+			}
 			assert(!bl8000_display_present(gem, DUMB_BYTES, PITCH));
+			selected_mode = c->mode;
+			active = 80;
 			start++;
 		}
 		break;
@@ -249,12 +450,56 @@ static int mock_ioctl(int fd, unsigned long op, void *arg)
 		struct drm_mode_fb_dirty_cmd *d = arg;
 
 		dirty++;
-		assert(d->fb_id == 80 && main_fb.kms_front);
-		if (fail_dirty) {
+		assert(d->fb_id == 80 && main_fb.kms_front && registered == 1);
+		if (issue == FAIL_DIRTY) {
 			errno = EIO;
 			return -1;
 		}
 		assert(!bl8000_display_present(gem, DUMB_BYTES, PITCH));
+		break;
+	}
+	case DRM_IOCTL_MODE_PAGE_FLIP: {
+		struct drm_mode_crtc_page_flip *f = arg;
+
+		assert(active && !queued && submitted == delivered && registered == 2);
+		assert(f->crtc_id == 42 && f->fb_id == 81 - (submitted & 1));
+		assert(f->flags == DRM_MODE_PAGE_FLIP_EVENT && !f->reserved);
+		assert(f->user_data == COOKIE_BASE + submitted + 1);
+		if (issue == FAIL_FLIP) {
+			errno = EIO;
+			return -1;
+		}
+		if (issue != NOT_COPIED)
+			assert(!bl8000_display_present(f->fb_id == 80 ? gem : second,
+						      DUMB_BYTES, PITCH));
+		active = f->fb_id;
+		queued = f->user_data;
+		submitted++;
+		break;
+	}
+	case DRM_IOCTL_MODE_RMFB: {
+		u32 *id = arg;
+
+		assert(!active || (issue == FAIL_STOP && stop == 1));
+		assert(*id == 80 || *id == 81);
+		assert(!(rmfb & BIT(*id - 80)));
+		rmfb |= BIT(*id - 80);
+		if (issue == FAIL_RMFB) {
+			errno = EIO;
+			return -1;
+		}
+		break;
+	}
+	case DRM_IOCTL_MODE_DESTROY_DUMB: {
+		struct drm_mode_destroy_dumb *d = arg;
+
+		assert(d->handle == 22 || d->handle == 23);
+		assert(!(destroyed & BIT(d->handle - 22)));
+		destroyed |= BIT(d->handle - 22);
+		if (issue == FAIL_DESTROY) {
+			errno = EIO;
+			return -1;
+		}
 		break;
 	}
 	default:
@@ -265,25 +510,115 @@ static int mock_ioctl(int fd, unsigned long op, void *arg)
 
 static void *mock_mmap(void *addr, size_t n, int prot, int flags, int fd, off_t off)
 {
+	bool mirrored = off != 0x100000000LL;
+	u32 *p = mirrored ? second : gem;
+
 	assert(!addr && n == DUMB_BYTES && (prot & PROT_WRITE));
-	assert(flags == MAP_SHARED && fd == 8 && off == 0x100000000LL);
+	assert(flags == MAP_SHARED && fd == 8);
+	assert(!mirrored || off == 0x100000000LL + DUMB_BYTES);
+	if (mirrored && issue == NO_MAP) {
+		errno = ENOMEM;
+		return MAP_FAILED;
+	}
 	maps++;
-	memset(gem, 0x3c, n);
-	return gem;
+	memset(p, 0x3c, n);
+	return p;
 }
 
 static int mock_unmap(void *ptr, size_t n)
 {
-	u32 row[BL_PITCH / 4];
+	u32 row[BL_PITCH / 4], *pixels = ptr;
+	int step = issue == GOOD ? 1 : 197;
 
-	assert(ptr == gem && n == DUMB_BYTES);
-	for (int y = 0; y < (int)BL_H; y++) {
+	assert((ptr == gem || ptr == second) && n == DUMB_BYTES);
+	unmaps++;
+	for (int y = 0; y < (int)BL_H; y += step) {
 		assert(!pattern_row(row, y, "bars"));
-		assert(!memcmp(gem + y * BL_W, row, PITCH));
+		if (ptr == gem)
+			assert(!memcmp(pixels + y * BL_W, row, PITCH));
+		else
+			for (u32 x = 0; x < BL_W; ++x)
+				assert(pixels[y * BL_W + x] == row[BL_W - 1 - x]);
 	}
 	for (unsigned int i = PITCH * BL_H; i < n; i++)
-		assert(((u8 *)gem)[i] == 0x3c);
+		assert(((u8 *)ptr)[i] == 0x3c);
 	return 0;
+}
+
+static void test_nominal_modes(void)
+{
+	const uint32_t rates[] = {120, 90, 60};
+	const uint16_t porches[] = {40, 889, 2584};
+
+	for (unsigned int i = 0; i < 3; i++) {
+		struct drm_mode_modeinfo m = {
+			.hdisplay = BL_W, .hsync_start = BL_W + 22,
+			.hsync_end = BL_W + 26, .htotal = 1128,
+			.vdisplay = BL_H, .vsync_start = BL_H + porches[i],
+			.vsync_end = BL_H + porches[i] + 2, .vtotal = BL_H + porches[i] + 40,
+			.vrefresh = rates[i], .clock = 339927,
+		};
+
+		assert(known_mode(&m));
+		m.clock = (1128U * m.vtotal * rates[i] + 500U) / 1000U;
+		assert(known_mode(&m));
+		m.clock = 341644;
+		m.htotal = 1120;
+		m.hsync_start -= 4;
+		m.hsync_end -= 4;
+		assert(known_mode(&m));
+		m.vsync_end++;
+		assert(!known_mode(&m));
+		m.vsync_end--;
+		m.flags = DRM_MODE_FLAG_INTERLACE;
+		assert(!known_mode(&m));
+	}
+}
+
+static void test_flip(void)
+{
+	const struct { enum problem what; int result; } checks[] = {
+		{GOOD, 0}, {NON_CARD, -ENODEV}, {OTHER_PARENT, -ENODEV},
+		{REPLACED, -ENODEV}, {BUSY, -EBUSY}, {OTHER_DRIVER, -ENODEV},
+		{WRONG_MODE, -ENOLINK}, {NO_CAP, -EOPNOTSUPP}, {BAD_PITCH, -EPROTO},
+		{SAME_HANDLE, -EPROTO}, {SAME_OFFSET, -EPROTO}, {SAME_FB, -EPROTO},
+		{NO_MAP, -ENOMEM}, {FAIL_SET, -EIO}, {FAIL_FLIP, -EIO},
+		{FAIL_CLOCK, -EIO}, {CLOCK_BACK, -EIO}, {WRONG_CLOCK, -EPROTO},
+		{FUTURE, -EPROTO}, {EXPIRED, -ETIMEDOUT}, {BAD_USECS, -EPROTO},
+		{NO_EVENT, -ETIMEDOUT}, {POLL_FAILURE, -EIO}, {TRUNCATED, -EPROTO},
+		{BAD_LENGTH, -EPROTO}, {BAD_TYPE, -EPROTO}, {BAD_CRTC, -EPROTO},
+		{STALE, -EPROTO}, {OUT_OF_ORDER, -EPROTO}, {EXTRA, -EPROTO},
+		{MULTIPLE, -EPROTO}, {NOT_COPIED, -EIO}, {NOT_CURRENT, -EIO},
+		{FAIL_STOP, -EIO}, {FAIL_RMFB, -EIO}, {FAIL_DESTROY, -EIO}, {INTERRUPTS, 0},
+	};
+
+	for (unsigned int i = 0; i < sizeof(checks) / sizeof(*checks); i++) {
+		u32 before = main_fb.kms_copies;
+
+		reset_test(checks[i].what);
+		int result = kms_cmd(KMS_FLIP);
+
+		if (result != checks[i].result)
+			fprintf(stderr, "case %u: got %d expected %d\n", i, result, checks[i].result);
+		assert(result == checks[i].result);
+		assert(!dirty && !queued && !active && opens == closes && maps == unmaps);
+		assert(!main_fb.kms_front && !scan_lock && start == stop);
+		assert(rmfb == (registered == 2 && issue != SAME_FB ? 3U : !!registered));
+		assert(destroyed == (allocated == 2 && issue != SAME_HANDLE ? 3U : !!allocated));
+		if (!result) {
+			assert(submitted == 4 && delivered == 4 && start == 1 && stop == 1);
+			assert(main_fb.kms_copies == before + 5);
+			assert(fake_us == 63000000LL + 5 * 700000 + 4 * 50000 +
+			       (issue == INTERRUPTS ? 150000 : 0));
+		}
+		if (issue == STALE)
+			assert(delivered == 2 && submitted == 2);
+		if (issue == NO_EVENT)
+			assert(submitted == 1 && !delivered && fake_us == 64700000);
+		if (issue == INTERRUPTS)
+			assert(interrupted && read_again);
+	}
+	puts("Four ordered KMS flips, timestamps, deadlines, malformed events and cleanup passed.");
 }
 
 int main(void)
@@ -295,6 +630,8 @@ int main(void)
 
 	check_bounds();
 	gem = malloc(DUMB_BYTES);
+	second = malloc(DUMB_BYTES);
+	assert(second);
 	assert(gem && vram && info.screen_buffer);
 	main_fb.vram = vram;
 	main_fb.staging = malloc(BL_BYTES);
@@ -342,19 +679,22 @@ int main(void)
 	vram[2 * BL_FRAME + BL_BYTES - 1] ^= 0x04;
 	assert(!bl8000_preview_release(NULL, &b));
 	assert(main_fb.preview_match == 1);
-	assert(!kms_cmd(false) && !maps);
-	busy = true;
-	assert(kms_cmd(true) == -EBUSY && !maps);
-	busy = false;
-	wrong_driver = true;
-	assert(kms_cmd(true) == -ENODEV && !maps);
-	wrong_driver = false;
-	invalid_pitch = true;
-	assert(kms_cmd(true) == -EPROTO && !maps);
-	invalid_pitch = false;
-	assert(!kms_cmd(true) && maps == 1 && start == 1 && stop == 1 && dirty == 1);
-	fail_dirty = true;
-	assert(kms_cmd(true) == -EIO && maps == 2 && start == 2 && stop == 2 && dirty == 2);
+	reset_test(GOOD);
+	assert(!kms_cmd(KMS_INFO) && !maps);
+	reset_test(BUSY);
+	assert(!kms_cmd(KMS_INFO) && kms_cmd(KMS_BARS) == -EBUSY && !maps);
+	reset_test(OTHER_DRIVER);
+	assert(kms_cmd(KMS_BARS) == -ENODEV && !maps);
+	reset_test(BAD_PITCH);
+	assert(kms_cmd(KMS_BARS) == -EPROTO && !maps && destroyed == 1);
+	reset_test(GOOD);
+	assert(!kms_cmd(KMS_BARS) && maps == 1 && start == 1 && stop == 1 && dirty == 1);
+	assert(rmfb == 1 && destroyed == 1);
+	reset_test(FAIL_DIRTY);
+	assert(kms_cmd(KMS_BARS) == -EIO && maps == 1 && start == 1 && stop == 1 && dirty == 1);
+	assert(rmfb == 1 && destroyed == 1);
+	test_nominal_modes();
+	test_flip();
 	assert(!main_fb.kms_front && !scan_lock && opens == closes);
 	assert(!memcmp(vram, info.screen_buffer, BL_BYTES));
 	assert(!memcmp(vram + 2 * BL_FRAME, info.screen_buffer, BL_BYTES));
@@ -363,6 +703,7 @@ int main(void)
 	for (unsigned int i = 2 * BL_FRAME + BL_BYTES; i < 3 * BL_FRAME; i++)
 		assert(vram[i] == 0x5c);
 	free(gem);
+	free(second);
 	free(main_fb.staging);
 	free(vram);
 	free(info.screen_buffer);
