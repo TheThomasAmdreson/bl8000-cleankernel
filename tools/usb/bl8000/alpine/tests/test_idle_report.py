@@ -38,6 +38,11 @@ text = '\n'.join(report.describe(parsed))
 assert 'интервалы 17' in text and 'неполное' not in text and '0x10' in text
 interrupted = parsed[:2] + [report.sample(row(118, 'open', 19, 0, edge=1))]
 assert 'неполное' in '\n'.join(report.describe(interrupted))
+wired = [report.sample(row(120, 'cabled', 21, 0, role='device', irq_usb=10, rx=8, tx=6)),
+         report.sample(row(126, 'cabled', 21, 0, role='device', irq_usb=88, rx=70, tx=17))]
+assert '78 прерываний' in '\n'.join(report.describe(wired))
+wired[-1].changes += 2
+assert '78 прерываний' not in '\n'.join(report.describe(wired))
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp)/"history.txt"
     path.write_text('androidboot.serialno=PRIVATE\n' + '\r\n'.join(rows))

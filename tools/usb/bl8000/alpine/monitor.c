@@ -167,12 +167,88 @@ static void temperature_text(char *dst, size_t cap, const char *type)
 		snprintf(dst, cap, "%d", v);
 }
 
+struct activity {
+	long long usb, wdt, attach, detect, rx, tx;
+};
+
+static long long traffic(const char *file)
+{
+	char buf[48], extra;
+	long long value;
+
+	if (read_line(file, buf, sizeof(buf)) ||
+	    sscanf(buf, "%lld%c", &value, &extra) != 1 || value < 0)
+		return -1;
+	return value;
+}
+
+/* Numeric counters only. Interrupt numbers are assigned at boot. Stop
+ * at the interrupt controller name, before its hardware interrupt ID.
+ */
+static struct activity activity_snapshot(void)
+{
+	struct activity a = {-1, -1, -1, -1, -1, -1};
+	char row[512];
+	FILE *f;
+
+	a.rx = traffic(SYS "class/net/usb0/statistics/rx_bytes");
+	a.tx = traffic(SYS "class/net/usb0/statistics/tx_bytes");
+	f = fopen(BL_TEST_ROOT "/proc/interrupts", "r");
+	if (!f)
+		return a;
+	while (fgets(row, sizeof(row), f)) {
+		char *p = strchr(row, ':'), *name, *tail;
+		long long total = 0;
+		int cpus = 0;
+
+		if (!p || !strchr(p, '\n'))
+			continue;
+		p++;
+		while (*p && cpus < 8) {
+			long long value;
+
+			p += strspn(p, " \t");
+			if (*p < '0' || *p > '9')
+				break;
+			errno = 0;
+			value = strtoll(p, &tail, 10);
+			if (errno || value < 0 || value > LLONG_MAX - total) {
+				cpus = 0;
+				break;
+			}
+			total += value;
+			cpus++;
+			p = tail;
+		}
+		if (!cpus)
+			continue;
+		p[strcspn(p, "\r\n")] = 0;
+		name = strrchr(p, ' ');
+		if (!name)
+			continue;
+		++name;
+		if (!strcmp(name, "usb0"))
+			a.usb = total;
+		else if (strstr(p, "mt6360_pmu_irqs")) {
+			if (!strcmp(name, "wdtmri"))
+				a.wdt = total;
+			else if (!strcmp(name, "attachi"))
+				a.attach = total;
+			else if (!strcmp(name, "chrdet_ext_evt"))
+				a.detect = total;
+		}
+	}
+	fclose(f);
+	return a;
+}
+
 /* This command is the only caller that reads the MT6360 charge register.
  * Neither thermal zone measures the connector, battery or MT6360 junction.
  */
 int heat_cmd(void)
 {
 	char soc[32], pmic[32];
+	struct activity a;
 
 	if (geteuid())
 		return 1;
@@ -185,6 +261,9 @@ int heat_cmd(void)
 	show_attr("USB link", UDC "device/link_state");
 	show_attr("UDC", UDC "state");
 	show_attr("speed", UDC "current_speed");
+	a = activity_snapshot();
+	printf("irq_usb=%lld wdt=%lld attach=%lld detect=%lld rx=%lld tx=%lld\n",
+	       a.usb, a.wdt, a.attach, a.detect, a.rx, a.tx);
 	show_attr("backlight", LIGHT "actual_brightness");
 	show_attr("bl_power", LIGHT "bl_power");
 	show_attr("bandwidth", DISPLAY "bandwidth");
@@ -460,6 +539,7 @@ static void record_sample(int fd, unsigned int seq, int64_t ms,
 {
 	const struct source_state *s = &r->source;
 	unsigned long long c[4] = {0}, time3 = 0;
+	struct activity a = {-1, -1, -1, -1, -1, -1};
 	unsigned int mask = idle_counts(c, &time3);
 	char raw[1024], udc[48], speed[48], soc[32], line[RECORD_SIZE] = {0};
 	char sodi[24], infra[24], golden[24], irq[48], rate[16], level[16], low[32];
@@ -488,6 +568,8 @@ static void record_sample(int fd, unsigned int seq, int64_t ms,
 		if (udc[i] == ' ')
 			udc[i] = '-';
 	temperature_text(soc, sizeof(soc), "mtktscpu");
+	if (!strcmp(r->role, "device"))
+		a = activity_snapshot();
 	n = snprintf(line, sizeof(line),
 		     "t_ms=%lld phase=%s role=%s changes=%u phy=%d clk=%d link_err=%d "
 		     "attach=%d online=%d detect=%d src=%d udc=%s speed=%s eligible=%d "
@@ -495,7 +577,8 @@ static void record_sample(int fd, unsigned int seq, int64_t ms,
 		     "trial=%lld abort=%d edge=%d cpus=%x uses=%llu,%llu,%llu,%llu "
 		     "time3_us=%llu soc_mc=%s pwm=%d bl=%d "
 		     "dram=%s level=%s srt100=%s hrt30=%s sodi=%s infra=%s golden=%s "
-		     "rdma_ovl=%s fifo=%s added_stream=%s added_ovl=%s retired=%s",
+		     "rdma_ovl=%s fifo=%s added_stream=%s added_ovl=%s retired=%s "
+		     "irq_usb=%lld irq_wdt=%lld rx=%lld tx=%lld",
 		     (long long)ms, phases[o->phase], r->role, r->transitions, s->phys,
 		     s->clocks, s->error, s->attach, s->online, s->detected, s->source,
 		     udc, speed, o->eligible, o->layout,
@@ -503,7 +586,8 @@ static void record_sample(int fd, unsigned int seq, int64_t ms,
 		     o->issue_error, o->trial.mode == COMPARE ? (long long)o->last_command : 0LL,
 		     o->abort_code, o->edge, mask, c[0], c[1], c[2], c[3], time3, soc,
 		     number(LIGHT "actual_brightness"), number(LIGHT "bl_power"),
-		     rate, level, srt, hrt, sodi, infra, golden, irq, low, stream, ovl, xfer);
+		     rate, level, srt, hrt, sodi, infra, golden, irq, low, stream, ovl, xfer,
+		     a.usb, a.wdt, a.rx, a.tx);
 	if (n < 0 || (size_t)n >= sizeof(line) || flock(fd, LOCK_EX | LOCK_NB))
 		return;
 	ssize_t done = pwrite(fd, line, sizeof(line), (off_t)slot * RECORD_SIZE);

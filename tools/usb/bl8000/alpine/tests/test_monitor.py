@@ -21,6 +21,13 @@ with tempfile.TemporaryDirectory() as tmp:
         'sys/class/udc/usb0/device/link_state': 'role=device phys=1 clocks=1 transitions=2 error=0',
         'sys/class/udc/usb0/current_speed': 'high-speed',
         'sys/class/udc/usb0/state': 'configured',
+        'sys/class/net/usb0/statistics/rx_bytes': '5000000000',
+        'sys/class/net/usb0/statistics/tx_bytes': '125',
+        'proc/interrupts': (' 196: 84 16 12 14 12 11 100 101 GICv3 160 Level     usb0\n'
+                            ' 342: 1 1 1 2 mt6360_pmu_irqs 35 Edge wdtmri\n'
+                            ' 344: 4 5 5 6 mt6360_pmu_irqs 48 Edge attachi\n'
+                            ' 345: 5 5 5 7 mt6360_pmu_irqs 60 Edge chrdet_ext_evt\n'
+                            ' 400: 7 8 9 10 Other 1 Edge wdtmri'),
         'sys/class/thermal/thermal_zone0/type': 'mtktscpu',
         'sys/class/thermal/thermal_zone0/temp': '37000',
         'sys/class/thermal/thermal_zone1/type': 'mtktspmic',
@@ -57,12 +64,15 @@ with tempfile.TemporaryDirectory() as tmp:
         raise RuntimeError(output.stderr)
     assert 'SoC_mC=37000 MT6359P_mC=34000' in output.stdout
     assert 'state=progress code=1' in output.stdout
+    assert 'irq_usb=350 wdt=5 attach=20 detect=22 rx=5000000000 tx=125' in output.stdout
     rows = [dict(t.split("=", 1) for t in s.split()) for s in output.stdout.splitlines()
             if s.startswith('t_ms=')]
     assert len(rows) == 112, len(rows)
     assert all(int(b['t_ms']) >= int(a['t_ms']) for a, b in zip(rows, rows[1:]))
     assert rows[0]['t_ms'] == '2000'
     assert rows[-1]['phase'] == 'cabled'
+    assert all(r['irq_usb'] == '350' and r['rx'] == '5000000000' for r in rows if r['role'] == 'device')
+    assert all(r['irq_usb'] == '-1' for r in rows if r['role'] == 'none')
     assert all(r['held_us'] == '0' for r in rows if r['role'] == 'device')
     assert all(r['cpus'] == 'c3' and r['time3_us'] == '4012' for r in rows)
     assert all(r['uses'] == '400,404,408,412' and r['soc_mc'] == '37000' for r in rows)

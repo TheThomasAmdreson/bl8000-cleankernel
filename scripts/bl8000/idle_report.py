@@ -32,6 +32,9 @@ class Sample:
     golden: str
     sodi: str
     infra: str
+    usb_irq: int | None
+    rx: int | None
+    tx: int | None
 
 
 def integer(raw, base=10):
@@ -59,6 +62,9 @@ def sample(line):
             return integer(d[key])
         def choice(key, allowed):
             return d[key] if d[key] in allowed else "-"
+        def counter(key):
+            n = integer(d.get(key, "-1"))
+            return n if n >= 0 else None
         return Sample(number("t_ms"), number("trial"), d["phase"], d["role"], number("changes"),
                       integer(d["cpus"], 16), integer(d["uses"].split(",")[3]), number("time3_us"),
                       number("held_us"), number("effective_us"), number("edge"), number("abort"),
@@ -66,7 +72,8 @@ def sample(line):
                       None if d["dram"] == "-" else number("dram"), number("detect"), flags,
                       choice("golden", {"lk60", "image120", "mixed", "unavailable"}),
                       choice("sodi", {"match", "different", "unknown"}),
-                      choice("infra", {"match", "different", "unavailable"}))
+                      choice("infra", {"match", "different", "unavailable"}),
+                      counter("irq_usb"), counter("rx"), counter("tx"))
     except (ValueError, KeyError, IndexError):
         return None
 
@@ -112,6 +119,16 @@ def describe(rows):
     # Report individual experiments. Never combine observations from two
     # different commands, CPU masks, transitions or boot sessions.
     pairs = [(a, b) for a, b in zip(rows, rows[1:]) if stable(a, b)]
+    wired = [(a, b) for a, b in pairs if a.role == "device" and
+             all(x is not None and y is not None and y >= x for x, y in (
+                 (a.usb_irq, b.usb_irq), (a.rx, b.rx), (a.tx, b.tx)))]
+    if wired:
+        secs = sum(b.ms - a.ms for a, b in wired) / 1000
+        irq = sum(b.usb_irq - a.usb_irq for a, b in wired)
+        rx = sum(b.rx - a.rx for a, b in wired)
+        tx = sum(b.tx - a.tx for a, b in wired)
+        lines.append(f"За {secs:.1f} с сопоставимых USB-интервалов — {irq} прерываний, "
+                     f"сеть usb0 приняла {rx} и передала {tx} байт. Трафик ACM в эти байты не входит.")
     tests = sorted({x.trial for x in rows if x.phase in ("first", "open", "last")})
     if not tests:
         lines.append("Полного сравнения режимов пока нет.")
