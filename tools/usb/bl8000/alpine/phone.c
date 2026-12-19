@@ -197,6 +197,8 @@ int main(int argc, char **argv)
 {
 	const char *cmd = argc == 2 ? argv[1] : "";
 
+	if (!strcmp(cmd, "touch") || !strcmp(cmd, "storage"))
+		return devices_cmd(cmd);
 	if (argc > 1 && (!strcmp(argv[1], "display") || !strcmp(argv[1], "screen") ||
 			 !strcmp(argv[1], "kms") ||
 			 !strcmp(argv[1], "pattern") || !strcmp(argv[1], "brightness")))
@@ -220,6 +222,7 @@ int main(int argc, char **argv)
 	puts("phone status | keys | power | watchdog | authorize | hostkey");
 	puts("phone display | brightness [0..255] | pattern [bars|black|white|red|green|blue]");
 	puts("phone screen [on|off|toggle] | kms [bars]");
+	puts("phone storage | touch");
 	puts("phone poweroff | reboot | fastboot");
 	return argc == 1 || !strcmp(cmd, "help") ? 0 : 2;
 }

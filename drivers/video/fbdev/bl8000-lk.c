@@ -901,6 +901,8 @@ static int __init bl8000_init(void)
 			panel_name(fb->layout.panel), BL_WIDTH, BL_HEIGHT,
 			BL_PITCH, fb->layout.fps100);
 	bl8000_connect(fb);
+	if (!fb->result && fb->dir)
+		bl8000_touch_status_init(fb->dir);
 #ifdef CONFIG_BACKLIGHT_BL8000
 	if (!bl8000_display_ready()) {
 		ret = bl8000_backlight_register();

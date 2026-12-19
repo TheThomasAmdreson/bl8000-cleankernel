@@ -46,6 +46,7 @@ struct bl8000_video { int ready; };
 #define schedule_delayed_work(work, delay) assert((delay) == 0 && main_fb.connected)
 #define bl8000_scanout_init(dir, layout, gates, video) assert((dir) && (video)->ready)
 #define bl8000_scanout_slots() 5
+#define bl8000_touch_status_init(dir) assert((dir) && main_fb.connected && !main_fb.result)
 struct bl8000_fb {
     int link, result;
     const char *step;

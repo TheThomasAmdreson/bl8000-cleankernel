@@ -21,4 +21,5 @@ int kms_cmd(bool bars);
 int regulators(void);
 int authorize(void);
 int hostkey(void);
+int devices_cmd(const char *cmd);
 #endif

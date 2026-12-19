@@ -4,7 +4,7 @@ TARGET_CC ?= aarch64-linux-gnu-gcc
 HOSTCC ?= cc
 OUT ?= out
 WARN := -Wall -Wextra -Wformat=2 -Werror
-SOURCES := phone.c keys.c supervise.c display.c kms.c
+SOURCES := phone.c keys.c supervise.c display.c kms.c devices.c
 DRM_HEADERS := $(addprefix ../../../../include/uapi/drm/,drm.h drm_mode.h drm_fourcc.h)
 
 .PHONY: all check
@@ -28,6 +28,7 @@ check: $(OUT)/press-test
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_init.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_usb_diag.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_idle_registers.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_devices.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_display.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_preview.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_panel.py

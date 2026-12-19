@@ -26,6 +26,7 @@ void bl8000_scanout_init(struct kobject *dir,
 			 const struct bl8000_layout *layout,
 			 struct clk **gates, const struct bl8000_video *video);
 void bl8000_scanout_first_frame(void);
+void bl8000_touch_status_init(struct kobject *dir);
 unsigned int bl8000_scanout_slots(void);
 void bl8000_scanout_pace(unsigned int first, unsigned int last);
 
