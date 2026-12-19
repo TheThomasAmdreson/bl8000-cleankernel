@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0
+config MT6877_CLKBUF
+	bool "MediaTek MT6877 PMIC clock buffer handoff"
+	depends on MACH_MT6877 && MFD_MT6358 && OF && HAS_IOMEM
+	help
+	  Capture the MT6359P oscillator modes and PWRAP interface at boot
+	  on the BL8000. Leave the firmware clock configuration intact.

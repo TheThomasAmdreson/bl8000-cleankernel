@@ -1,0 +1,24 @@
+# BL8000 lab: one local peer and one unprivileged user. No package includes.
+AddressFamily inet
+ListenAddress 192.168.77.2
+Port 22
+HostKey /run/bl8000/host_ed25519
+PidFile /run/bl8000/sshd.pid
+AuthorizedKeysFile /run/bl8000/authorized_keys
+AllowUsers lab@192.168.77.1
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PermitRootLogin no
+PasswordAuthentication no
+PermitEmptyPasswords no
+KbdInteractiveAuthentication no
+HostbasedAuthentication no
+DisableForwarding yes
+PermitTunnel no
+PermitUserEnvironment no
+PermitUserRC no
+UseDNS no
+StrictModes yes
+MaxAuthTries 3
+LoginGraceTime 30
+Subsystem sftp internal-sftp

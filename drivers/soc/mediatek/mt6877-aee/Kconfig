@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: GPL-2.0
+config MTK_AEE_HANGDET
+	bool "MediaTek per-CPU watchdog for MT6877"
+	depends on MACH_MT6877 && ARM64 && OF && SMP && HOTPLUG_CPU
+	depends on MEDIATEK_WATCHDOG=y && PM_SLEEP
+	help
+	  Check that each online CPU can run a watchdog thread. Record the
+	  CPU masks in the validated firmware reboot-reason slot. The
+	  hardware timer is owned separately by the watchdog subsystem.
+
+config MTK_HANG_DETECT
+	bool "MediaTek RT_Monitor Android service watchdog"
+	depends on MTK_AEE_HANGDET
+	help
+	  Expose RT_Monitor when the loader selected mini or full AEE.
+	  No user space services are required until a privileged client
+	  starts the countdown with HANG_KICK.
+
+config BL8000_WDK_STATUS
+	bool "Read-only BL8000 watchdog rendezvous status"
+	depends on MTK_AEE_HANGDET && SYSFS
+	help
+	  Publish a snapshot of the per-CPU masks and last successful
+	  rendezvous through /sys/kernel/mt6877_wdk/status. The sibling
+	  toprgu file shows the hardware enable bit and remaining seconds.
+	  Reading them does not open, refresh or reprogram the watchdog.
+
+config MTPROF
+	bool "MediaTek MT6877 boot profiling"
+	depends on MACH_MT6877 && PROC_FS && KALLSYMS
+	help
+	  Report initcalls, driver probes and platform registrations
+	  exceeding 15 milliseconds. Expose a read-only bootprof report.
+
+config MTK_DRAM_LOG_STORE
+	bool "BL8000 printk handoff to LK"
+	depends on MACH_MT6877 && PRINTK && MFD_MT6358 && OF
+	help
+	  Publish the printk buffer to the validated SRAM header and
+	  preserve the PMIC boot phase when the firmware asks for it.
+
+config MTK_AEE_IPANIC
+	bool "BL8000 LK-compatible panic record"
+	depends on MTK_AEE_HANGDET && MTK_DBGTOP && ARM64_4K_PAGES
+	depends on ARM64_VA_BITS_39 && SPARSEMEM_VMEMMAP && !KASAN
+	depends on KALLSYMS && !KALLSYMS_BASE_RELATIVE && OF_RESERVED_MEM
+	depends on STACKTRACE_SUPPORT
+	select CRC32
+	select STACKTRACE
+	help
+	  Publish the MRDUMP11 record only for the confirmed BL8000 handoff.
+	  Record the first kernel fault and its CPU in the reserved SRAM.
+	  The normal Linux panic and persistent log path remains in charge.
+
+config MTK_PLAT_SRAM_FLAG
+	bool "MediaTek platform debug flag from LK"
+	depends on MTK_AEE_IPANIC && HAVE_ARM_SMCCC
+	help
+	  Identify the validated 16-byte platform flag in BL8000 SRAM.
+
+config MTK_DFD_INTERNAL_DUMP
+	bool "MT6877 firmware DFD handoff"
+	depends on MTK_PLAT_SRAM_FLAG
+	help
+	  Enable the non-cache DFD path when both the bootloader flag
+	  and the shared memory reservation describe the same buffer.

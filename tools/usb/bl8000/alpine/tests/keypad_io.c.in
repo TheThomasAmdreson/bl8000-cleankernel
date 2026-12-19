@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* No actual GPIO, IRQ, wakeup or input operations. */
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint16_t u16;
+typedef uint32_t u32;
+#define __iomem
+#define KEY_RESERVED 0
+#define KEY_VOLUMEUP 115
+#define KEY_VOLUMEDOWN 114
+#define EV_KEY 1
+#define BIT(i) (1U << (i))
+#define test_bit(i, bits) ((bits)[i])
+struct device_node { u32 count, extended; };
+struct input_dev { int keybit[128]; };
+struct tasklet_struct { int dummy; };
+static u32 map[] = { /* MAPPING */ };
+static int events[64], count, syncs, interrupts, words;
+static uint8_t regs[32];
+
+static int of_property_read_u32(struct device_node *np, const char *name, u32 *out)
+{
+	if (!strcmp(name, "mediatek,kpd-use-extend-type"))
+		*out = np->extended;
+	else if (!strcmp(name, "mediatek,kpd-hw-map-num"))
+		*out = np->count;
+	else
+		return -EINVAL;
+	return 0;
+}
+static int of_property_count_u32_elems(struct device_node *np, const char *name)
+{
+	assert(np && !strcmp(name, "mediatek,kpd-hw-init-map"));
+	return sizeof(map) / sizeof(*map);
+}
+static int of_property_read_u32_array(struct device_node *np, const char *name,
+				      u32 *buf, int n)
+{
+	assert(of_property_count_u32_elems(np, name) == n);
+	memcpy(buf, map, sizeof(map));
+	return 0;
+}
+static void input_set_capability(struct input_dev *d, int type, unsigned code)
+{
+	assert(type == EV_KEY && code < 128);
+	d->keybit[code] = 1;
+}
+static u16 readw(void *addr)
+{
+	u16 v;
+
+	assert(addr == regs + 4 + 4 * words++);
+	memcpy(&v, addr, sizeof(v));
+	return v;
+}
+#define __pm_wakeup_event(ws, ms) assert((ms) == 500 && words == 5)
+static void input_report_key(struct input_dev *d, int code, int down)
+{
+	assert(d->keybit[code]);
+	events[count++] = down ? code : -code;
+}
+#define input_sync(d) (++syncs)
+#define enable_irq(n) (++interrupts)
+
+/* DRIVER */
+
+static void scan(struct mt6877_kpd *d, unsigned down)
+{
+	u16 first = (u16)~down;
+
+	memcpy(regs + 4, &first, sizeof(first));
+	words = 0;
+	mt6877_kpd_scan((unsigned long)d);
+	assert(words == 5 && syncs == count);
+}
+int main(void)
+{
+	struct input_dev input = {0};
+	struct device_node dt = {72, 0};
+	struct mt6877_kpd d = { .input = &input, .base = regs };
+	int expected[] = {115, 114, -115, -114, 115, 114, -115, -114};
+
+	dt.count = 71;
+	assert(mt6877_kpd_keymap(&d, &dt) == -EINVAL);
+	dt.count = 72;
+	dt.extended = 1;
+	assert(mt6877_kpd_keymap(&d, &dt) == -EINVAL);
+	dt.extended = 0;
+	map[2] = 115;
+	assert(mt6877_kpd_keymap(&d, &dt) == -EINVAL);
+	memset(&input, 0, sizeof(input));
+	map[2] = 0;
+	assert(mt6877_kpd_keymap(&d, &dt) == 0);
+	memset(d.state, 255, sizeof(d.state));
+	memset(regs, 255, sizeof(regs));
+	scan(&d, 0);
+	scan(&d, 1);
+	scan(&d, 1);
+	scan(&d, 3);
+	scan(&d, 2);
+	scan(&d, 0);
+	scan(&d, 3);
+	scan(&d, 0);
+	memset(regs, 0, sizeof(regs));
+	scan(&d, 0xfffc);
+	assert(count == 8 && interrupts == 9);
+	assert(!memcmp(events, expected, sizeof(expected)));
+	puts("KPD simulated I/O: board wiring, invalid maps, active-low and chord checks passed.");
+	return 0;
+}

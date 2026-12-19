@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0
+config MTK_TINYSYS_SSPM_SUPPORT
+	bool "MediaTek MT6877 SSPM mailbox transport"
+	depends on MACH_MT6877 && OF_RESERVED_MEM && HAS_IOMEM && ARM_ARCH_TIMER
+	select MT6877_FW_TIMESYNC
+	help
+	  Register the MT6877 system power manager mailboxes, reply channels
+	  and shared buffers. The modem and MCUPM use separate transports.

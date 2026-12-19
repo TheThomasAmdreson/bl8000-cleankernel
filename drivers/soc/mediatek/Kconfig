@@ -1,0 +1,69 @@
+#
+# MediaTek SoC drivers
+#
+menu "MediaTek SoC drivers"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+
+config MTK_INFRACFG
+	bool "MediaTek INFRACFG Support"
+	select REGMAP
+	help
+	  Say yes here to add support for the MediaTek INFRACFG controller. The
+	  INFRACFG controller contains various infrastructure registers not
+	  directly associated to any device.
+
+config MTK_PMIC_WRAP
+	tristate "MediaTek PMIC Wrapper Support"
+	depends on RESET_CONTROLLER
+	select REGMAP
+	help
+	  Say yes here to add support for MediaTek PMIC Wrapper found
+	  on different MediaTek SoCs. The PMIC wrapper is a proprietary
+	  hardware to connect the PMIC.
+
+config MTK_SCPSYS
+	bool "MediaTek SCPSYS Support"
+	default ARCH_MEDIATEK
+	select REGMAP
+	select MTK_INFRACFG
+	select PM_GENERIC_DOMAINS if PM
+	help
+	  Say yes here to add support for the MediaTek SCPSYS power domain
+	  driver.
+
+config MEDIATEK_EMI
+	bool "MediaTek MT6877 EMI memory protection"
+	depends on MACH_MT6877 && ARM64 && HAVE_ARM_SMCCC && OF_RESERVED_MEM
+	help
+	  Configure the factory DRAM and coprocessor protection regions
+	  after the boot loader supplied DRAM geometry has been validated.
+
+config MTK_TINYSYS_MCUPM_SUPPORT
+	bool "MediaTek MT6877 MCUPM mailbox transport"
+	depends on MACH_MT6877 && ARM64 && OF_RESERVED_MEM && MEDIATEK_EMI
+	depends on ARM_ARCH_TIMER
+	select MT6877_FW_TIMESYNC
+	help
+	  Connect the CPU power manager mailboxes to kernel clients and
+	  share the AP time base and the platform service log descriptor.
+
+config MT6877_FW_TIMESYNC
+	bool
+
+source "drivers/soc/mediatek/mt6877-sspm/Kconfig"
+
+source "drivers/soc/mediatek/mt6877-scp/Kconfig"
+
+source "drivers/soc/mediatek/mt6877-dvfsrc/Kconfig"
+
+source "drivers/soc/mediatek/mt6877-aee/Kconfig"
+
+source "drivers/soc/mediatek/mt6877-lpm/Kconfig"
+
+source "drivers/soc/mediatek/mt6877-protect/Kconfig"
+
+source "drivers/soc/mediatek/mt6877-dcm/Kconfig"
+
+source "drivers/soc/mediatek/mt6877-clkbuf/Kconfig"
+
+endmenu

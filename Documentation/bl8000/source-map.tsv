@@ -1,0 +1,102 @@
+Файл в ветке	Раздел в Documentation/bl8000	Опорные смещения от начала заводского Image и ближайшие имена
+drivers/base/dd.c	boot-log.rst	0x008064fc really_probe+0x57c
+drivers/base/platform.c	boot-log.rst	0x008090a8 platform_device_register+0x44
+drivers/clk/mediatek/clk-mt6877-gate.c	clocks.rst	0x0003e90c clk_mt6877_i2c_probe · 0x0003f158 clk_mt6877_scp_par_probe
+drivers/clk/mediatek/clk-mt6877-pll.c	clocks.rst	0x00641bd4 clk_mt6877_apmixed_probe · 0x0063f708 mtk_pll_recalc_rate · 0x0063f8e4 mtk_pll_set_rate
+drivers/clk/mediatek/clk-mt6877-scpsys.c	clocks.rst	0x0064a5f0 clk_mt6877_scpsys_probe
+drivers/clk/mediatek/clk-mt6877.c	clocks.rst	0x00641b34 clk_mt6877_probe · 0x00641d58 clk_mt6877_top_probe · 0x00641cb8 clk_mt6877_ifrao_probe
+drivers/clocksource/timer-mediatek.c	watchdog.rst	0x01c00c60 mtk_syst_init · 0x00ddb848 mtk_syst_clkevt_next_event · 0x00ddb8d0 mtk_syst_handler
+drivers/cpufreq/mt6877-cpufreq.c	cpufreq.rst	0x0087b334 cpuhvfs_pre_module_init · 0x0087ad88 cpuhvfs_pvt_tbl_create · 0x00879564 Ripi_cpu_dvfs_thread+0xb0 · 0x00875ea0 _mt_cpufreq_pdrv_probe
+drivers/cpufreq/mt6877-hotplug.c	cpu-cooling.rst	0x0089d06c ppm_notifier · 0x0089d554 ppm_limit_callback · 0x00060dd8 cpuhp_platform_cpuoff
+drivers/cpufreq/mt6877-power.c	cpu-cooling.rst	0x01be3a50 ppm_thermal_policy_init · 0x01ba47c0 ppm_power_data_init · 0x00891380 ppm_cobra_init
+drivers/cpuidle/cpuidle-mt6877.c	cpuidle.rst	0x01bff2c0 mtk_cpuidle_driver_init · 0x00daf704 mtk_regular_idle_state_enter · 0x00daf754 mtk_idle_state_enter
+drivers/cpuidle/governors/mtk-menu.c	cpuidle.rst	0x00daebf8 menu_enable_device · 0x00daec40 menu_select · 0x00daf2c0 menu_reflect
+drivers/dma/mediatek/mtk-uart-apdma.c	uart.rst	0x00040de8 mtk_uart_apdma_probe
+drivers/extcon/extcon-mtk-usb.c	usb-routing.rst	0x00b27354 mtk_usb_extcon_probe · 0x00b2722c mtk_usb_extcon_update_role · 0x00b27dd8 mtk_usb_extcon_psy_notifier · 0x00b27f84 mtk_extcon_tcpc_notifier
+drivers/firmware/psci.c	mrdump.rst	0x009cd8c4 mrdump_common_die+0x1b0
+drivers/i2c/busses/i2c-mt6877.c	i2c.rst	0x00cd7610 mt_i2c_probe · 0x01bfc698 mt_i2c_init
+drivers/iio/adc/mt6359p-auxadc.c	pmic-sensors.rst	0x00e337f0 mt635x_auxadc_probe · 0x00859200 pmic_auxadc_suspend · 0x008592d8 pmic_auxadc_resume
+drivers/input/keyboard/mt6877-kpd.c	keypad.rst	0x00c87cf4 kpd_pdrv_probe · 0x00c88314 kpd_irq_handler · 0x00c88370 kpd_keymap_handler
+drivers/irqchip/irq-gic-v3.c	cpu.rst	0x01ba350c gic_dist_init+0xa0 · 0x0003b144 gic_set_affinity+0x1b0
+drivers/irqchip/irq-mtk-mt6877.c	cpu.rst	0x00b67acc irq_sw_mode_init · 0x00b679a4 add_cpu_to_prefer_schedule_domain
+drivers/memory/mediatek/mt6877-dramc.c	dramc.rst	0x007f729c dramc_probe
+drivers/memory/mediatek/mt6877-emicen.c	dramc.rst	0x007f9ffc emicen_probe
+drivers/mfd/mt6315-spmi.c	pmic.rst	0x0008069c pmic_spmi_probe
+drivers/mfd/mt6359p-core.c	pmic.rst	0x00b84ffc mt6358_probe · 0x00b85268 mt6358_power_off
+drivers/mfd/mt6359p-init.c	pmic.rst	0x0084b594 pmic_mt_probe · 0x01be0998 pmic_mt_init
+drivers/mfd/mt6359p-lbat.c	pmic-sensors.rst	0x0084d634 lbat_service_init · 0x008675e8 pmic_throttling_dlpt_init+0x138
+drivers/mfd/mt6359p-protect.c	pmic.rst	0x00b85acc mt635x_ot_debug_probe · 0x00b85be4 ot_int_handler · 0x00b86e30 mt6358_misc_probe · 0x00b873c8 mtk_rtc_enable_k_eosc_revised
+drivers/nvmem/mt6877-devinfo.c	handoff.rst	0x00872598 devinfo_of_init · 0x0087234c init_devinfo_exclusive+0x100 · 0x008721e4 get_devinfo_with_index · 0x000d66f8 mtk_devinfo_probe · 0x000d68a4 mtk_reg_read
+drivers/of/of_reserved_mem.c	emi.rst	0x01c03c5c fdt_reserved_mem_save_node · 0x01c03cac fdt_init_reserved_mem
+drivers/phy/mediatek/phy-mtk-tphy.c	usb.rst	0x00605780 mtk_tphy_probe · 0x00606a1c mtk_phy_power_on · 0x00607410 mtk_phy_set_mode · 0x00607d58 phy_efuse_set
+drivers/phy/mediatek/phy-mtk-ufs.c	ufs.rst	0x0003c00c ufs_mtk_phy_probe
+drivers/pinctrl/mediatek/mtk-eint.c	pins.rst	0x0060de48 mtk_eint_do_init · 0x0060dc3c mtk_eint_mask · 0x0060dc9c mtk_eint_unmask · 0x0060de24 mtk_eint_find_irq
+drivers/pinctrl/mediatek/pinctrl-mt6877.c	pins.rst	0x0003c6e0 mt6877_pinctrl_probe · 0x006106dc mtk_paris_pinctrl_probe
+drivers/power/supply/mt6360_bc12.c	mt6360.rst	0x0086ccc4 mt6360_pmu_chg_probe · 0x0086c99c is_usb_rdy · 0x0086e114 __mt6360_enable_usbchgen+0x1a8
+drivers/power/supply/mt6360_pmu.c	mt6360.rst	0x00869048 mt6360_pmu_i2c_probe · 0x0005a9fc mt6360_pmu_core_probe
+drivers/power/supply/mtk-charger-detect.c	usb-routing.rst	0x00d65a44 mt_charger_probe · 0x00d65f04 mt_charger_set_property · 0x00d6632c chgdet_task_threadfn · 0x00d66624 pd_tcp_notifier_call
+drivers/regulator/mt6315-regulator.c	pmic.rst	0x000426ac mt6315_regulator_probe
+drivers/regulator/mt6359p-regulator.c	pmic.rst	0x0004353c mt6359_regulator_probe
+drivers/rtc/rtc-mt6359p.c	rtc.rst	0x00cc6c44 mtk_rtc_pdrv_probe · 0x00cc7230 mtk_rtc_irq_handler · 0x00cc79e8 rtc_ops_read_alarm
+drivers/scsi/ufs/ufs-mediatek.c	ufs.rst	0x00bd258c ufs_mtk_probe · 0x00bd262c ufs_mtk_init · 0x00bd22b8 ufs_mtk_get_boot_type
+drivers/scsi/ufs/ufshcd.c	ufs.rst	0x00babcac ufshcd_init+0x984
+drivers/soc/mediatek/mt6877-aee/bootprof.c	boot-log.rst	0x009be128 bootprof_log_boot · 0x009be314 bootprof_initcall · 0x009be3b8 bootprof_probe · 0x009be50c bootprof_pdev_register · 0x01bead60 init_bootprof_buf
+drivers/soc/mediatek/mt6877-aee/dfd.c	mrdump.rst	0x01bf69d8 dfd_init · 0x00b66d04 dfd_setup · 0x01bf3738 plat_dbg_info_init · 0x00a54bd8 set_sram_flag_dfd_valid
+drivers/soc/mediatek/mt6877-aee/log-store.c	boot-log.rst	0x01bf5290 log_store_early_init · 0x01bf548c log_store_late_init · 0x00b284b8 set_boot_phase
+drivers/soc/mediatek/mt6877-aee/minirdump.c	mrdump.rst	0x009cd608 mini_rdump_reserve_memory · 0x01bec914 mrdump_mini_init · 0x01bed0d8 mrdump_mini_elf_header_init · 0x009cd28c mrdump_mini_ke_cpu_regs
+drivers/soc/mediatek/mt6877-aee/mrdump.c	mrdump.rst	0x01bed2c4 mrdump_panic_init · 0x01bec528 mrdump_cblock_init · 0x009ccb10 __mrdump_create_oops_dump · 0x009cd714 mrdump_common_die
+drivers/soc/mediatek/mt6877-aee/reboot-reason.c	watchdog.rst	0x01bebcec mboot_params_early_init · 0x01bec08c mboot_params_init · 0x009c5ca0 aee_rr_rec_kick · 0x009c8104 aee_rr_rec_hang_detect_timeout_count
+drivers/soc/mediatek/mt6877-aee/rt-monitor.c	watchdog.rst	0x01bf11b4 monitor_hang_init · 0x00a23fa0 hang_detect_thread · 0x00a241b8 hang_detect_dump_thread · 0x00a25304 monitor_hang_ioctl
+drivers/soc/mediatek/mt6877-aee/wdk.c	watchdog.rst	0x01bed56c hangdet_init · 0x009ce0bc wdk_work_callback · 0x009ce898 kwdt_thread · 0x009ce540 aee_dump_timer_func · 0x009cf09c kwdt_dump_func
+drivers/soc/mediatek/mt6877-clkbuf/clkbuf.c	clkbuf.rst	0x01be48b0 mtk_clkbuf_driver_init · 0x00897bc0 mtk_clk_buf_probe · 0x008995f0 clk_buf_init_pmic_swctrl · 0x00899800 clk_buf_post_init
+drivers/soc/mediatek/mt6877-dcm/dcm.c	dcm.rst	0x01be47f8 mt_dcm_init · 0x0089674c mt_dcm_dts_map · 0x00896f24 dcm_set_default
+drivers/soc/mediatek/mt6877-dvfsrc/dbgtop.c	dvfsrc.rst	0x01bf6888 mtk_dbgtop_get_base_addr · 0x00b66270 archcounter_timesync_to_boot+0x2c8 · 0x00b66348 mtk_dbgtop_cfg_dvfsrc · 0x00b66630 mtk_dbgtop_dfd_count_en
+drivers/soc/mediatek/mt6877-dvfsrc/dvfsrc.c	dvfsrc.rst	0x01c046d4 dvfsrc_opp_init · 0x01c04b00 dvfsrc_dram_opp_init · 0x00e26774 helio_dvfsrc_probe · 0x00e27b18 dvfsrc_opp_level_mapping · 0x00e28aa4 commit_data
+drivers/soc/mediatek/mt6877-dvfsrc/pm-qos.c	dvfsrc.rst	0x0064f4b0 mtk_pm_qos_request · 0x0064f500 mtk_pm_qos_add_request · 0x0064f740 mtk_pm_qos_update_target · 0x0064fb64 mtk_pm_qos_update_request
+drivers/soc/mediatek/mt6877-dvfsrc/sspm-qos.c	dvfsrc.rst	0x00060e9c mtk_qos_probe · 0x008a2c9c qos_ipi_to_sspm_command · 0x008a34d4 qos_sram_init · 0x008a3788 qos_init_rec_share
+drivers/soc/mediatek/mt6877-emi.c	emi.rst	0x007fb408 emimpu_probe · 0x007faee8 mtk_emimpu_set_protection · 0x01bdf33c emimpu_ap_region_init · 0x01be13ec post_mcupm_set_emi_mpu · 0x01beaf50 post_sspm_set_emi_mpu
+drivers/soc/mediatek/mt6877-lpm/core.c	cpuidle.rst	0x01beef64 mt6877_early_init · 0x01beef48 mt6877_init · 0x009ec508 __mtk_lp_plat_wait_depd_condition
+drivers/soc/mediatek/mt6877-lpm/firmware.c	cpuidle.rst	0x01bedfb0 mtk_lpm_irqremain_parsing · 0x01bee448 mtk_lpm_resource_ctrl_parsing · 0x009ec4d0 mtk_lp_plat_wait_depd_condition
+drivers/soc/mediatek/mt6877-mcupm.c	mcupm.rst	0x008734a8 mcupm_device_probe · 0x01be1264 mcupm_init · 0x01be0ff0 mcupm_plt_init · 0x009ec9c0 mtk_mcupm_is_ready · 0x009eca28 mtk_wait_mbox_init_done
+drivers/soc/mediatek/mt6877-protect/devapc.c	protection.rst	0x00662a20 mtk_devapc_probe · 0x00665578 mt6877_devapc_probe
+drivers/soc/mediatek/mt6877-protect/devmpu.c	protection.rst	0x006665b4 devmpu_probe · 0x00666834 devmpu_irq_handler
+drivers/soc/mediatek/mt6877-protect/systracker.c	protection.rst	0x00a22700 systracker_probe · 0x00a220e8 systracker_enable_default · 0x00a22aec systracker_resume · 0x01bf10c0 systracker_init
+drivers/soc/mediatek/mt6877-scp/clock.c	scp.rst	0x01be5b10 mt_scp_dvfs_do_ulposc_cali_process · 0x01be6150 mt_scp_dts_ulposc_cali_init · 0x0064b580 mt_get_abist_freq
+drivers/soc/mediatek/mt6877-scp/core.c	scp.rst	0x008a9fcc scp_device_probe · 0x008a7c34 reset_scp · 0x008a9d00 scp_A_notify_ws · 0x008a88c4 scp_wdt_reset
+drivers/soc/mediatek/mt6877-scp/dvfs.c	scp.rst	0x01be54e0 scp_dvfs_init · 0x008b0690 scp_request_freq_vcore · 0x008b051c scp_vcore_request+0x198
+drivers/soc/mediatek/mt6877-scp/ipi.c	scp.rst	0x008ad9e4 scp_ipi_send · 0x008adb50 scp_legacy_ipi_init
+drivers/soc/mediatek/mt6877-scp/memory.c	scp.rst	0x008a8bc8 scp_reserve_mem_of_init · 0x008a997c scp_region_info_init
+drivers/soc/mediatek/mt6877-sspm/sspm.c	pmic.rst	0x01beafe4 sspm_init · 0x01beb0e0 sspm_module_init · 0x006675c4 mtk_mbox_polling · 0x0066796c mtk_mbox_isr
+drivers/soc/mediatek/mt6877-timesync.c	mcupm.rst	0x00873a48 timesync_sync_base · 0x00873bd8 timesync_sync_base · 0x01be1480 mcupm_timesync_init · 0x01beb5c0 sspm_timesync_init
+drivers/soc/mediatek/mtk-pmic-wrap-mt6877.c	pmic.rst	0x01bdb778 pwrap_soc_init · 0x00657ed0 pwrap_probe
+drivers/spmi/spmi-mt6877.c	pmic.rst	0x00bd9a24 pmif_probe · 0x01bf8f04 mtk_pmif_init
+drivers/thermal/gov_backward_compatible.c	thermal.rst	0x00d7dce0 backward_compatible_throttle
+drivers/thermal/mt6877-cooling.c	cpu-cooling.rst	0x01bf302c mtk_cooler_atm_init · 0x01bf33b0 mtk_cooler_dtm_init · 0x00a4b250 dtm_cpu_set_cur_state
+drivers/thermal/mt6877-lvts.c	thermal.rst	0x00a2fb48 tscpu_thermal_probe · 0x00a50d70 lvts_config_all_tc_hw_protect · 0x00a52b74 thermal_to_mcupm · 0x00a4c524 mtk_thermal_cpu_pm_notifier
+drivers/thermal/mt6877-pmic-thermal.c	pmic-sensors.rst	0x01ba527c mtktspmic_init · 0x00065880 mtktspmic_get_temp · 0x00a53adc mtktspmic_get_hw_temp
+drivers/thermal/thermal_core.c	thermal.rst	0x00d7dca8 thermal_gov_backward_compatible_register · 0x01bfdcc0 thermal_init
+drivers/tty/serial/8250/8250_mtk.c	uart.rst	0x00044b34 mtk8250_probe
+drivers/usb/gadget/composite.c	usb.rst	0x00c516fc composite_setup
+drivers/usb/gadget/configfs.c	usb.rst	0x00c55d7c gadget_dev_desc_UDC_store · 0x00c563b4 config_usb_cfg_link · 0x00c572bc configfs_composite_bind
+drivers/usb/gadget/function/f_acm.c	usb.rst	0x000a1c04 acm_bind · 0x000a1ec0 acm_set_alt · 0x000a2018 acm_setup
+drivers/usb/gadget/function/u_serial.c	usb.rst	0x00c5eb50 gserial_connect · 0x00c5f700 gs_start_rx · 0x00c5f99c gs_start_tx · 0x00c5fbf8 gs_open
+drivers/usb/mtu3/mtu3_core.c	usb.rst	0x00c25a14 mtu3_start · 0x00c270b8 mtu3_irq
+drivers/usb/mtu3/mtu3_dr.c	usb.rst	0x00c2cb84 ssusb_set_mailbox · 0x00c2d190 ssusb_otg_switch_init
+drivers/usb/mtu3/mtu3_gadget.c	usb.rst	0x00c2986c mtu3_gadget_setup · 0x00c29e9c mtu3_gadget_pullup · 0x00c2a3d4 mtu3_gadget_ep_enable
+drivers/usb/mtu3/mtu3_gadget_ep0.c	usb.rst	0x00c2790c mtu3_ep0_isr
+drivers/usb/mtu3/mtu3_host.c	usb.rst	0x00c2533c ssusb_host_init
+drivers/usb/mtu3/mtu3_mt6877.c	usb.rst	0x00c2d678 ssusb_role_sw_set · 0x00c2da3c ssusb_ip_sleep
+drivers/usb/mtu3/mtu3_plat.c	usb.rst	0x00c22b8c mtu3_probe · 0x00c22880 ssusb_clks_enable
+drivers/usb/mtu3/mtu3_qmu.c	usb.rst	0x00c2b310 mtu3_insert_gpd · 0x00c2bbc8 mtu3_qmu_isr
+drivers/usb/typec/mt6877_fusb340.c	typec.rst	0x0007cd38 fusb304_probe · 0x0007cfc8 fusb304_switch_set
+drivers/usb/typec/mt6877_tcpc_class.c	typec.rst	0x01bf600c tcpc_class_init · 0x00b32ff0 tcpc_device_register
+drivers/usb/typec/mt6877_typec.c	typec.rst	0x00b37058 tcpc_typec_init · 0x00b35adc tcpc_typec_handle_timeout+0x914 · 0x00b36ed4 typec_unattached_entry+0x190
+drivers/usb/typec/mt6877_u3_mux.c	typec.rst	0x00b34634 tcpc_typec_handle_cc_change+0xc4 · 0x00b28144 mtk_extcon_tcpc_notifier+0x1c0
+drivers/usb/typec/tcpc_mt6360.c	typec.rst	0x00b2dc7c mt6360_i2c_probe
+drivers/watchdog/mtk_wdt.c	watchdog.rst	0x000bfbf4 mtk_wdt_probe · 0x000bfc84 mtk_wdt_probe+0x90 · 0x000c00a0 mtk_wdt_start+0x58 · 0x000c0164 mtk_wdt_set_timeout
+init/main.c	boot-log.rst	0x00180628 do_one_initcall+0x194
+kernel/dma/direct.c	dma.rst	0x002452a8 dma_direct_alloc+0x98
+tools/usb/bl8000/alpine/keys.c	release-0.2.rst	новая обработка событий evdev и удержания Power
+tools/usb/bl8000/alpine/phone.c	release-0.2.rst	новые служебные команды для Alpine
+tools/usb/bl8000/alpine/supervise.c	release-0.2.rst	новый PID 1 для Alpine и запрос RESTART2
+tools/usb/bl8000/init.c	acm-console.rst	новая программа Linux для изолированной консоли

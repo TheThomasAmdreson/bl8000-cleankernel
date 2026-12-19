@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-2.0
+config MTK_PMQOS
+	bool "MediaTek MT6877 power management request classes"
+	depends on MACH_MT6877
+	help
+	  Aggregate the platform's frequency, performance level and
+	  bandwidth constraints in a separate set of request classes.
+
+config MTK_QOS_FRAMEWORK
+	bool "MT6877 SSPM bandwidth monitoring"
+	depends on MTK_TINYSYS_SSPM_SUPPORT && MTK_PMQOS
+	select MTK_QOS_V2
+	help
+	  Initialize the board SRAM and the QoS report buffer and
+	  receive bandwidth notifications from SSPM.
+
+config MTK_QOS_V2
+	bool
+
+config MTK_DBGTOP
+	bool "MediaTek MT6877 debug top latches"
+	depends on MACH_MT6877 && OF
+	help
+	  Set the platform latches used by DVFSRC and the firmware-owned
+	  DRAM reservation mode. No user space register interface.
+
+config MT6877_HELIO_DVFSRC
+	bool "MT6877 Helio DRAM and VCORE resource controller"
+	depends on MTK_QOS_FRAMEWORK && MEDIATEK_DRAMC && MTK_DEVINFO
+	depends on MTK_DBGTOP && REGULATOR_MT6359P && HAVE_ARM_SMCCC
+	help
+	  Use the five voltage levels and eight DRAM steps of the MT6877.
+	  The SSPM, devinfo and DRAM handoffs must be available.

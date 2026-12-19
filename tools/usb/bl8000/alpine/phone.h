@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef BL8000_PHONE_H
+#define BL8000_PHONE_H
+#include <stdbool.h>
+#include <stdint.h>
+
+#define RUN "/run/bl8000/"
+#define GADGET "/sys/kernel/config/usb_gadget/bl8000/"
+#define AUTH RUN "authorized_keys"
+#define HOST_PUB RUN "host_ed25519.pub"
+#define LONG_POWER 42
+
+int64_t monotonic_us(void);
+int keys(bool monitor);
+int supervise(void);
+int request_action(const char *action);
+int status(void);
+int regulators(void);
+int authorize(void);
+int hostkey(void);
+#endif

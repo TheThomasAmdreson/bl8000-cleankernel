@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0
+config MTK_LOW_POWER_MODULE
+	bool "MediaTek CPU low power management"
+	depends on MACH_MT6877 && ARM64 && CPU_IDLE && CPU_PM
+	depends on OF_IRQ && SUSPEND && HOTPLUG_CPU && HAVE_ARM_SMCCC
+	default y
+	help
+	  Prepare system low-power resources before enabling the CPU idle
+	  states described by the BL8000 device tree.
+
+config MTK_LPM
+	def_bool MTK_LOW_POWER_MODULE
+
+config MTK_LPM_MT6877
+	bool "MediaTek MT6877 CPU PM and SPM firmware interface"
+	depends on MTK_LPM && MTK_TINYSYS_MCUPM_SUPPORT
+	default y
+	help
+	  Configure the IRQs retained during low-power states and wait for
+	  the late MCUPM handshake before releasing the CPU latency limit.

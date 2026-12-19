@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Read-only, offline checks specific to the three BL8000 0.2 boot images."""
+import argparse
+import hashlib
+from pathlib import Path
+import stat
+import struct
+import zlib
+
+import pack
+
+REQUIRED = """
+ARM64 MACH_MT6877 ARM64_4K_PAGES CFI_CLANG LTO_CLANG BLK_DEV_INITRD RD_GZIP
+INPUT_EVDEV KEYBOARD_MTK KEYBOARD_GPIO MFD_MT6358 WATCHDOG_SYSFS
+MEDIATEK_WATCHDOG WATCHDOG_HANDLE_BOOT_ENABLED BL8000_WDK_STATUS
+MTK_TINYSYS_SCP_RV_SUPPORT SYSCON_REBOOT_MODE UNIX98_PTYS SIGNALFD
+USB_MTU3_MT6877 USB_CONFIGFS_ACM USB_CONFIGFS_NCM USB_CONFIGFS_ECM
+USB_F_NCM USB_F_ECM USB_F_ACM USB_U_ETHER NET INET UNIX SECCOMP_FILTER
+CONFIGFS_FS PROC_FS SYSFS TMPFS UEVENT_HELPER
+""".split()
+DTB_HASH = "f77e9bf3991b1ce7e807b73a755fdfc22ef381b2442eee1a1c2ef56561e58b10"
+CMDLINE = b"bootopt=64S3,32N2,64N2 buildvariant=user init=/init"
+
+
+def configuration(raw):
+    start = raw.find(b"IKCFG_ST\x1f\x8b\x08")
+    pack.require(start >= 0, "missing compressed IKCONFIG")
+    decoder = zlib.decompressobj(31)
+    config = decoder.decompress(raw[start + 8:], 1024 * 1024)
+    pack.require(decoder.eof and decoder.unused_data.startswith(b"IKCFG_ED"),
+                 "invalid embedded configuration")
+    return config
+
+
+def verify(image, mode, config=None, image_raw=None, phone=None):
+    header, kernel, ramdisk, dtb = pack.split_boot(image)
+    pack.require(header[64:576].rstrip(b"\0") == CMDLINE and not any(header[608:1632]),
+                 "unexpected LK parameters")
+    for offset, expected in ((12, 0x40080000), (20, 0x51100000), (32, 0x47c80000)):
+        pack.require(struct.unpack_from("<I", header, offset)[0] == expected, "load address")
+    pack.require(struct.unpack_from("<Q", header, 1652)[0] == 0x47c80000, "DTB address")
+    pack.require(hashlib.sha256(dtb).hexdigest() == DTB_HASH, "board DT container changed")
+    pack.require(kernel.startswith(b"\x1f\x8b\x08") and not kernel[3] & 0xe0, "LK expects gzip")
+    raw = pack.gunzip(kernel)
+    pack.require(raw[56:60] == b"ARM\x64" and
+                 struct.unpack_from("<Q", raw, 8)[0] == 0x80000, "arm64 header")
+    pack.require(b"Linux version 4.19.191-bl8000-0.2 " in raw and b"r383902)" in raw,
+                 "unexpected kernel build or compiler")
+    if image_raw is not None:
+        pack.require(image_raw == raw, "Image does not match the build")
+    embedded = configuration(raw)
+    if config is not None:
+        pack.require(embedded == config, "IKCONFIG does not match the build")
+    settings = set(embedded.decode().splitlines())
+    missing = [n for n in REQUIRED if f"CONFIG_{n}=y" not in settings]
+    pack.require(not missing, f"missing built-ins: {missing}")
+    for n in ("USB_DUMMY_HCD", "INPUT_UINPUT"):
+        pack.require(f"CONFIG_{n}=y" not in settings, "lab-only drivers in phone release")
+
+    nodes = pack.parse_newc(pack.gunzip(ramdisk))
+    pack.require(nodes["etc/bl8000/usb"].data == (mode + "\n").encode(), "USB profile")
+    pack.require(nodes["etc/alpine-release"].data.strip() == b"3.24.3", "Alpine version")
+    pack.check_phone(nodes["sbin/phone"].data)
+    if phone is not None:
+        pack.require(nodes["sbin/phone"].data == phone, "phone binary mismatch")
+    for path in ("init", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "etc/mdev.conf",
+                 "etc/ssh/sshd_config"):
+        target = pack.ASSETS / Path(path).name
+        pack.require(nodes[path].data == target.read_bytes(), f"wrong content: {path}")
+    for path in ("init", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "sbin/phone",
+                 "usr/bin/ssh-keygen", "usr/sbin/sshd", "usr/lib/ssh/sshd-auth",
+                 "usr/lib/ssh/sshd-session"):
+        n = nodes[path]
+        pack.require(n.mode == 0o100755 and n.uid == n.gid == 0, f"bad mode: {path}")
+    for path, node in nodes.items():
+        pack.require(not path.startswith(("testmods/", "test-init", "tester", "etc/ssh/ssh_host_",
+                                          "run/bl8000/", "root/.ssh/")), f"unexpected {path}")
+        if stat.S_ISREG(node.mode) and path not in ("usr/sbin/sshd", "usr/bin/ssh-keygen",
+                                                    "usr/lib/ssh/sshd-auth", "usr/lib/ssh/sshd-session"):
+            pack.require(b"-----BEGIN OPENSSH PRIVATE KEY-----" not in node.data, path)
+    auth = nodes.get("etc/bl8000/authorized_keys")
+    if auth:
+        pack.require(pack.public_key(auth.data) == auth.data, "bad lab key")
+    return "one public key" if auth else "enroll via ACM"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", type=Path)
+    parser.add_argument("--usb", choices=pack.USB_MODES, required=True)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--raw", type=Path)
+    parser.add_argument("--phone", type=Path)
+    a = parser.parse_args()
+    try:
+        data = pack.read(a.image, pack.SLOT_SIZE)
+        result = verify(data, a.usb, a.config and a.config.read_bytes(),
+                        a.raw and a.raw.read_bytes(), a.phone and a.phone.read_bytes())
+        print(f"OK {a.usb} ({result})  {hashlib.sha256(data).hexdigest()}  {a.image.name}")
+    except (OSError, KeyError, ValueError, zlib.error, struct.error) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

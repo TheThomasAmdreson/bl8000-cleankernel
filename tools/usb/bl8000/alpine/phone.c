@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: GPL-2.0
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <glob.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "phone.h"
+
+static bool read_value(const char *path, char *s, size_t cap)
+{
+	FILE *f = fopen(path, "r");
+	bool ok = f && fgets(s, cap, f);
+
+	if (f)
+		fclose(f);
+	if (!ok)
+		snprintf(s, cap, "-");
+	s[strcspn(s, "\r\n")] = 0;
+	return ok;
+}
+
+static void show(const char *name, const char *path)
+{
+	char buf[256];
+
+	read_value(path, buf, sizeof(buf));
+	printf("%-14s %s\n", name, buf);
+}
+
+int status(void)
+{
+	struct utsname uts;
+	char udc[96], path[192];
+	glob_t names = {0};
+	size_t i;
+
+	if (!uname(&uts))
+		printf("BL8000 Alpine 0.2   %s %s\n", uts.release, uts.machine);
+	show("Alpine", "/etc/alpine-release");
+	show("uptime", "/proc/uptime");
+	show("CPUs", "/sys/devices/system/cpu/online");
+	show("WDK", "/sys/kernel/mt6877_wdk/status");
+	show("TOPRGU", "/sys/kernel/mt6877_wdk/toprgu");
+	show("WDT timeout", "/sys/class/watchdog/watchdog0/timeout");
+	show("WDT state", "/sys/class/watchdog/watchdog0/state");
+	show("USB profile", RUN "usb");
+	if (read_value(GADGET "UDC", udc, sizeof(udc)) && *udc) {
+		printf("%-14s %s\n", "UDC", udc);
+		snprintf(path, sizeof(path), "/sys/class/udc/%s/state", udc);
+		show("USB state", path);
+		snprintf(path, sizeof(path), "/sys/class/udc/%s/current_speed", udc);
+		show("USB speed", path);
+	}
+	show("Ethernet", RUN "net");
+	show("sshd PID", RUN "sshd.pid");
+	if (!glob("/sys/class/input/event*/device/name", 0, NULL, &names))
+		for (i = 0; i < names.gl_pathc; i++)
+			show("input", names.gl_pathv[i]);
+	globfree(&names);
+	return 0;
+}
+
+/* Observe two periods of the 31 s timer without taking ownership of it. */
+static int watch_timers(void)
+{
+	unsigned long long last, prev = 0;
+	unsigned changes = 0, reloads = 0, left, prior = 0, enabled;
+	unsigned plug, check, kick, hung, suspend, i;
+	char cpu[192], hw[80];
+	bool all_enabled = true, unhealthy = false;
+
+	for (i = 0; i <= 35; i++) {
+		if (!read_value("/sys/kernel/mt6877_wdk/status", cpu, sizeof(cpu)) ||
+		    !read_value("/sys/kernel/mt6877_wdk/toprgu", hw, sizeof(hw)) ||
+		    sscanf(cpu, "online=%x required=%x seen=%x last_ns=%llu hung=%u suspend=%u",
+			   &plug, &check, &kick, &last, &hung, &suspend) != 6 ||
+		    sscanf(hw, "enabled=%u left_s=%u", &enabled, &left) != 2) {
+			fprintf(stderr, "MT6877 watchdog status unavailable\n");
+			return 1;
+		}
+		printf("%02us  %s  %s\n", i * 2, hw, cpu);
+		fflush(stdout);
+		all_enabled &= enabled == 1;
+		unhealthy |= hung || suspend || !check || !plug;
+		if (i && last > prev)
+			changes++;
+		if (i && left > prior)
+			reloads++;
+		prev = last;
+		prior = left;
+		if (i < 35)
+			sleep(2);
+	}
+	printf("WDK progress samples=%u  TOPRGU counter increases=%u\n",
+	       changes, reloads);
+	return !all_enabled || unhealthy || changes < 2 || reloads < 2;
+}
+
+int regulators(void)
+{
+	glob_t regs = {0};
+	size_t i;
+
+	if (glob("/sys/class/regulator/regulator.*", 0, NULL, &regs)) {
+		fprintf(stderr, "No regulator class entries\n");
+		globfree(&regs);
+		return 1;
+	}
+	puts("name                 state       microvolts");
+	for (i = 0; i < regs.gl_pathc; i++) {
+		char path[256], name[80], state[64], uv[32];
+
+		snprintf(path, sizeof(path), "%s/name", regs.gl_pathv[i]);
+		read_value(path, name, sizeof(name));
+		snprintf(path, sizeof(path), "%s/state", regs.gl_pathv[i]);
+		read_value(path, state, sizeof(state));
+		snprintf(path, sizeof(path), "%s/microvolts", regs.gl_pathv[i]);
+		read_value(path, uv, sizeof(uv));
+		printf("%-20s %-11s %s\n", name, state, uv);
+	}
+	globfree(&regs);
+	return 0;
+}
+
+static int fingerprint(const char *path)
+{
+	pid_t child = fork(), got;
+	int status;
+
+	if (child < 0)
+		return 1;
+	if (!child) {
+		execl("/usr/bin/ssh-keygen", "ssh-keygen", "-l", "-E", "sha256",
+		      "-f", path, (char *)NULL);
+		_exit(127);
+	}
+	do {
+		got = waitpid(child, &status, 0);
+	} while (got < 0 && errno == EINTR);
+	return got != child || !WIFEXITED(status) || WEXITSTATUS(status);
+}
+
+int authorize(void)
+{
+	char line[1024], tmp[] = RUN "enroll.XXXXXX";
+	char *end;
+	int fd, bad;
+
+	if (geteuid() || access(RUN "net", R_OK)) {
+		fprintf(stderr, "Use root on local ACM with USB Ethernet up\n");
+		return 1;
+	}
+	if (isatty(STDIN_FILENO)) {
+		printf("Paste ONE OpenSSH ed25519 PUBLIC key for lab: ");
+		fflush(stdout);
+	}
+	if (!fgets(line, sizeof(line), stdin) || !strchr(line, '\n') ||
+	    strncmp(line, "ssh-ed25519 ", 12))
+		goto invalid;
+	end = line + 12 + strcspn(line + 12, " \t\r\n");
+	if (end - (line + 12) != 68)
+		goto invalid;
+	*end++ = '\n';
+	*end = 0;
+	fd = mkstemp(tmp);
+	if (fd < 0)
+		return 1;
+	bad = write(fd, line, end - line) != end - line || fchmod(fd, 0644);
+	if (close(fd) || bad || fingerprint(tmp) || rename(tmp, AUTH)) {
+		unlink(tmp);
+		goto invalid;
+	}
+	puts("One lab key installed in RAM. Run phone hostkey before connecting.");
+	return 0;
+invalid:
+	fprintf(stderr, "Invalid public key or write error. No keys changed.\n");
+	return 1;
+}
+
+int hostkey(void)
+{
+	if (access(HOST_PUB, R_OK)) {
+		fprintf(stderr, "Host key pending. Check phone status and phone authorize.\n");
+		return 1;
+	}
+	return fingerprint(HOST_PUB);
+}
+
+int main(int argc, char **argv)
+{
+	const char *cmd = argc == 2 ? argv[1] : "";
+
+	if (!strcmp(cmd, "init"))
+		return supervise();
+	if (!strcmp(cmd, "keys"))
+		return keys(true);
+	if (!strcmp(cmd, "status"))
+		return status();
+	if (!strcmp(cmd, "power"))
+		return regulators();
+	if (!strcmp(cmd, "watchdog"))
+		return watch_timers();
+	if (!strcmp(cmd, "authorize"))
+		return authorize();
+	if (!strcmp(cmd, "hostkey"))
+		return hostkey();
+	if (!strcmp(cmd, "poweroff") || !strcmp(cmd, "reboot") || !strcmp(cmd, "fastboot"))
+		return request_action(cmd);
+	puts("phone status | keys | power | watchdog | authorize | hostkey");
+	puts("phone poweroff | reboot | fastboot");
+	return argc == 1 || !strcmp(cmd, "help") ? 0 : 2;
+}

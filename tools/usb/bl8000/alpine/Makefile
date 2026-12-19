@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-2.0
+# External Alpine tools; independent of the kernel build.
+TARGET_CC ?= aarch64-linux-gnu-gcc
+HOSTCC ?= cc
+OUT ?= out
+WARN := -Wall -Wextra -Wformat=2 -Werror
+SOURCES := phone.c keys.c supervise.c
+
+.PHONY: all check
+all: $(OUT)/phone
+
+$(OUT)/phone: $(SOURCES) phone.h press.h Makefile
+	mkdir -p "$(OUT)"
+	$(TARGET_CC) -std=gnu11 -Os $(WARN) $(CFLAGS) -static -s $(SOURCES) $(LDFLAGS) -o "$@"
+
+check: $(OUT)/press-test
+	"$(OUT)/press-test"
+	sh -n init
+	sh -n usb.sh
+	sh -n ssh.sh
+	bash -n arch-link.sh
+	bash -n build-release.sh
+	python3 -B check_image.py --help >/dev/null
+	python3 -B tests/test_host.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_keypad.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_scp.py
+	python3 -B test_pack.py -v
+
+$(OUT)/press-test: test_press.c press.h Makefile
+	mkdir -p "$(OUT)"
+	$(HOSTCC) -std=c11 -O2 $(WARN) test_press.c -o "$@"

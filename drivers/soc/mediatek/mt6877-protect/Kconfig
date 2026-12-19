@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-2.0
+if MACH_MT6877 && ARM64 && OF && HAVE_ARM_SMCCC
+
+config MTK_DEVAPC
+	bool "MediaTek MT6877 device access violation interrupts"
+	depends on COMMON_CLK
+	help
+	  Enable the in-kernel DEVAPC violation notification and
+	  acknowledgement paths. Access permissions remain with firmware.
+
+config DEVAPC_ARCH_V2
+	bool
+	default y if MTK_DEVAPC
+
+config DEVAPC_MT6877
+	bool
+	default y if DEVAPC_ARCH_V2 && MTK_DEVAPC
+
+config MTK_DEVMPU
+	bool "MediaTek MT6877 device MPU violation interrupts"
+	help
+	  Receive the device MPU interrupt and call the firmware
+	  violation service for device_mpu_low.
+
+config DEVMPU_MT6877
+	bool
+	default y if MTK_DEVMPU
+
+config MTK_SYSTRACKER_V2
+	bool "MediaTek MT6877 system bus timeout monitoring"
+	depends on HAS_IOMEM
+	help
+	  Preserve the previous bus status, then program the two BUS_DBG
+	  timers and the shared INFRACFG control. No debug controls.
+
+endif

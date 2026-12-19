@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Exercise scp_sync_boot_opp with in-memory registers and a scripted peer.
+ * Nothing in this executable can open a device or write a real register.
+ */
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <errno.h>
+
+typedef uint32_t u32;
+typedef int32_t s32;
+#define __iomem
+#define READ_ONCE(v) (v)
+#define BIT(i) (1U << (i))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define dev_err(...) ((void)0)
+#define dev_info(...) ((void)0)
+#define lockdep_assert_held(x) ((void)0)
+#define spin_lock_irqsave(x, f) ((f) = 0)
+#define spin_unlock_irqrestore(x, f) ((void)(f))
+#define SCP_ONLINE 1
+#define mtk_pm_qos_request(type) sim_vote
+
+struct request { struct { int prio; } node; };
+struct mt6877_scp {
+	int state, pmic;
+	uint8_t *core[1], *cfg;
+	bool clk_on, resource;
+	struct { u32 mhz, gear, vcore_index, spm; } opp;
+	struct request vcore_req;
+};
+
+static uint8_t regs[128], cfg[128];
+static u32 current, reread, on_wake, ack;
+static int sim_vote, trim, selector, awake, set_voltage, ipis, attempts;
+static int sequence, voltage_order, spm_order, request_order;
+static bool busy, reset, change_on_pmic, smc_error;
+static u32 readl(void *p)
+{
+	assert(p == regs + SCP_CORE_CURRENT);
+	return current;
+}
+static void writel(u32 value, void *p)
+{
+	if (p == regs + SCP_CORE_EXPECTED) {
+		assert(value == 310);
+		current = reread;
+	} else {
+		assert(p == cfg + SCP_CFG_SPM_OPP && value == 8);
+		spm_order = ++sequence;
+	}
+}
+static int regmap_read(int pmic, int reg, unsigned int *val)
+{
+	assert(pmic && reg == 0x15aa);
+	if (selector < 0)
+		return -EIO;
+	*val = selector;
+	if (change_on_pmic)
+		current = 360;
+	return 0;
+}
+static int mt6877_dvfsrc_vcore_uv(u32 idx)
+{
+	assert(idx == 4);
+	return trim;
+}
+static int mt6877_dvfsrc_check_scp(unsigned int gear)
+{
+	assert(gear == 0);
+	return 0;
+}
+static int mtk_pm_qos_update_request(struct request *req, int gear)
+{
+	sim_vote = req->node.prio = gear;
+	return 0;
+}
+static int scp_set_sshub(struct mt6877_scp *s, unsigned int uv)
+{
+	assert(s->state == SCP_ONLINE && (int)uv == trim);
+	if (trim < 550000)
+		assert(current == 310);
+	voltage_order = ++sequence;
+	set_voltage++;
+	return 0;
+}
+static int scp_awake_locked(struct mt6877_scp *s, bool on)
+{
+	(void)s;
+	awake += on ? 1 : -1;
+	if (on)
+		current = on_wake;
+	return 0;
+}
+static int scp_resource_req(struct mt6877_scp *s, unsigned int mask)
+{
+	if (smc_error && mask)
+		return -EIO;
+	s->resource = !!mask;
+	return 0;
+}
+static int scp_boot_clock(struct mt6877_scp *s, bool on)
+{
+	s->clk_on = on;
+	return 0;
+}
+static void udelay(int delay)
+{
+	assert(delay == 2000);
+}
+static int scp_ipi_freq_locked(struct mt6877_scp *s)
+{
+	assert(s->resource && s->clk_on && awake == 1);
+	attempts++;
+	if (busy)
+		return -EBUSY;
+	ipis++;
+	request_order = ++sequence;
+	if (reset)
+		s->state = 0;
+	current = ack;
+	return 0;
+}
+
+/* DRIVER */
+
+static void start(u32 mhz)
+{
+	current = reread = on_wake = mhz;
+	sim_vote = SCP_VCORE_DEFAULT;
+	trim = 550000;
+	selector = (24 << 4) | 1;
+	ack = 310;
+	awake = set_voltage = ipis = attempts = 0;
+	sequence = voltage_order = spm_order = request_order = 0;
+	busy = reset = change_on_pmic = smc_error = false;
+}
+
+static void expect(int result)
+{
+	struct mt6877_scp s = {
+		.state = SCP_ONLINE, .pmic = 1, .core = {regs}, .cfg = cfg,
+		.opp = {310, 0, 4, 8}, .vcore_req.node.prio = SCP_VCORE_DEFAULT
+	};
+
+	assert(scp_sync_boot_opp(&s) == result);
+	assert(!awake && !s.resource && !s.clk_on);
+}
+
+int main(void)
+{
+	const u32 invalid[] = {0, 700, 0xfffe, 0xffffffff};
+	const int bad_pmic[] = {0, 0xffff, -1};
+	unsigned int i;
+
+	start(310); expect(0); assert(!attempts && !set_voltage);
+	for (i = 0; i < ARRAY_SIZE(invalid); i++) {
+		start(invalid[i]); expect(-ERANGE); assert(!attempts && !set_voltage);
+		start(0xffff); reread = invalid[i]; expect(-ERANGE);
+		assert(!attempts && !set_voltage);
+	}
+	for (i = 0; i < ARRAY_SIZE(bad_pmic); i++) {
+		start(0xffff); selector = bad_pmic[i]; expect(-EIO);
+		assert(!attempts && !set_voltage);
+	}
+	start(0xffff); reread = 310; expect(0); assert(!ipis && !set_voltage);
+	start(0xffff); on_wake = 310; expect(0); assert(!ipis && !set_voltage);
+	start(0xffff); on_wake = 360; expect(0);
+	assert(ipis == 1 && request_order < voltage_order);
+	start(0xffff); on_wake = 26; expect(0);
+	assert(ipis == 1 && voltage_order < request_order);
+	start(0xffff); trim = 575000; expect(0);
+	assert(set_voltage == 1 && ipis == 1 &&
+	       voltage_order < spm_order && spm_order < request_order);
+	start(0xffff); trim = 518750; expect(0);
+	assert(set_voltage == 1 && ipis == 1 &&
+	       spm_order < request_order && request_order < voltage_order);
+	start(0xffff); trim = 518750; ack = 0xffff; expect(-ETIMEDOUT);
+	assert(!set_voltage && ipis == 50);
+	start(0xffff); change_on_pmic = true; expect(-EAGAIN);
+	assert(!set_voltage && !attempts);
+	start(0xffff); reset = true; trim = 518750; expect(-ESHUTDOWN);
+	assert(!set_voltage);
+	start(360); ack = 360; expect(-ETIMEDOUT); assert(!set_voltage);
+	start(400); busy = true; expect(-EBUSY); assert(attempts == 50 && !ipis);
+	start(624); smc_error = true; expect(-EIO); assert(!ipis && !set_voltage);
+	start(26); sim_vote = 2; expect(-EBUSY); assert(!attempts && !set_voltage);
+	start(0xffff); trim = -ENODEV; expect(-ENODEV);
+	assert(!attempts && !set_voltage);
+	puts("SCP simulated I/O: order, acknowledgements, resets and cleanup passed.");
+	return 0;
+}

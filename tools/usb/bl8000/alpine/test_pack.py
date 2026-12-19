@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Run with python3 -B test_pack.py. Set BL8000_BASE and BL8000_APKS for
+the optional offline archive checks. No target code is executed.
+"""
+
+import base64
+import gzip
+import hashlib
+import os
+from pathlib import Path
+import stat
+import struct
+import tempfile
+import unittest
+import zlib
+
+import pack
+
+
+def example_elf(extra=None):
+    """Minimal ELF fixture for the host parser, never an installable phone."""
+    ident = b"\x7fELF\x02\x01\x01" + bytes(9)
+    count = 2 if extra else 1
+    addr = 0x400000
+    size = 64 + count * 56 + 16
+    ehdr = struct.pack("<16sHHIQQQIHHHHHH", ident, 2, 183, 1, addr + size - 16,
+                       64, 0, 0, 64, 56, count, 0, 0, 0)
+    load = struct.pack("<II6Q", 1, 5, 0, addr, 0, size, size, 4096)
+    segment = struct.pack("<II6Q", extra, 4, size - 16, 0, 0, 16, 16, 8) if extra else b""
+    return ehdr + load + segment + struct.pack("<QQ", 1, 0)
+
+
+KEY = b"ssh-ed25519 " + base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + bytes(range(32)))
+
+
+class Checks(unittest.TestCase):
+    def test_arm64_gzip(self):
+        image = bytes(56) + b"ARM\x64" + bytes(4)
+        zipped = pack.kernel_gzip(image)
+        self.assertEqual(zipped[:3], b"\x1f\x8b\x08")
+        self.assertEqual(gzip.decompress(zipped), image)
+        self.assertEqual(pack.kernel_gzip(zipped), zipped)
+        with self.assertRaisesRegex(ValueError, "double gzip"):
+            pack.kernel_gzip(gzip.compress(zipped))
+        for bad in (b"not an Image", bytes(64), gzip.compress(bytes(64)),
+                    zipped + zipped, zipped[:-1], zipped[:-1] + b"\xff"):
+            with self.assertRaises((ValueError, zlib.error)):
+                pack.kernel_gzip(bad)
+
+    def test_elf(self):
+        elf = example_elf()
+        pack.check_phone(elf)
+        for bad in (b"", elf[:-1], elf[:18] + b"\x3e\0" + elf[20:],
+                    example_elf(2), example_elf(3), elf[:24] + bytes(8) + elf[32:]):
+            with self.assertRaises(ValueError):
+                pack.check_phone(bad)
+
+    def test_public_key(self):
+        self.assertEqual(pack.public_key(KEY + b" lab@host\r\n"), KEY + b"\n")
+        for bad in (b"", b"restrict " + KEY, b"ssh-ed25519 AAAA", KEY + b"\n" + KEY,
+                    KEY + b"\n\n", KEY + b"\0", b"-----BEGIN OPENSSH PRIVATE KEY-----",
+                    KEY.replace(b"ssh-ed25519", b"ssh-rsa")):
+            with self.assertRaises(ValueError):
+                pack.public_key(bad)
+
+    def test_newc(self):
+        root = pack.Node(1, stat.S_IFDIR | 0o755, links=2)
+        link = pack.Node(2, stat.S_IFLNK | 0o777, data=b"/bin/busybox")
+        file = pack.Node(3, stat.S_IFREG | 0o600, data=b"12345")
+        nodes = {".": root, "sh": link, "f": file}
+        raw = pack.write_newc(nodes)
+        self.assertEqual(pack.parse_newc(raw), nodes)
+        for bad in (raw[:110], raw + b"other", pack.write_newc({".": root, "../bad": file}),
+                    pack.write_newc({".": root, "a": link, "a/b": file}),
+                    pack.write_newc({".": root, "a": file, "b": file}),
+                    pack.write_newc({".": root, "f": pack.Node(2, file.mode, links=2)})):
+            with self.assertRaises(ValueError):
+                pack.parse_newc(bad)
+
+    def test_pin_and_output(self):
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            pack.assemble(b"wrong base", b"", b"", Path("."))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in pack.APKS:
+                (root / name).write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                list(pack.ssh_programs(root))
+            out = root / "boot.img"
+            pack.publish(out, b"original")
+            with self.assertRaises(FileExistsError):
+                pack.publish(out, b"changed")
+            self.assertEqual(out.read_bytes(), b"original")
+
+
+@unittest.skipUnless(os.getenv("BL8000_BASE") and os.getenv("BL8000_APKS"),
+                     "provide BL8000_BASE and BL8000_APKS for offline integration")
+class PinnedArchive(unittest.TestCase):
+    def test_in_memory(self):
+        base = Path(os.environ["BL8000_BASE"]).read_bytes()
+        apks = Path(os.environ["BL8000_APKS"])
+        header, kernel, ramdisk, dtb = pack.split_boot(base)
+        original = gzip.decompress(ramdisk)
+        before = pack.parse_newc(original)
+        self.assertEqual(pack.write_newc(before), original)
+        self.assertEqual(pack.join_boot(header, kernel, ramdisk, dtb), base)
+        self.assertEqual(len(before), 516)
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            for name in ("init", "usb.sh", "ssh.sh", "sshd_config", "mdev.conf"):
+                (assets / name).write_bytes(b"# " + name.encode() + b"\n")
+            for mode, key in (("ncm", None), ("ecm", KEY), ("acm", None)):
+                with self.subTest(mode=mode):
+                    image = pack.assemble(base, kernel, example_elf(), apks, mode, key, assets)
+                    new, zipped, archive, tree = pack.split_boot(image)
+                    self.assertEqual(dtb, tree)
+                    self.assertEqual(gzip.decompress(zipped), kernel)
+                    for a, b in ((0, 8), (12, 16), (20, 576), (596, 2048)):
+                        self.assertEqual(header[a:b], new[a:b])
+                    self.assertEqual(new[576:596], hashlib.sha1(
+                        b"".join(s + len(s).to_bytes(4, "little")
+                                 for s in (zipped, archive, b"", b"", dtb)),
+                        usedforsecurity=False).digest())
+                    nodes = pack.parse_newc(gzip.decompress(archive))
+                    changed = {"init", "etc/passwd", "etc/shadow", "etc/group", "var/empty"}
+                    for path in before.keys() - changed:
+                        self.assertEqual(before[path], nodes[path], path)
+                    self.assertEqual(nodes["etc/bl8000/usb"].data, mode.encode() + b"\n")
+                    auth = nodes.get("etc/bl8000/authorized_keys")
+                    if key is None:
+                        self.assertIsNone(auth)
+                    else:
+                        self.assertEqual((auth.mode, auth.data), (0o100644, KEY + b"\n"))
+                    self.assertEqual(nodes["sbin/phone"].data, example_elf())
+                    self.assertEqual(nodes["etc/ssh/sshd_config"].mode, 0o100600)
+                    self.assertEqual(nodes["etc/mdev.conf"].mode, 0o100644)
+                    self.assertEqual(nodes["var/empty"].mode, 0o40755)
+                    for name in ("init", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "sbin/phone"):
+                        self.assertEqual(nodes[name].mode, 0o100755)
+                    for path, data in pack.ssh_programs(apks):
+                        self.assertEqual(nodes[path].mode, 0o100755)
+                        self.assertEqual(nodes[path].data, data)
+                    for path, dev in (("dev/console", (5, 1)), ("dev/null", (1, 3)),
+                                      ("dev/kmsg", (1, 11))):
+                        node = nodes[path]
+                        self.assertTrue(stat.S_ISCHR(node.mode))
+                        self.assertEqual((node.rmajor, node.rminor), dev)
+                    home = nodes["home/lab"]
+                    self.assertEqual((home.mode, home.uid, home.gid), (0o40700, 2200, 2200))
+                    self.assertIn(b"lab:x:2200:2200:", nodes["etc/passwd"].data)
+                    self.assertIn(b"lab:x:2200:\n", nodes["etc/group"].data)
+                    self.assertIn(b"lab:*:::::::\n", nodes["etc/shadow"].data)
+
+
+if __name__ == "__main__":
+    unittest.main()
