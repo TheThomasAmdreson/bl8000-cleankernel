@@ -174,6 +174,16 @@ config BACKLIGHT_CLASS_DEVICE
 
 if BACKLIGHT_CLASS_DEVICE
 
+config BACKLIGHT_BL8000
+	bool "Blackview BL8000 main panel brightness (LK handoff)"
+	depends on BACKLIGHT_CLASS_DEVICE=y && FB_BL8000_LK
+	depends on COMMON_CLK_MT6877 && COMMON_CLK && MFD_SYSCON
+	help
+	  Adopt an already configured MT6877 display PWM on the main
+	  ILI7807S display. Keep the clock source, period, pin routing
+	  and bootloader brightness until an explicit backlight request.
+	  This driver does not control panel power or the rear display.
+
 config BACKLIGHT_ATMEL_LCDC
 	bool "Atmel LCDC Contrast-as-Backlight control"
 	depends on FB_ATMEL

@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Little-endian host fixtures for the main display only. */
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "pixels.h"
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define ALIGN(n, a) (((n) + (a) - 1) & ~((a) - 1))
+#define IS_ALIGNED(n, a) (!((n) & ((a) - 1)))
+#define SZ_64K (65536u)
+#define BL_MAX 255U
+#define LK_PERIOD 1023U
+static u32 get_unaligned_le32(const void *p)
+{
+	const u8 *a = p;
+
+	return a[0] | (u32)a[1] << 8 | (u32)a[2] << 16 | (u32)a[3] << 24;
+}
+static u64 get_unaligned_le64(const void *p)
+{
+	return get_unaligned_le32(p) | (u64)get_unaligned_le32((const u8 *)p + 4) << 32;
+}
+/* LAYOUT */
+/* WIDTH */
+
+struct test_fb { char *screen_buffer; };
+struct bl8000_fb { u8 *vram; struct test_fb *info; };
+static int cleans;
+#define __clean_dcache_area_poc(p, n) do { assert((p) && (n)); cleans++; } while (0)
+#define wmb() ((void)0)
+/* COPY */
+
+static void put32(u8 *p, u32 v)
+{
+	unsigned int i;
+
+	for (i = 0; i < 4; i++)
+		p[i] = v >> (8 * i);
+}
+
+static void test_tag(void)
+{
+	struct bl8000_layout out;
+	u8 storage[69] = {0}, *tag = storage + 1;
+	int i;
+
+	assert(BL_WIDTH == BL_W && BL_HEIGHT == BL_H && BL_PITCH == BL_STRIDE);
+	assert(BL_FRAME == 0xa3a000 && BL_VRAM == 0x1eb0000);
+	put32(tag, 0x78000000);
+	put32(tag + 8, 1);
+	put32(tag + 12, 6000);
+	put32(tag + 16, 0x1eb0000);
+	memcpy(tag + 20, "ili7807s_fhdp_dsi_vdo_auo_rt4831_ls", 36);
+	put32(tag + 60, (35u << 16) | 1080);
+	put32(tag + 64, (35u << 16) | 2460);
+	assert(!bl8000_read_layout(tag, 68, &out));
+	assert(out.panel == BL8000_PANEL_LS && out.fps100 == 6000);
+	for (i = 0; i < 68; i++)
+		assert(bl8000_read_layout(tag, i, &out) < 0);
+	memcpy(tag + 53, "dj", 2);
+	assert(!bl8000_read_layout(tag, 68, &out) && out.panel == BL8000_PANEL_DJ);
+	tag[55] = 'Z';
+	assert(bl8000_read_layout(tag, 68, &out) < 0);
+	tag[55] = 0;
+	tag[8] = 0;
+	assert(bl8000_read_layout(tag, 68, &out) < 0);
+	tag[8] = 1;
+	tag[62] ^= 1;
+	assert(bl8000_read_layout(tag, 68, &out) < 0);
+	tag[62] ^= 1;
+	tag[65] ^= 1;
+	assert(bl8000_read_layout(tag, 68, &out) < 0);
+	tag[65] ^= 1;
+	put32(tag + 16, 0x1be0000);
+	assert(bl8000_read_layout(tag, 68, &out) < 0);
+	put32(tag + 16, 0x1eb0000);
+	put32(tag, 0x78000001);
+	assert(bl8000_read_layout(tag, 68, &out) < 0);
+	put32(tag, 0x7fff0000);
+	assert(bl8000_read_layout(tag, 68, &out) < 0);
+	put32(tag, 0x38000000);
+	assert(bl8000_read_layout(tag, 68, &out) < 0);
+	put32(tag, 0x78000000);
+	tag[4] = 1;
+	assert(bl8000_read_layout(tag, 68, &out) < 0);
+}
+
+int main(void)
+{
+	struct test_fb info = { .screen_buffer = calloc(1, BL_BYTES) };
+	struct bl8000_fb fb = { .vram = malloc(BL_VRAM), .info = &info };
+	u32 *row = (u32 *)info.screen_buffer;
+	unsigned int i;
+
+	test_tag();
+	assert(fb.vram && row);
+	assert(parse_level("0") == 0 && parse_level("255") == 255);
+	assert(parse_level("256") < 0 && parse_level("-1") < 0);
+	assert(parse_level("00x") < 0 && parse_level("") < 0);
+	assert(parse_level("0000") < 0);
+	assert(!bl8000_width(0) && bl8000_width(255) == 1023);
+	for (i = 1; i < 256; i++) {
+		assert(bl8000_width(i) > bl8000_width(i - 1));
+		assert(bl8000_width(i) >> 2 == i);
+	}
+	assert(pattern_row(row, 0, "red") == 0 && row[1] == 0xffff0000);
+	assert(row[1080] == 0xff000000 && row[1087] == 0xff000000);
+	assert(pattern_row(row, 1, "bad") == -EINVAL);
+	assert(pattern_row(row, BL_H, "red") == -EINVAL);
+	for (i = 0; i < BL_H; i++)
+		assert(!pattern_row(row + i * (BL_PITCH / 4), i, "bars"));
+
+	memset(fb.vram, 0x5a, BL_VRAM);
+	bl8000_copy_rows(&fb, 4, 6);
+	assert(cleans == 2);
+	for (i = 0; i < BL_VRAM; i++) {
+		unsigned int off = i % BL_FRAME;
+		u8 expect = i < 3 * BL_FRAME && i / BL_FRAME != 1 &&
+			off >= 4 * BL_PITCH && off < 6 * BL_PITCH ?
+			(u8)info.screen_buffer[off] : 0x5a;
+
+		assert(fb.vram[i] == expect);
+	}
+	bl8000_copy_rows(&fb, 0, BL_H);
+	assert(!memcmp(fb.vram, info.screen_buffer, BL_BYTES));
+	assert(!memcmp(fb.vram + 2 * BL_FRAME, info.screen_buffer, BL_BYTES));
+	assert(fb.vram[BL_BYTES] == 0x5a && fb.vram[BL_FRAME] == 0x5a);
+	assert(fb.vram[BL_VRAM - 1] == 0x5a);
+	free(info.screen_buffer);
+	free(fb.vram);
+	puts("Display layout, bounds, PWM conversion and two-page copy passed.");
+	return 0;
+}

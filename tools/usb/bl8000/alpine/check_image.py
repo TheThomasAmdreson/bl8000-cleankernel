@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Read-only, offline checks specific to the three BL8000 0.2 boot images."""
+"""Read-only, offline checks specific to the three BL8000 0.3 boot images."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -18,6 +18,8 @@ MTK_TINYSYS_SCP_RV_SUPPORT SYSCON_REBOOT_MODE UNIX98_PTYS SIGNALFD
 USB_MTU3_MT6877 USB_CONFIGFS_ACM USB_CONFIGFS_NCM USB_CONFIGFS_ECM
 USB_F_NCM USB_F_ECM USB_F_ACM USB_U_ETHER NET INET UNIX SECCOMP_FILTER
 CONFIGFS_FS PROC_FS SYSFS TMPFS UEVENT_HELPER
+FB FB_BL8000_LK FB_DEFERRED_IO FB_SYS_FOPS COMMON_CLK_MT6877_DISPSYS
+BACKLIGHT_LCD_SUPPORT BACKLIGHT_CLASS_DEVICE BACKLIGHT_BL8000
 """.split()
 DTB_HASH = "f77e9bf3991b1ce7e807b73a755fdfc22ef381b2442eee1a1c2ef56561e58b10"
 CMDLINE = b"bootopt=64S3,32N2,64N2 buildvariant=user init=/init"
@@ -45,7 +47,7 @@ def verify(image, mode, config=None, image_raw=None, phone=None):
     raw = pack.gunzip(kernel)
     pack.require(raw[56:60] == b"ARM\x64" and
                  struct.unpack_from("<Q", raw, 8)[0] == 0x80000, "arm64 header")
-    pack.require(b"Linux version 4.19.191-bl8000-0.2 " in raw and b"r383902)" in raw,
+    pack.require(b"Linux version 4.19.191-bl8000-0.3 " in raw and b"r383902)" in raw,
                  "unexpected kernel build or compiler")
     if image_raw is not None:
         pack.require(image_raw == raw, "Image does not match the build")

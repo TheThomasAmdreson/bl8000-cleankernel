@@ -1,0 +1,618 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * BL8000 main display. See Documentation/bl8000/display-handoff.rst.
+ * Keep the active hardware pipeline and give fbdev its own bounded shadow.
+ */
+#include <linux/bitmap.h>
+#include <linux/clk.h>
+#include <linux/clk-provider.h>
+#include <linux/ctype.h>
+#include <linux/fb.h>
+#include <linux/initrd.h>
+#include <linux/io.h>
+#include <linux/kernel.h>
+#include <linux/kobject.h>
+#include <linux/mfd/syscon.h>
+#include <linux/mm.h>
+#include <linux/of_address.h>
+#include <linux/of_graph.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/platform_device.h>
+#include <linux/regmap.h>
+#include <linux/soc/mediatek/bl8000-display.h>
+#include <linux/sysfs.h>
+#include <linux/vmalloc.h>
+#include <linux/workqueue.h>
+#include <asm/cacheflush.h>
+#include <asm/sections.h>
+#include <dt-bindings/clock/mt6877-clk.h>
+
+#include "bl8000-layout.h"
+
+#define BL_PG_MASK		BIT(18)
+#define BL_UPDATE_MS		80
+
+struct bl8000_fb {
+	struct bl8000_layout layout;
+	struct fb_info *info;
+	struct fb_deferred_io defio;
+	struct delayed_work copy;
+	spinlock_t dirty_lock;
+	DECLARE_BITMAP(rows, BL_HEIGHT);
+	u32 palette[16];
+	u8 *vram;
+	struct clk *domain;
+	struct clk *gates[CLK_MM_NR_CLK];
+	struct clk *pwm;
+	unsigned long held;
+	struct regmap *spm;
+	const char *step;
+	int link;
+	int result;
+};
+
+/* Single built-in owner. No bind/unbind or hot removal of this boot display. */
+static struct bl8000_fb main_fb = {
+	.step = "pending",
+	.link = -EPROBE_DEFER,
+};
+
+int bl8000_display_ready(void)
+{
+	/* Paired with publication of the checked pipeline in bl8000_init. */
+	return smp_load_acquire(&main_fb.link);
+}
+
+static const char *panel_name(enum bl8000_panel_id panel)
+{
+	switch (panel) {
+	case BL8000_PANEL_LS:
+		return "LS";
+	case BL8000_PANEL_DJ:
+		return "DJ";
+	default:
+		return "unknown";
+	}
+}
+
+static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr,
+			   char *buf)
+{
+	struct bl8000_fb *fb = &main_fb;
+
+	return scnprintf(buf, PAGE_SIZE,
+			 "stage=%s result=%d link=%d panel=%s fps100=%u vram=%u gates=%08lx\n",
+			 fb->step, fb->result, bl8000_display_ready(),
+			 panel_name(fb->layout.panel),
+			 fb->layout.fps100, fb->layout.size, fb->held);
+}
+
+static struct kobj_attribute status_attr = __ATTR_RO(status);
+
+static enum bl8000_panel_id __init bl8000_panel_endpoint(void)
+{
+	struct device_node *host, *ep, *panel;
+	struct resource res;
+	enum bl8000_panel_id id = 0;
+	u32 reg;
+
+	host = of_find_compatible_node(NULL, NULL, "mediatek,mt6877-dsi");
+	if (!host || !of_device_is_available(host) ||
+	    of_address_to_resource(host, 0, &res) ||
+	    res.start != 0x14013000 || resource_size(&res) != SZ_4K)
+		goto put_host;
+	ep = of_graph_get_next_endpoint(host, NULL);
+	if (!ep)
+		goto put_host;
+	panel = of_graph_get_remote_port_parent(ep);
+	of_node_put(ep);
+	if (panel && panel->parent == host && of_device_is_available(panel) &&
+	    !of_property_read_u32(panel, "reg", &reg)) {
+		if (!reg && of_device_is_compatible(panel,
+						   "truly,ili7807s,120hz,vdo"))
+			id = BL8000_PANEL_LS;
+		else if (reg == 1 &&
+			 of_device_is_compatible(panel,
+						 "truly,ili7807s,120hz,vdo,dj"))
+			id = BL8000_PANEL_DJ;
+	}
+	of_node_put(panel);
+put_host:
+	of_node_put(host);
+	return id;
+}
+
+static bool __init framebuffer_block(const struct device_node *np)
+{
+	const char *name = kbasename(np->full_name);
+
+	if (strncmp(name, "mblock-", 7))
+		return false;
+	name += 7;
+	if (!isdigit(*name))
+		return false;
+	while (isdigit(*name))
+		name++;
+	return !strcmp(name, "-framebuffer") &&
+		of_device_is_compatible(np, "mediatek,framebuffer");
+}
+
+static bool __init overlap(u64 base, u64 size, u64 other, u64 length)
+{
+	if (!size || !length)
+		return false;
+	return base <= other ? other - base < size : base - other < length;
+}
+
+/*
+ * LK +0x397a reserves a mapped RAM mblock. Even an accurate tag is not
+ * proof that the reservation survived. Never reserve arbitrary RAM late
+ * and never ioremap() the arm64 linear mapping with conflicting attributes.
+ */
+static int __init bl8000_reservation(struct bl8000_fb *fb)
+{
+	struct bl8000_layout *l = &fb->layout;
+	struct device_node *root, *np;
+	struct reserved_mem *r;
+	const __be32 *reg;
+	unsigned long pfn, limit;
+	u64 base, size;
+	int len, i, matches = 0;
+
+	if (overlap(l->base, l->size, __pa_symbol(_text), _end - _text))
+		return -EBUSY;
+#ifdef CONFIG_BLK_DEV_INITRD
+	if (initrd_start && overlap(l->base, l->size, __pa(initrd_start),
+				   initrd_end - initrd_start))
+		return -EBUSY;
+#endif
+	root = of_find_node_by_path("/reserved-memory");
+	if (!root)
+		return -ENOENT;
+	if (!of_device_is_available(root) || of_n_addr_cells(root) != 2 ||
+	    of_n_size_cells(root) != 2 ||
+	    !of_find_property(root, "ranges", &len) || len) {
+		of_node_put(root);
+		return -EINVAL;
+	}
+	for_each_available_child_of_node(root, np) {
+		r = of_reserved_mem_lookup(np);
+		reg = of_get_property(np, "reg", &len);
+		if (!reg) {
+			if (r && overlap(l->base, l->size, r->base, r->size))
+				goto invalid;
+			continue;
+		}
+		if (len < 16 || len % 16)
+			goto invalid;
+		for (i = 0; i < len / 4; i += 4) {
+			base = of_read_number(reg + i, 2);
+			size = of_read_number(reg + i + 2, 2);
+			if (!overlap(l->base, l->size, base, size))
+				continue;
+			if (len != 16 || !r || !framebuffer_block(np) ||
+			    base != l->base || size != l->size ||
+			    r->base != base || r->size != size ||
+			    of_property_read_bool(np, "no-map") ||
+			    of_property_read_bool(np, "reusable"))
+				goto invalid;
+			matches++;
+		}
+	}
+	of_node_put(root);
+	if (matches != 1)
+		return -ENOENT;
+
+	limit = PHYS_PFN(l->base + l->size);
+	for (pfn = PHYS_PFN(l->base); pfn < limit; pfn++)
+		if (!pfn_valid(pfn) || !PageReserved(pfn_to_page(pfn)))
+			return -EPERM;
+	fb->vram = __va(l->base);
+	return 0;
+invalid:
+	of_node_put(np);
+	of_node_put(root);
+	return -EINVAL;
+}
+
+/* Match both SPM status banks and the DISP controller before touching MM.
+ * No global clk_ignore_unused, reset, forced ACK or voltage change.
+ */
+static int bl8000_power_ok(struct regmap *spm)
+{
+	unsigned int first, second, ctrl;
+	int ret;
+
+	ret = regmap_read(spm, 0xef0, &first);
+	if (!ret)
+		ret = regmap_read(spm, 0xef4, &second);
+	if (!ret)
+		ret = regmap_read(spm, 0xe48, &ctrl);
+	if (ret)
+		return ret;
+	if (!(first & second & BL_PG_MASK) ||
+	    (ctrl & (BIT(0) | BIT(1) | BIT(4) | BIT(8) | BIT(12))) != BIT(0))
+		return -EHOSTDOWN;
+	return 0;
+}
+
+/*
+ * The LK display never releases its buffers. Keep the matching CCF references
+ * for the full boot, including after a later fbdev allocation failure.
+ * Dropping the last reference on error would tear down the inherited path.
+ */
+static int __init bl8000_keep_clocks(struct bl8000_fb *fb)
+{
+	struct of_phandle_args spec = { .args_count = 1 };
+	struct device_node *pwm;
+	struct clk *clk, *mux;
+	int ret;
+	unsigned int i;
+
+	/* Independent of the buffer layout: don't extinguish an inherited
+	 * LCD if LK supplied a malformed tag or a bad memory reservation.
+	 */
+	pwm = of_find_compatible_node(NULL, NULL, "mediatek,mt6877-disp-pwm");
+	if (pwm && of_device_is_available(pwm)) {
+		clk = of_clk_get_by_name(pwm, "main");
+		mux = of_clk_get_by_name(pwm, "mm");
+		if (!IS_ERR(clk)) {
+			if (!IS_ERR(mux) &&
+			    !strcmp(__clk_get_name(clk), "ifrao_disp_pwm") &&
+			    !strcmp(__clk_get_name(mux), "disp_pwm_sel") &&
+			    __clk_is_enabled(mux) && __clk_is_enabled(clk) &&
+			    !clk_prepare_enable(clk))
+				fb->pwm = clk;
+			else
+				clk_put(clk);
+		}
+		if (!IS_ERR(mux))
+			clk_put(mux);
+	}
+	of_node_put(pwm);
+
+	fb->step = "spm";
+	fb->spm = syscon_regmap_lookup_by_compatible("mediatek,mt6877-scpsys");
+	if (IS_ERR(fb->spm))
+		return PTR_ERR(fb->spm);
+	ret = bl8000_power_ok(fb->spm);
+	if (ret)
+		return ret;
+
+	fb->step = "power-clock";
+	spec.np = of_find_compatible_node(NULL, NULL, "mediatek,mt6877-scpsys");
+	if (!spec.np)
+		return -ENODEV;
+	spec.args[0] = CLK_PG_DISP;
+	clk = of_clk_get_from_provider(&spec);
+	of_node_put(spec.np);
+	if (IS_ERR(clk))
+		return PTR_ERR(clk);
+	if (!clk_hw_is_prepared(__clk_get_hw(clk))) {
+		clk_put(clk);
+		return -EHOSTDOWN;
+	}
+	ret = clk_prepare_enable(clk);
+	if (ret) {
+		clk_put(clk);
+		return ret;
+	}
+	fb->domain = clk;
+	ret = bl8000_power_ok(fb->spm);
+	if (ret)
+		return ret;
+
+	fb->step = "display-clocks";
+	spec.np = of_find_compatible_node(NULL, NULL,
+					  "mediatek,mt6877-dispsys");
+	if (!spec.np)
+		return -ENODEV;
+	for (i = 0; i < CLK_MM_NR_CLK; i++) {
+		spec.args[0] = i;
+		clk = of_clk_get_from_provider(&spec);
+		if (IS_ERR(clk)) {
+			ret = PTR_ERR(clk);
+			break;
+		}
+		if (!__clk_is_enabled(clk)) {
+			clk_put(clk);
+			continue;
+		}
+		ret = clk_prepare_enable(clk);
+		if (ret) {
+			clk_put(clk);
+			break;
+		}
+		fb->gates[i] = clk;
+		fb->held |= BIT(i);
+	}
+	of_node_put(spec.np);
+	if (ret)
+		return ret;
+	if (!(fb->held & BIT(CLK_MM_DSI0)) ||
+	    !(fb->held & BIT(CLK_MM_DISP_RDMA0)) ||
+	    !(fb->held & (BIT(CLK_MM_DISP_OVL0) | BIT(CLK_MM_DISP_OVL0_2L))))
+		return -ENOLINK;
+
+	return 0;
+}
+
+/*
+ * +0x1c40 and +0x1fc8 in LK use slots 2 and 0, with a separate layer
+ * in slot 1. Mirror only changed rows into the two main slots. Keep
+ * the linear mapping cacheable, clean to PoC for the display DMA master.
+ */
+static void bl8000_copy_rows(struct bl8000_fb *fb, unsigned int first,
+			      unsigned int end)
+{
+	unsigned int slot;
+	size_t offset, bytes;
+
+	offset = first * BL_PITCH;
+	bytes = (end - first) * BL_PITCH;
+	for (slot = 0; slot <= 2; slot += 2) {
+		u8 *dst = fb->vram + slot * BL_FRAME + offset;
+
+		memcpy(dst, fb->info->screen_buffer + offset, bytes);
+		__clean_dcache_area_poc(dst, bytes);
+	}
+	/* Publish completed cache maintenance before any subsequent update. */
+	wmb();
+}
+
+static void bl8000_copy(struct work_struct *work)
+{
+	struct bl8000_fb *fb = container_of(to_delayed_work(work),
+					    struct bl8000_fb, copy);
+	DECLARE_BITMAP(rows, BL_HEIGHT);
+	unsigned long flags, first, end;
+
+	spin_lock_irqsave(&fb->dirty_lock, flags);
+	bitmap_copy(rows, fb->rows, BL_HEIGHT);
+	bitmap_zero(fb->rows, BL_HEIGHT);
+	spin_unlock_irqrestore(&fb->dirty_lock, flags);
+
+	for (first = find_first_bit(rows, BL_HEIGHT); first < BL_HEIGHT;
+	     first = find_next_bit(rows, BL_HEIGHT, end)) {
+		end = find_next_zero_bit(rows, BL_HEIGHT, first);
+		bl8000_copy_rows(fb, first, end);
+	}
+}
+
+static void bl8000_dirty(struct fb_info *info, unsigned int first,
+			  unsigned int end)
+{
+	struct bl8000_fb *fb = info->par;
+	unsigned long flags;
+
+	end = min(end, BL_HEIGHT);
+	if (first >= end)
+		return;
+	spin_lock_irqsave(&fb->dirty_lock, flags);
+	bitmap_set(fb->rows, first, end - first);
+	spin_unlock_irqrestore(&fb->dirty_lock, flags);
+	schedule_delayed_work(&fb->copy, msecs_to_jiffies(BL_UPDATE_MS));
+}
+
+static ssize_t bl8000_write(struct fb_info *info, const char __user *buf,
+			    size_t count, loff_t *ppos)
+{
+	loff_t start = *ppos;
+	ssize_t ret;
+
+	if (start < 0 || start > BL_BYTES)
+		return -EINVAL;
+	count = min_t(size_t, count, BL_BYTES - start);
+	if (!count)
+		return 0;
+	ret = fb_sys_write(info, buf, count, ppos);
+	if (ret > 0)
+		bl8000_dirty(info, start / BL_PITCH,
+			      DIV_ROUND_UP(*ppos, BL_PITCH));
+	return ret;
+}
+
+static void bl8000_fillrect(struct fb_info *info,
+			     const struct fb_fillrect *rect)
+{
+	sys_fillrect(info, rect);
+	bl8000_dirty(info, rect->dy, rect->dy + rect->height);
+}
+
+static void bl8000_copyarea(struct fb_info *info,
+			     const struct fb_copyarea *area)
+{
+	sys_copyarea(info, area);
+	bl8000_dirty(info, area->dy, area->dy + area->height);
+}
+
+static void bl8000_imageblit(struct fb_info *info, const struct fb_image *image)
+{
+	sys_imageblit(info, image);
+	bl8000_dirty(info, image->dy, image->dy + image->height);
+}
+
+static void bl8000_mmap_dirty(struct fb_info *info, struct list_head *pages)
+{
+	struct page *page;
+	unsigned long pos;
+
+	list_for_each_entry(page, pages, lru) {
+		pos = page->index << PAGE_SHIFT;
+		if (pos >= BL_BYTES)
+			continue;
+		bl8000_dirty(info, pos / BL_PITCH,
+			      DIV_ROUND_UP(pos + PAGE_SIZE, BL_PITCH));
+	}
+}
+
+static int bl8000_mmap(struct fb_info *info, struct vm_area_struct *vma)
+{
+	unsigned long pages = PAGE_ALIGN(BL_BYTES) >> PAGE_SHIFT;
+
+	if (vma->vm_pgoff >= pages ||
+	    vma_pages(vma) > pages - vma->vm_pgoff ||
+	    (vma->vm_flags & VM_EXEC) || !(vma->vm_flags & VM_SHARED))
+		return -EINVAL;
+	vma->vm_flags &= ~VM_MAYEXEC;
+	return fb_deferred_io_mmap(info, vma);
+}
+
+static int bl8000_setcolreg(unsigned int reg, unsigned int red,
+			    unsigned int green, unsigned int blue,
+			    unsigned int transp, struct fb_info *info)
+{
+	u32 *p = info->pseudo_palette;
+
+	if (reg >= 16)
+		return -EINVAL;
+	p[reg] = 0xff000000 | ((red >> 8) << 16) | ((green >> 8) << 8) |
+		 (blue >> 8);
+	return 0;
+}
+
+static struct fb_ops bl8000_ops = {
+	.owner = THIS_MODULE,
+	.fb_read = fb_sys_read,
+	.fb_write = bl8000_write,
+	.fb_fillrect = bl8000_fillrect,
+	.fb_copyarea = bl8000_copyarea,
+	.fb_imageblit = bl8000_imageblit,
+	.fb_setcolreg = bl8000_setcolreg,
+};
+
+/* No physical address is exported. All CPU access goes to a private fb. */
+static int __init bl8000_publish(struct bl8000_fb *fb)
+{
+	struct fb_info *info;
+	int ret;
+
+	info = framebuffer_alloc(0, NULL);
+	if (!info)
+		return -ENOMEM;
+	info->screen_buffer = vzalloc(PAGE_ALIGN(BL_BYTES));
+	if (!info->screen_buffer) {
+		ret = -ENOMEM;
+		goto free_info;
+	}
+
+	spin_lock_init(&fb->dirty_lock);
+	INIT_DELAYED_WORK(&fb->copy, bl8000_copy);
+	fb->info = info;
+	info->par = fb;
+	info->fbops = &bl8000_ops;
+	info->flags = FBINFO_DEFAULT | FBINFO_VIRTFB;
+	info->screen_size = BL_BYTES;
+	info->pseudo_palette = fb->palette;
+	info->fix = (struct fb_fix_screeninfo) {
+		.id = "bl8000-lk",
+		.type = FB_TYPE_PACKED_PIXELS,
+		.visual = FB_VISUAL_TRUECOLOR,
+		.accel = FB_ACCEL_NONE,
+		.line_length = BL_PITCH,
+		.smem_len = BL_BYTES,
+	};
+	info->var = (struct fb_var_screeninfo) {
+		.xres = BL_WIDTH, .xres_virtual = BL_WIDTH,
+		.yres = BL_HEIGHT, .yres_virtual = BL_HEIGHT,
+		.bits_per_pixel = 32,
+		.red = { 16, 8, 0 }, .green = { 8, 8, 0 },
+		.blue = { 0, 8, 0 }, .transp = { 24, 8, 0 },
+		.width = -1, .height = -1,
+		.activate = FB_ACTIVATE_NOW,
+		.vmode = FB_VMODE_NONINTERLACED,
+	};
+	ret = fb_alloc_cmap(&info->cmap, 16, 0);
+	if (ret)
+		goto free_buffer;
+	fb->defio.delay = msecs_to_jiffies(BL_UPDATE_MS);
+	fb->defio.deferred_io = bl8000_mmap_dirty;
+	info->fbdefio = &fb->defio;
+	fb_deferred_io_init(info);
+	/* fb_deferred_io_init installs an unbounded mmap op in 4.19. */
+	info->fbops->fb_mmap = bl8000_mmap;
+	ret = register_framebuffer(info);
+	if (!ret)
+		return 0;
+	fb_deferred_io_cleanup(info);
+	cancel_delayed_work_sync(&fb->copy);
+	fb_dealloc_cmap(&info->cmap);
+free_buffer:
+	vfree(info->screen_buffer);
+free_info:
+	framebuffer_release(info);
+	fb->info = NULL;
+	return ret;
+}
+
+static int __init bl8000_handoff(struct bl8000_fb *fb)
+{
+	const u8 *tag;
+	enum bl8000_panel_id panel;
+	int len, ret;
+
+	fb->step = "dsi-graph";
+	panel = bl8000_panel_endpoint();
+	if (!panel)
+		return -ENODEV;
+	ret = bl8000_keep_clocks(fb);
+	if (ret)
+		return ret;
+	fb->step = "videolfb";
+	tag = of_get_property(of_chosen, "atag,videolfb", &len);
+	if (!tag)
+		return -ENOENT;
+	ret = bl8000_read_layout(tag, len, &fb->layout);
+	if (ret)
+		return ret;
+	fb->step = "panel-mismatch";
+	if (panel != fb->layout.panel)
+		return -ENODEV;
+	return 0;
+}
+
+static int __init bl8000_register_fb(struct bl8000_fb *fb)
+{
+	int ret;
+
+	fb->step = "reservation";
+	ret = bl8000_reservation(fb);
+	if (ret)
+		return ret;
+	fb->step = "fbdev";
+	ret = bl8000_publish(fb);
+	if (ret)
+		return ret;
+	fb->step = "active";
+	return 0;
+}
+
+static int __init bl8000_init(void)
+{
+	struct bl8000_fb *fb = &main_fb;
+	struct kobject *dir;
+	int ret;
+
+	if (!of_machine_is_compatible("mediatek,MT6877"))
+		return -ENODEV;
+	ret = bl8000_handoff(fb);
+	if (ret == -EPROBE_DEFER)
+		ret = -ENODEV;
+	/* Backlight adoption does not require mapping the framebuffer. */
+	smp_store_release(&fb->link, ret);
+	if (!ret)
+		ret = bl8000_register_fb(fb);
+	fb->result = ret;
+	dir = kobject_create_and_add("bl8000_display", kernel_kobj);
+	if (dir && sysfs_create_file(dir, &status_attr.attr))
+		kobject_put(dir);
+	if (ret)
+		pr_err("BL8000 display: %s failed (%d), keeping USB console\n",
+		       fb->step, ret);
+	else
+		pr_info("BL8000 display: ILI7807S %s, %ux%u stride %u, LK %u/100 Hz\n",
+			panel_name(fb->layout.panel), BL_WIDTH, BL_HEIGHT,
+			BL_PITCH, fb->layout.fps100);
+	return ret;
+}
+fs_initcall_sync(bl8000_init);

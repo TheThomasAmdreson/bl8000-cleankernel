@@ -5,7 +5,7 @@ set -euo pipefail
 export LC_ALL=C
 
 if (( $# < 3 || $# > 4 )); then
-    echo "Usage: $0 original-test.img apk-dir new-output-dir [lab-ed25519.pub]" >&2
+    echo "Usage: $0 base-dir-or-img apk-dir new-output-dir [lab-ed25519.pub]" >&2
     exit 2
 fi
 root=$(cd -- "$(dirname -- "$0")"/../../../.. && pwd -P)
@@ -18,7 +18,7 @@ case "$out" in
 esac
 key=()
 if (( $# == 4 )); then key=(--authorized-key "$(realpath -- "$4")"); fi
-[[ -d $apks && -f $base && ! -e $out && ! -L $out ]] || {
+[[ -d $apks && ( -d $base || -f $base ) && ! -e $out && ! -L $out ]] || {
     echo 'Check input files and select a fresh output directory.' >&2; exit 1
 }
 prefix=${CROSS_COMPILE:-aarch64-linux-gnu-}
@@ -33,14 +33,11 @@ case "$(clang --version)" in
 esac
 # Reject an unrelated input, bad APKs or malformed key before compiling Linux.
 python3 -B - "$src" "$base" "$apks" "${key[@]}" <<'PY'
-import hashlib
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
 import pack
-original = pack.read(Path(sys.argv[2]), pack.SLOT_SIZE)
-pack.require(hashlib.sha256(original).hexdigest() == pack.BASE_SHA256, "wrong base")
-pack.split_boot(original)
+pack.donor(Path(sys.argv[2]))
 list(pack.ssh_programs(Path(sys.argv[3])))
 if len(sys.argv) > 4:
     pack.public_key(pack.read(Path(sys.argv[5]), 8192))
@@ -53,7 +50,7 @@ export BL8000_BASE="$base" BL8000_APKS="$apks"
 make -C "$src" OUT="$out/lab" TARGET_CC="$target" all check 2>&1 | tee "$out/userspace.log"
 img=$out/linux/arch/arm64/boot/Image
 for mode in ncm ecm acm; do
-    dest=$out/BL8000-0.2-$mode.img
+    dest=$out/BL8000-0.3-$mode.img
     python3 -B "$src/pack.py" --kernel "$img.gz" --phone "$out/lab/phone" \
         --usb "$mode" --base "$base" --apks "$apks" --out "$dest" "${key[@]}"
     python3 -B "$src/check_image.py" --config "$out/linux/.config" --raw "$img" \

@@ -4,12 +4,12 @@ TARGET_CC ?= aarch64-linux-gnu-gcc
 HOSTCC ?= cc
 OUT ?= out
 WARN := -Wall -Wextra -Wformat=2 -Werror
-SOURCES := phone.c keys.c supervise.c
+SOURCES := phone.c keys.c supervise.c display.c
 
 .PHONY: all check
 all: $(OUT)/phone
 
-$(OUT)/phone: $(SOURCES) phone.h press.h Makefile
+$(OUT)/phone: $(SOURCES) phone.h press.h pixels.h Makefile
 	mkdir -p "$(OUT)"
 	$(TARGET_CC) -std=gnu11 -Os $(WARN) $(CFLAGS) -static -s $(SOURCES) $(LDFLAGS) -o "$@"
 
@@ -23,6 +23,7 @@ check: $(OUT)/press-test
 	python3 -B check_image.py --help >/dev/null
 	python3 -B tests/test_host.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_keypad.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_display.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_scp.py
 	python3 -B test_pack.py -v
 

@@ -185,6 +185,21 @@ config FB_DEFERRED_IO
 	bool
 	depends on FB
 
+config FB_BL8000_LK
+	bool "Blackview BL8000 main display from LK"
+	depends on FB=y && ARM64 && MACH_MT6877 && OF_RESERVED_MEM
+	depends on COMMON_CLK_MT6877_DISPSYS && MFD_SYSCON && !DRM_MEDIATEK
+	select FB_SYS_FILLRECT
+	select FB_SYS_COPYAREA
+	select FB_SYS_IMAGEBLIT
+	select FB_SYS_FOPS
+	select FB_DEFERRED_IO
+	help
+	  Adopt an already running main display on the BL8000. Require a
+	  matching ILI7807S DSI endpoint, LK tag and reserved memory block.
+	  Only a shadow of the current frame is accessible through fbdev.
+	  Does not attach to the auxiliary SPI screen or either touch input.
+
 config FB_HECUBA
 	tristate
 	depends on FB

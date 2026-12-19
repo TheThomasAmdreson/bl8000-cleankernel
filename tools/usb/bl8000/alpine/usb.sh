@@ -69,7 +69,7 @@ else
         mode=acm
     fi
     put "$g/strings/0x409/manufacturer" Blackview || exit 1
-    put "$g/strings/0x409/product" "BL8000 Alpine 0.2" || exit 1
+    put "$g/strings/0x409/product" "BL8000 Alpine 0.3" || exit 1
     link "$g/functions/acm.gs0" "$c/acm.gs0" || exit 1
 
     if [ "$mode" != acm ] && ! bind_net; then

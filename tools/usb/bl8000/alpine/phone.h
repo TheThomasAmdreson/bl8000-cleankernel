@@ -15,6 +15,8 @@ int keys(bool monitor);
 int supervise(void);
 int request_action(const char *action);
 int status(void);
+void display_info(void);
+int display_cmd(int argc, char **argv);
 int regulators(void);
 int authorize(void);
 int hostkey(void);

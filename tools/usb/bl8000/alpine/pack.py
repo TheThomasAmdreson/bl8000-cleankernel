@@ -19,6 +19,11 @@ from dataclasses import dataclass, replace
 
 
 BASE_SHA256 = "029ecb36eb58751788119ff1a9ed40654fd0229d79b44774d6c826021b72fcab"
+BASE_PARTS = (
+    ("boot-header.bin", 2048, "860c268fec267f3b2529757c802b53d76356e99ef351c01a830571c7350afb7a"),
+    ("alpine.cpio.gz", 4030323, "86e1260adfd9c3a71d5197482ea7ed2291e0dd519396db06264335d21a408967"),
+    ("board.dt", 189717, "f77e9bf3991b1ce7e807b73a755fdfc22ef381b2442eee1a1c2ef56561e58b10"),
+)
 APKS = {
     "openssh-server-10.3_p1-r2.apk": (
         "51d8d9821c862a71502d67e650b3c94da0e2a4c5e6175a227bc0db8a189dfbfd",
@@ -269,9 +274,25 @@ def populate(nodes, phone, usb, key, apks, assets):
         add("dev/" + name, mode=mode, kind=stat.S_IFCHR, device=device)
 
 
-def assemble(base, kernel, phone, apks, usb="ncm", key=None, assets=ASSETS):
+def donor(base):
+    """Accept the original pinned image or just its three reusable sections."""
+    if isinstance(base, Path):
+        if base.is_dir():
+            parts = []
+            for name, size, digest in BASE_PARTS:
+                data = read(base / name, size)
+                require(len(data) == size and hashlib.sha256(data).hexdigest() == digest,
+                        f"bad donor section SHA-256: {name}")
+                parts.append(data)
+            return tuple(parts)
+        base = read(base, SLOT_SIZE)
     require(hashlib.sha256(base).hexdigest() == BASE_SHA256, "unexpected base image SHA-256")
     header, _, ramdisk, dtb = split_boot(base)
+    return header, ramdisk, dtb
+
+
+def assemble(base, kernel, phone, apks, usb="ncm", key=None, assets=ASSETS):
+    header, ramdisk, dtb = donor(base)
     compressed = kernel_gzip(kernel)
     nodes = parse_newc(gunzip(ramdisk))
     populate(nodes, phone, usb, key, apks, assets)
@@ -290,7 +311,7 @@ def publish(path, data):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base", required=True, type=Path, help="original bl8000-alpine-test.img")
+    parser.add_argument("--base", required=True, type=Path, help="base directory or original test image")
     parser.add_argument("--kernel", required=True, type=Path, help="arm64 Image or Image.gz")
     parser.add_argument("--phone", required=True, type=Path, help="static AArch64 executable")
     parser.add_argument("--apks", required=True, type=Path, help="directory with the pinned APKs")
@@ -299,7 +320,7 @@ def main():
     parser.add_argument("--authorized-key", type=Path, help="one lab Ed25519 public key")
     args = parser.parse_args()
     try:
-        data = assemble(read(args.base, SLOT_SIZE), read(args.kernel, SLOT_SIZE),
+        data = assemble(args.base, read(args.kernel, SLOT_SIZE),
                         read(args.phone, SLOT_SIZE), args.apks, args.usb,
                         read(args.authorized_key, 8192) if args.authorized_key else None)
         publish(args.out, data)

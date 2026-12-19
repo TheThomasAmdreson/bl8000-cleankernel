@@ -350,6 +350,9 @@ static int mt6877_transition(struct mt6877_pg *pg, bool power, bool on)
 	if (!ret)
 		ret = power ? mt6877_pg_power(pg, on) : mt6877_pg_bus(pg, on);
 	spin_unlock_irqrestore(&sc->lock, flags);
+	if (ret && pg->desc->id == CLK_PG_DISP)
+		dev_err(sc->dev, "PG_DISP %s %s failed (%d)\n",
+			power ? "power" : "bus/SRAM", on ? "on" : "off", ret);
 	return ret;
 }
 

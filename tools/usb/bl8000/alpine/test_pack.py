@@ -97,13 +97,26 @@ class Checks(unittest.TestCase):
                      "provide BL8000_BASE and BL8000_APKS for offline integration")
 class PinnedArchive(unittest.TestCase):
     def test_in_memory(self):
-        base = Path(os.environ["BL8000_BASE"]).read_bytes()
+        base = Path(os.environ["BL8000_BASE"])
         apks = Path(os.environ["BL8000_APKS"])
-        header, kernel, ramdisk, dtb = pack.split_boot(base)
+        header, ramdisk, dtb = pack.donor(base)
+        if base.is_file():
+            original_boot = base.read_bytes()
+            kernel = pack.split_boot(original_boot)[1]
+            self.assertEqual(pack.join_boot(header, kernel, ramdisk, dtb), original_boot)
+        else:
+            kernel = bytes(56) + b"ARM\x64" + bytes(4)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for (name, _, _), data in zip(pack.BASE_PARTS, (header, ramdisk, dtb)):
+                (root / name).write_bytes(data)
+            self.assertEqual(pack.donor(root), (header, ramdisk, dtb))
+            (root / "board.dt").write_bytes(dtb[:-1] + bytes([dtb[-1] ^ 1]))
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                pack.donor(root)
         original = gzip.decompress(ramdisk)
         before = pack.parse_newc(original)
         self.assertEqual(pack.write_newc(before), original)
-        self.assertEqual(pack.join_boot(header, kernel, ramdisk, dtb), base)
         self.assertEqual(len(before), 516)
         with tempfile.TemporaryDirectory() as tmp:
             assets = Path(tmp)
