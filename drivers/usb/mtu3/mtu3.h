@@ -231,6 +231,15 @@ struct otg_switch_mtk {
 	bool manual_drd_enabled;
 };
 
+/* Snapshot at the last completed MT6877 role transition. */
+struct ssusb_link_snapshot {
+	enum usb_role role;
+	bool phys_on;
+	bool clks_on;
+	u32 transitions;
+	int error;
+};
+
 /**
  * @mac_base: register base address of device MAC, exclude xHCI's
  * @ippc_base: register base address of IP Power and Clock interface (IPPC)
@@ -290,6 +299,10 @@ struct ssusb_mtk {
 	struct regmap *uwk;
 	u32 uwk_reg_base;
 	u32 uwk_vers;
+#if IS_ENABLED(CONFIG_USB_MTU3_MT6877)
+	spinlock_t snapshot_lock;
+	struct ssusb_link_snapshot snapshot;
+#endif
 };
 
 /**

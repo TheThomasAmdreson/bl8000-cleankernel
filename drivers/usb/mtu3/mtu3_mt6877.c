@@ -9,6 +9,7 @@
 #include <linux/iopoll.h>
 #include <linux/of_platform.h>
 #include <linux/phy/phy-mtk-tphy.h>
+#include <linux/sysfs.h>
 
 #include "mtu3.h"
 #include "mtu3_dr.h"
@@ -189,10 +190,66 @@ disable_clks:
 	return ret;
 }
 
+/*
+ * Keep the role class getter unchanged. It reports the selected port and
+ * cannot distinguish NONE from DEVICE. The diagnostic records the actual
+ * completed transition, including errors, without reading powered-off IP.
+ */
+static void ssusb_publish_link(struct ssusb_mtk *ssusb, int error)
+{
+	struct ssusb_link_snapshot *s = &ssusb->snapshot;
+
+	spin_lock(&ssusb->snapshot_lock);
+	s->role = ssusb->role;
+	s->phys_on = ssusb->phys_on;
+	s->clks_on = ssusb->clks_on;
+	s->transitions++;
+	s->error = error;
+	spin_unlock(&ssusb->snapshot_lock);
+
+	/* Process context. An absent sysfs node is a harmless no-op. */
+	sysfs_notify(&ssusb->dev->kobj, NULL, "link_state");
+}
+
+static ssize_t link_state_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	static const char * const roles[] = {
+		[USB_ROLE_NONE] = "none",
+		[USB_ROLE_DEVICE] = "device",
+		[USB_ROLE_HOST] = "host",
+	};
+	struct ssusb_mtk *ssusb = dev_to_ssusb(dev);
+	struct ssusb_link_snapshot s;
+
+	if (!ssusb)
+		return -ENODEV;
+	spin_lock(&ssusb->snapshot_lock);
+	s = ssusb->snapshot;
+	spin_unlock(&ssusb->snapshot_lock);
+
+	return scnprintf(buf, PAGE_SIZE,
+			 "role=%s phys=%u clocks=%u transitions=%u error=%d\n",
+			 roles[s.role], (unsigned int)s.phys_on,
+			 (unsigned int)s.clks_on, s.transitions, s.error);
+}
+static struct device_attribute dev_attr_link_state =
+	__ATTR_RO_MODE(link_state, 0400);
+
+static struct attribute *ssusb_diag_attrs[] = {
+	&dev_attr_link_state.attr,
+	NULL,
+};
+
+static const struct attribute_group ssusb_diag_group = {
+	.attrs = ssusb_diag_attrs,
+};
+
 /* Called with the role class mutex held. */
 static int ssusb_role_sw_set(struct device *dev, enum usb_role role)
 {
 	struct ssusb_mtk *ssusb = dev_to_ssusb(dev);
+	int ret = 0;
 
 	if (role != USB_ROLE_NONE && role != USB_ROLE_DEVICE &&
 	    role != USB_ROLE_HOST)
@@ -201,9 +258,10 @@ static int ssusb_role_sw_set(struct device *dev, enum usb_role role)
 		return 0;
 
 	ssusb_role_leave(ssusb);
-	if (role == USB_ROLE_NONE)
-		return 0;
-	return ssusb_role_enter(ssusb, role);
+	if (role != USB_ROLE_NONE)
+		ret = ssusb_role_enter(ssusb, role);
+	ssusb_publish_link(ssusb, ret);
+	return ret;
 }
 
 static enum usb_role ssusb_role_sw_get(struct device *dev)
@@ -221,13 +279,21 @@ int ssusb_role_sw_register(struct ssusb_mtk *ssusb)
 		.get = ssusb_role_sw_get,
 		.allow_userspace_control = true,
 	};
+	int ret;
 
+	spin_lock_init(&ssusb->snapshot_lock);
 	ssusb->role = ssusb->is_host ? USB_ROLE_HOST : USB_ROLE_DEVICE;
 	ssusb->initial_host = ssusb->is_host;
 	ssusb->role_sw = usb_role_switch_register(ssusb->dev, &desc);
 	if (IS_ERR(ssusb->role_sw))
 		return PTR_ERR(ssusb->role_sw);
-	return usb_role_switch_set_role(ssusb->role_sw, USB_ROLE_NONE);
+	ret = usb_role_switch_set_role(ssusb->role_sw, USB_ROLE_NONE);
+	if (ret)
+		return ret;
+	ret = devm_device_add_group(ssusb->dev, &ssusb_diag_group);
+	if (ret)
+		dev_warn(ssusb->dev, "link status unavailable (%d)\n", ret);
+	return 0;
 }
 
 void ssusb_role_sw_unregister(struct ssusb_mtk *ssusb)

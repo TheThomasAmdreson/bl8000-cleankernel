@@ -15,6 +15,7 @@
 #include <linux/power/mt6360-bc12.h>
 #include <linux/power_supply.h>
 #include <linux/slab.h>
+#include <linux/sysfs.h>
 #include <linux/workqueue.h>
 #include <asm/unaligned.h>
 
@@ -26,6 +27,7 @@
 #define MT6360_USB_STATUS		0x27
 #define MT6360_USB_STATUS_SHIFT		4
 #define MT6360_USB_STATUS_MASK		0x07
+#define MT6360_CHG_STATUS		0x4a
 #define MT6360_CHRDET_STATUS		0xe7
 #define MT6360_CHRDET_EXT		BIT(4)
 #define MT6360_CDP_CHECKS		200
@@ -45,8 +47,73 @@ struct mt6360_bc12 {
 	bool usbchgen;
 	bool reset_failed;
 	bool chrdet_ext;
+	int detected;
 	bool removing;
 	enum mt6360_charger_type type;
+};
+
+/*
+ * Explicit diagnostic only. Image +86fff8 and +87018c read 0x4a,
+ * table +1a346e8 decodes bits 7:6. No ADC conversion, CHG_CTRL1 read,
+ * event acknowledgment, power-supply uevent callback or periodic work.
+ */
+static ssize_t chg_state_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	static const char * const states[] = {
+		"ready", "progress", "done", "fault",
+	};
+	struct mt6360_bc12 *bc = dev_get_drvdata(dev);
+	unsigned int code;
+	int raw;
+
+	if (!bc)
+		return -ENODEV;
+	mutex_lock(&bc->lock);
+	raw = bc->removing ? -ENODEV :
+		mt6360_pmu_reg_read(bc->pmu, MT6360_CHG_STATUS);
+	mutex_unlock(&bc->lock);
+	if (raw < 0)
+		return raw;
+
+	code = (raw >> 6) & 3;
+	return scnprintf(buf, PAGE_SIZE, "state=%s code=%u raw=%02x\n",
+			 states[code], code, (unsigned int)raw);
+}
+static struct device_attribute dev_attr_chg_state =
+	__ATTR_RO_MODE(chg_state, 0400);
+
+/* Cached observations only. Do not query the charger IC when a reader
+ * checks for a cable. A failed CHRDET read is distinct from DETACH.
+ */
+static ssize_t cable_state_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct mt6360_bc12 *bc = dev_get_drvdata(dev);
+	ssize_t ret = -ENODEV;
+
+	if (!bc)
+		return ret;
+	mutex_lock(&bc->lock);
+	if (!bc->removing)
+		ret = scnprintf(buf, PAGE_SIZE,
+				"attach=%d online=%d detected=%d type=%d\n",
+				bc->attach, bc->online, READ_ONCE(bc->detected),
+				bc->type);
+	mutex_unlock(&bc->lock);
+	return ret;
+}
+static struct device_attribute dev_attr_cable_state =
+	__ATTR_RO_MODE(cable_state, 0400);
+
+static struct attribute *mt6360_diag_attrs[] = {
+	&dev_attr_chg_state.attr,
+	&dev_attr_cable_state.attr,
+	NULL,
+};
+
+static const struct attribute_group mt6360_diag_group = {
+	.attrs = mt6360_diag_attrs,
 };
 
 static enum power_supply_property mt6360_bc12_props[] = {
@@ -378,6 +445,9 @@ static irqreturn_t mt6360_pmu_chrdet_ext_evt_handler(int irq, void *data)
 	int status;
 
 	status = mt6360_pmu_reg_read(bc->pmu, MT6360_CHRDET_STATUS);
+	WRITE_ONCE(bc->detected, status < 0 ? status :
+		   !!(status & MT6360_CHRDET_EXT));
+	sysfs_notify(&bc->dev->kobj, NULL, "cable_state");
 	if (status < 0) {
 		dev_err_ratelimited(bc->dev, "CHRDET read failed: %d\n", status);
 		return IRQ_HANDLED;
@@ -451,6 +521,7 @@ static int mt6360_pmu_chg_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, bc);
 	ret = mt6360_pmu_reg_read(bc->pmu, MT6360_CHRDET_STATUS);
+	bc->detected = ret < 0 ? ret : !!(ret & MT6360_CHRDET_EXT);
 	if (ret >= 0)
 		bc->chrdet_ext = !!(ret & MT6360_CHRDET_EXT);
 	ret = __mt6360_enable_usbchgen(bc, false);
@@ -474,6 +545,9 @@ static int mt6360_pmu_chg_probe(struct platform_device *pdev)
 	if (IS_ERR(bc->psy))
 		return PTR_ERR(bc->psy);
 	device_init_wakeup(dev, true);
+	ret = devm_device_add_group(dev, &mt6360_diag_group);
+	if (ret)
+		dev_warn(dev, "charger diagnostics unavailable (%d)\n", ret);
 	return 0;
 }
 
