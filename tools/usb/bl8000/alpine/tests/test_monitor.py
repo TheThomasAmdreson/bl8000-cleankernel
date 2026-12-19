@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Controlled sysfs fixture, synthetic monotonic clock and fake latency handle."""
+import json
+import os
+from pathlib import Path
+import shlex
+import struct
+import subprocess
+import tempfile
+
+here = Path(__file__).resolve().parent
+code = (here / "monitor_io.c.in").read_text()
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    files = {
+        'sys/class/power_supply/charger/online': '1',
+        'sys/class/power_supply/primary_chg/device/cable_state': 'attach=1 online=1 detected=1 type=1',
+        'sys/class/power_supply/primary_chg/device/chg_state': 'state=progress code=1 raw=42',
+        'sys/class/power_supply/primary_chg/usb_type': 'Unknown [SDP] CDP DCP',
+        'sys/class/udc/usb0/device/link_state': 'role=device phys=1 clocks=1 transitions=2 error=0',
+        'sys/class/udc/usb0/current_speed': 'high-speed',
+        'sys/class/udc/usb0/state': 'configured',
+        'sys/class/thermal/thermal_zone0/type': 'mtktscpu',
+        'sys/class/thermal/thermal_zone0/temp': '37000',
+        'sys/class/thermal/thermal_zone1/type': 'mtktspmic',
+        'sys/class/thermal/thermal_zone1/temp': '34000',
+        'sys/class/backlight/bl8000/actual_brightness': '96',
+        'sys/class/backlight/bl8000/bl_power': '0',
+        'sys/devices/system/cpu/cpuidle/current_governor_ro': 'mtk_menu',
+        'sys/kernel/bl8000_display/idle': 'eligible=1 sample=ok sodi=different infra=different golden=lk60 irq=67,3,3',
+        'sys/kernel/bl8000_display/stream': 'check=040 low=7cf,111 added=0,0',
+        'sys/kernel/bl8000_display/planes': 'stage=linux retired=1 added=0,0',
+        'sys/kernel/bl8000_display/bandwidth': 'dram=1600 level=10000 hrt30=100 srt100=34',
+    }
+    for cpu in (0, 1, 6, 7):
+        for i, t in enumerate([1, 150, 350, 1500]):
+            state = f'sys/devices/system/cpu/cpu{cpu}/cpuidle/state{i}'
+            files[f'{state}/name'] = ['wfi', 'cpuoff_l', 'clusteroff_l', 'mcusysoff'][i]
+            files[f'{state}/latency'] = str(t)
+            files[f'{state}/usage'] = str(100 + i)
+            files[f'{state}/time'] = str(1000 + i)
+    for rel, value in files.items():
+        dest = root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(value + '\n')
+    (root / 'dev').mkdir()
+    (root / 'run/bl8000').mkdir(parents=True)
+    (root / 'dev/cpu_dma_latency').write_bytes(struct.pack('=i', 2000000000))
+    cmd = shlex.split(os.environ.get("HOSTCC", "cc")) + [
+        "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Wformat=2", "-Werror",
+        '-DBL_TEST_ROOT=' + json.dumps(str(root)), "-I", str(here.parent),
+        "-x", "c", "-", "-o", str(root / "monitor")]
+    subprocess.run(cmd, input=code, text=True, check=True)
+    output = subprocess.run([root / "monitor"], text=True, capture_output=True)
+    if output.returncode:
+        raise RuntimeError(output.stderr)
+    assert 'SoC_mC=37000 MT6359P_mC=34000' in output.stdout
+    assert 'state=progress code=1' in output.stdout
+    rows = [dict(t.split("=", 1) for t in s.split()) for s in output.stdout.splitlines()
+            if s.startswith('t_ms=')]
+    assert len(rows) == 112, len(rows)
+    assert all(int(b['t_ms']) >= int(a['t_ms']) for a, b in zip(rows, rows[1:]))
+    assert rows[0]['t_ms'] == '2000'
+    assert rows[-1]['phase'] == 'cabled'
+    assert all(r['held_us'] == '0' for r in rows if r['role'] == 'device')
+    assert all(r['cpus'] == 'c3' and r['time3_us'] == '4012' for r in rows)
+    assert all(r['uses'] == '400,404,408,412' and r['soc_mc'] == '37000' for r in rows)
+    assert (root / 'run/bl8000/display.history').stat().st_size == 112 * 1024
+    print("Monitor: USB transitions, 350 us guard, automatic comparison, rollback and bounded RAM history passed.")

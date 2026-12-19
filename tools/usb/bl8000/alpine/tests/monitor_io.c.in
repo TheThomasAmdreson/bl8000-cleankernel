@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef CLOCK_BOOTTIME
+#define CLOCK_BOOTTIME CLOCK_MONOTONIC
+#endif
+
+static long tick = 2;
+static int vote_fd = -1;
+static bool char_dev, fail_qos;
+static struct stat qos;
+static int fake_time(clockid_t clockid, struct timespec *t)
+{
+	assert(clockid == CLOCK_BOOTTIME);
+	t->tv_sec = tick;
+	t->tv_nsec = 0;
+	return 0;
+}
+
+static int fake_stat(int fd, struct stat *st)
+{
+	int ret = fstat(fd, st);
+	if (!ret && char_dev && st->st_dev == qos.st_dev && st->st_ino == qos.st_ino)
+		st->st_mode = S_IFCHR | 0600;
+	return ret;
+}
+
+static ssize_t fake_write(int fd, const void *buf, size_t n)
+{
+	struct stat st;
+
+	assert(!fstat(fd, &st));
+	if (st.st_dev == qos.st_dev && st.st_ino == qos.st_ino) {
+		assert(vote_fd < 0 && n == 4 && *(const int32_t *)buf == 350);
+		if (fail_qos) {
+			errno = EIO;
+			return -1;
+		}
+		vote_fd = fd;
+		return 4;
+	}
+	return write(fd, buf, n);
+}
+
+static ssize_t fake_read(int fd, void *buf, size_t n)
+{
+	struct stat st;
+
+	assert(!fstat(fd, &st));
+	if (st.st_dev == qos.st_dev && st.st_ino == qos.st_ino) {
+		assert(n == 4);
+		*(int32_t *)buf = tick < 61 ? 2 : vote_fd >= 0 ? 350 : 2000000000;
+		return 4;
+	}
+	return read(fd, buf, n);
+}
+
+static int fake_close(int fd)
+{
+	if (fd == vote_fd)
+		vote_fd = -1;
+	return close(fd);
+}
+
+static int mock_poll(struct pollfd *p, nfds_t n, int ms);
+#define clock_gettime fake_time
+#define getuid() 0
+#define geteuid() 0
+#define getppid() 1
+#define fstat fake_stat
+#define write fake_write
+#define read fake_read
+#define close fake_close
+#define poll mock_poll
+#include "monitor.c"
+#undef close
+#undef read
+#undef write
+#undef fstat
+
+static void put(const char *path, const char *text)
+{
+	FILE *f = fopen(path, "w");
+
+	assert(f);
+	assert(fputs(text, f) >= 0 && !fclose(f));
+}
+
+static int transitions = 2;
+static void connect_source(bool connected)
+{
+	char data[168];
+
+	snprintf(data, sizeof(data), "role=%s phys=%d clocks=%d transitions=%d error=0\n",
+		 connected ? "device" : "none", connected, connected, ++transitions);
+	put(UDC "device/link_state", data);
+	put(PSY "charger/online", connected ? "1\n" : "0\n");
+	put(BC12 "cable_state", connected ? "attach=1 online=1 detected=1 type=1\n" :
+						 "attach=0 online=0 detected=0 type=0\n");
+	put(UDC "state", connected ? "configured\n" : "not attached\n");
+}
+
+static void check_record(long sec, const char *phase, int abort_code, bool edge)
+{
+	char data[RECORD_SIZE], expect[64];
+	int fd = open(RECORDS, O_RDONLY);
+	bool found = false;
+
+	assert(fd >= 0);
+	for (int i = 0; i < (int)ROWS; ++i) {
+		long long t;
+		if (pread(fd, data, sizeof(data), (off_t)i * RECORD_SIZE) != RECORD_SIZE ||
+		    sscanf(data, "t_ms=%lld ", &t) != 1 || t != sec * 1000)
+			continue;
+		snprintf(expect, sizeof(expect), "phase=%s ", phase);
+		assert(strstr(data, expect));
+		snprintf(expect, sizeof(expect), "abort=%d edge=%d ", abort_code, edge);
+		assert(strstr(data, expect));
+		found = true;
+	}
+	assert(found);
+	close(fd);
+}
+
+static int mock_poll(struct pollfd *p, nfds_t n, int ms)
+{
+	assert(n == 2 && ms == 1000 && p[0].events == POLLPRI && p[1].events == POLLPRI);
+	assert(p[0].fd >= 0 && p[1].fd >= 0);
+	p[0].revents = p[1].revents = 0;
+	if (tick == 20) {
+		assert(vote_fd >= 0 && effective_latency() == 2);
+		check_record(tick, "guard", 0, true);
+	}
+	if (tick == 35 || tick == 130 || tick > 210)
+		assert(vote_fd == -1);
+	if (tick == 75 || tick == 110 || tick == 125)
+		assert(vote_fd >= 0 && effective_latency() == 350);
+	if (tick == 75)
+		check_record(tick, "first", 0, true);
+	if (tick == 90) {
+		assert(vote_fd == -1);
+		check_record(tick, "open", 0, true);
+	}
+	if (tick == 110)
+		check_record(tick, "last", 0, true);
+	if (tick == 125)
+		check_record(tick, "guard", 0, true);
+	if (tick == 144)
+		check_record(tick, "guard", 1, true);
+	if (tick == 170) {
+		assert(vote_fd == -1);
+		check_record(tick, "unavailable", 3, true);
+	}
+	if (tick == 190) {
+		assert(vote_fd == -1);
+		check_record(tick, "observe", 0, true);
+	}
+	if (tick == 201) {
+		assert(vote_fd < 0);
+		check_record(tick, "unavailable", 0, true);
+	}
+	if (++tick > 2050) {
+		errno = EIO;
+		return -1;
+	}
+	if (tick == 68 || tick == 135 || tick == 160)
+		assert(!request_policy("compare"));
+	if (tick == 190)
+		assert(!request_policy("observe"));
+	if (tick == 194)
+		assert(!request_policy("auto"));
+	if (tick == 200)
+		put(DISPLAY "idle", "eligible=0 sample=none err=-67\n");
+	if (tick == 201)
+		assert(!request_policy("auto"));
+	if (tick == 208)
+		put(DISPLAY "idle", "eligible=1 sample=ok sodi=different infra=different golden=lk60 irq=67,3,3\n");
+	if (tick == 170)
+		fail_qos = true;
+	if (tick == 175)
+		fail_qos = false;
+	if (tick == 20 || tick == 75 || tick == 140 || tick == 170) {
+		connect_source(false);
+	} else if (tick == 35 || tick == 130 || tick == 155 || tick == 210) {
+		connect_source(true);
+	} else if (tick == 144) {
+		/* Two transitions became one notification. */
+		connect_source(true);
+		connect_source(false);
+	} else {
+		return 0;
+	}
+	p[0].revents = p[1].revents = POLLPRI | POLLERR;
+	return 2;
+}
+
+int main(void)
+{
+	struct observer o = {.request_fd = -1};
+	struct source_state s = {.valid = true, .none = true};
+	struct idle_trial a = {.mode = COMPARE, .issued = 2};
+	struct reading r;
+
+	assert(!stat(DMA_LAT, &qos));
+	assert(set_constraint(&o, true) == -ENODEV && vote_fd < 0);
+	char_dev = true;
+	assert(idle_decide(&a, &s, true, 183) == GUARD && a.finished);
+	assert(idle_decide(&a, &s, false, 190) == UNAVAILABLE);
+	read_source(&r, "role=none phys=0 clocks=0 transitions=2 error=0",
+		    "attach=0 online=0 detected=-5 type=0");
+	assert(!r.source.valid && !no_source(&r.source));
+	read_source(&r, "role=none phys=0 clocks=0 transitions=2 error=0", "unknown");
+	assert(!r.source.valid);
+	s.phys = 1;
+	assert(!no_source(&s));
+	s.phys = 0;
+	s.attach = 1;
+	assert(!no_source(&s));
+	s.attach = 0;
+	s.detected = 1;
+	assert(!no_source(&s));
+	assert(request_policy("wrong") == 2);
+	assert(monitor_service() == 1 && vote_fd < 0);
+	assert(!heat_cmd());
+	assert(!show_history(false));
+	return 0;
+}

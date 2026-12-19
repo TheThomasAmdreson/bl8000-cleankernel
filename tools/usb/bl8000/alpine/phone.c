@@ -199,6 +199,10 @@ int main(int argc, char **argv)
 
 	if (!strcmp(cmd, "touch") || !strcmp(cmd, "storage"))
 		return devices_cmd(cmd);
+	if (!strcmp(cmd, "heat"))
+		return heat_cmd();
+	if (argc > 1 && (!strcmp(argv[1], "idle") || !strcmp(argv[1], "history")))
+		return history_cmd(argc, argv);
 	if (argc > 1 && (!strcmp(argv[1], "display") || !strcmp(argv[1], "screen") ||
 			 !strcmp(argv[1], "kms") ||
 			 !strcmp(argv[1], "pattern") || !strcmp(argv[1], "brightness")))
@@ -223,6 +227,7 @@ int main(int argc, char **argv)
 	puts("phone display | brightness [0..255] | pattern [bars|black|white|red|green|blue]");
 	puts("phone screen [on|off|toggle] | kms [bars]");
 	puts("phone storage | touch");
+	puts("phone heat | history | idle [auto|observe|compare]");
 	puts("phone poweroff | reboot | fastboot");
 	return argc == 1 || !strcmp(cmd, "help") ? 0 : 2;
 }

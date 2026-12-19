@@ -212,6 +212,7 @@ static int mt6360_report(struct mt6360_bc12 *bc, bool online,
 	if (ret)
 		dev_warn(bc->dev, "charger type report failed: %d\n", ret);
 	power_supply_changed(bc->psy);
+	sysfs_notify(&bc->dev->kobj, NULL, "cable_state");
 	return ret;
 }
 

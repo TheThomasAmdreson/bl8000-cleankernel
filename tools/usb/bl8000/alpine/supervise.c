@@ -18,9 +18,9 @@
 #include <unistd.h>
 #include "phone.h"
 
-enum service { POWER, USB, ACM, SSH, SCREEN, NSERVICES };
+enum service { POWER, USB, ACM, SSH, SCREEN, MONITOR, NSERVICES };
 enum action { NONE, OFF, RESTART, BOOTLOADER };
-static const char *names[] = { "power keys", "USB", "ACM shell", "SSH", "screen" };
+static const char *names[] = { "power keys", "USB", "ACM shell", "SSH", "screen", "monitor" };
 
 static bool bootloader_available(void)
 {
@@ -209,6 +209,8 @@ static pid_t start(enum service svc)
 		acm_shell();
 	if (svc == POWER)
 		_exit(keys(false));
+	if (svc == MONITOR)
+		_exit(monitor_service());
 	if (svc == SCREEN) {
 		execl("/sbin/phone", "phone", "screen", "toggle", (char *)NULL);
 		_exit(127);
@@ -310,7 +312,7 @@ int supervise(void)
 				bound = true;
 			else if (i != ACM)
 				fprintf(stderr, "BL8000: %s exited (%d)\n", names[i], status);
-			retry[i] = now + (i == SSH ? 10000000 : 1000000);
+			retry[i] = now + (i == MONITOR ? 30000000 : i == SSH ? 10000000 : 1000000);
 		}
 		if (action != NONE && shutdown_all(action)) {
 			/* Reap and restart any stopped children on failure. */
