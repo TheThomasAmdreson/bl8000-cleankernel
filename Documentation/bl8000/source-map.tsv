@@ -100,12 +100,15 @@ drivers/video/fbdev/bl8000-dsi.c	scanout.rst	0x00759df8 mtk_dsi_vm_cmdq · 0x007
 drivers/video/fbdev/bl8000-lk.c	release-0.4.1.rst	0x0078afb0 _parse_tag_videolfb · 0x0078b598 mtk_fbdev_probe · LK +0x1c40, +0x1fc8
 drivers/video/fbdev/bl8000-ovl.c	scanout.rst	LK +0x94a4…0x95c8, +0x9a32…0x9af0, +0xb282…0xb294 и +0x17c06 · Image +0x71e4a0 mtk_ovl_analysis, +0x725248 mtk_rdma_analysis
 drivers/video/fbdev/bl8000-panel.c	panel.rst	0x00047a6c и 0x0004e6b4 lcm_panel_init · 0x0004752c и 0x0004e174 lcm_unprepare
+drivers/video/fbdev/bl8000-touch-state.c	release-0.4.2.rst	Image +0xc8e3d8…+0xc8e430, описание SPI1 и GPIO ILITEK
 drivers/watchdog/mtk_wdt.c	watchdog.rst	0x000bfbf4 mtk_wdt_probe · 0x000bfc84 mtk_wdt_probe+0x90 · 0x000c00a0 mtk_wdt_start+0x58 · 0x000c0164 mtk_wdt_set_timeout
 init/main.c	boot-log.rst	0x00180628 do_one_initcall+0x194
 kernel/dma/direct.c	dma.rst	0x002452a8 dma_direct_alloc+0x98
+tools/usb/bl8000/alpine/devices.c	release-0.4.2.rst	снимок sysfs контроллеров UFS и сенсора
 tools/usb/bl8000/alpine/display.c	release-0.4.1.rst	команды Alpine для диагностики, временного рисунка и управления экраном
 tools/usb/bl8000/alpine/keys.c	release-0.4.rst	обработка событий evdev, короткого нажатия и удержания Power
 tools/usb/bl8000/alpine/kms.c	kms.rst	новая проверка интерфейса DRM через UAPI 4.19
+tools/usb/bl8000/alpine/monitor.c	release-0.4.2.rst	обратимая заявка PM QoS и журнал в RAM
 tools/usb/bl8000/alpine/phone.c	release-0.2.rst	новые служебные команды для Alpine
 tools/usb/bl8000/alpine/supervise.c	release-0.4.rst	управление Alpine, службами USB, питанием и экраном
 tools/usb/bl8000/alpine/test_press.c	release-0.4.rst	программные проверки Power, границы 3 с, переподключения и потери событий
