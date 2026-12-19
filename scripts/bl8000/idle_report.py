@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Краткая сводка BL8000 0.4.2 по сохранённому выводу phone history."""
+import argparse
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import sys
+
+PHASES = {"unavailable", "cabled", "observe", "guard", "armed", "first", "open", "last"}
+
+
+@dataclass
+class Sample:
+    ms: int
+    trial: int
+    phase: str
+    role: str
+    changes: int
+    cpus: int
+    usage: int
+    time: int
+    held: int
+    effective: int
+    edge: int
+    abort: int
+    guard_error: int
+    temp: int | None
+    ddr: int | None
+    detected: int
+    flags: tuple
+    golden: str
+    sodi: str
+    infra: str
+
+
+def integer(raw, base=10):
+    if not re.fullmatch(r"-?[0-9]{1,20}" if base == 10 else r"[a-fA-F0-9]{1,8}", raw):
+        raise ValueError()
+    return int(raw, base)
+
+
+def sample(line):
+    if not line.startswith("t_ms=") or len(line) > 1024:
+        return None
+    try:
+        pairs = line.strip().split()
+        d = dict(p.split("=", 1) for p in pairs)
+        if len(pairs) != len(d):
+            return None
+        if d["phase"] not in PHASES or d["role"] not in ("none", "device", "host", "-"):
+            return None
+        flags = tuple(None if num == "-" else integer(num, 16)
+                      for f in ("added_stream", "added_ovl")
+                      for num in (["-", "-"] if d[f] == "-" else d[f].split(",")))
+        if len(flags) != 4 or len(d["uses"].split(",")) != 4:
+            return None
+        def number(key):
+            return integer(d[key])
+        def choice(key, allowed):
+            return d[key] if d[key] in allowed else "-"
+        return Sample(number("t_ms"), number("trial"), d["phase"], d["role"], number("changes"),
+                      integer(d["cpus"], 16), integer(d["uses"].split(",")[3]), number("time3_us"),
+                      number("held_us"), number("effective_us"), number("edge"), number("abort"),
+                      number("guard_err"), None if d["soc_mc"] == "-" else number("soc_mc"),
+                      None if d["dram"] == "-" else number("dram"), number("detect"), flags,
+                      choice("golden", {"lk60", "image120", "mixed", "unavailable"}),
+                      choice("sodi", {"match", "different", "unknown"}),
+                      choice("infra", {"match", "different", "unavailable"}))
+    except (ValueError, KeyError, IndexError):
+        return None
+
+
+def stable(a, b):
+    # A constraint change itself wakes CPUs. Ignore both sides of any edge.
+    if (a.edge or b.edge or a.abort or b.abort or a.guard_error or b.guard_error or
+            not a.cpus or a.usage > b.usage or a.time > b.time or
+            not 0 < b.ms - a.ms <= 21000):
+        return False
+    return (a.phase, a.role, a.changes, a.trial, a.cpus, a.held, a.detected) == (
+            b.phase, b.role, b.changes, b.trial, b.cpus, b.held, b.detected)
+
+
+def describe(rows):
+    if not rows:
+        return ["Нет полных строк phone history. Сохраните вывод без переноса длинных строк."]
+    lines = [f"Снимков {len(rows)}, время от старта {rows[0].ms / 1000:.1f}–{rows[-1].ms / 1000:.1f} с."]
+    for name, group in (
+            ("Телефон в роли USB-устройства", [s for s in rows if s.role == "device"]),
+            ("Нет роли USB и не обнаружено питание", [s for s in rows if s.role == "none" and s.detected == 0])):
+        temps = [r.temp for r in group if r.temp is not None]
+        rates = [r.ddr for r in group if r.ddr is not None and r.ddr > 0]
+        if not group:
+            lines.append(f"{name} — нет наблюдений.")
+            continue
+        temp = f"от {min(temps)/1000:.1f} до {max(temps)/1000:.1f} °C" if temps else "нет показаний"
+        ddr = f"{min(rates)}–{max(rates)}" if rates else "нет показаний"
+        lines.append(f"{name} — {len(group)} снимков, SoC {temp}, DRAM {ddr}.")
+    if any(s.guard_error or s.abort for s in rows):
+        lines.append("Есть ошибки запроса или прерванные сравнения. Такие интервалы исключены.")
+    if any(s.held and (s.role != "none" or s.detected != 0) for s in rows):
+        lines.append("Обнаружен неожиданный запрос при подключении. Проверьте смену роли USB.")
+    for title, key in [("Пороги RDMA", "golden"), ("MMSYS", "sodi"), ("INFRA", "infra")]:
+        values = sorted({getattr(s, key) for s in rows} - {"-"})
+        if values:
+            lines.append(title + " — " + ", ".join(values) + ".")
+    for j, name in enumerate(("DSI", "RDMA", "OVL основной", "OVL дополнительный")):
+        first = next((s for s in rows if s.flags[j]), None)
+        if first:
+            lines.append(f"{name} — впервые в выборке новые биты 0x{first.flags[j]:x} "
+                         f"на {first.ms/1000:.1f} с, роль {first.role}.")
+    # Report individual experiments. Never combine observations from two
+    # different commands, CPU masks, transitions or boot sessions.
+    pairs = [(a, b) for a, b in zip(rows, rows[1:]) if stable(a, b)]
+    tests = sorted({x.trial for x in rows if x.phase in ("first", "open", "last")})
+    if not tests:
+        lines.append("Полного сравнения режимов пока нет.")
+    for trial in tests:
+        run = [r for r in rows if r.trial == trial]
+        valid = not any(r.guard_error or r.abort for r in run)
+        start = next(r for r in run if r.phase in ("first", "open", "last"))
+        lines.append(f"Сравнение с {start.ms / 1000:.1f} с.")
+        selected = set()
+        for phase in ("first", "open", "last"):
+            seg = [(a, b) for a, b in pairs if a.phase == phase and a.trial == trial
+                   and a.role == "none" and a.detected == 0 and
+                   ((phase == "open" and not a.held and min(a.effective, b.effective) >= 1500) or
+                    (phase != "open" and a.held == a.effective == b.effective == 350))]
+            if not seg:
+                valid = False
+                lines.append(f"  {phase} — нет сопоставимой пары снимков.")
+                continue
+            selected.update((a.changes, a.cpus) for a, b in seg)
+            delta = sum(b.usage - a.usage for a, b in seg)
+            us = sum(b.time - a.time for a, b in seg)
+            lines.append(f"  {phase} — {seg[0][0].ms/1000:.1f}–{seg[-1][1].ms/1000:.1f} с, "
+                         f"входов CPU в state3 за учтённые интервалы {delta}, суммарно {us} мкс.")
+            if phase == "open" and not delta:
+                lines.append("  При снятом ограничении state3 не наблюдалось. Влияние этого режима не установлено.")
+            if phase != "open" and delta:
+                lines.append("  При действующем ограничении счётчик вырос. Проверьте разметку состояний и источник наблюдений.")
+                valid = False
+        if len(selected) != 1 or not valid:
+            lines.append("  Сравнение неполное или условия менялись. Причинный вывод делать нельзя.")
+    lines.append("Сопоставьте время с видео. Показания SoC не измеряют температуру разъёма или аккумулятора.")
+    return lines
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=Path)
+    args = parser.parse_args()
+    try:
+        with args.log.open("rb") as f:
+            data = f.read(4 * 1024 * 1024 + 1)
+    except OSError:
+        parser.error("Не удалось прочитать файл.")
+    if len(data) > 4 * 1024 * 1024:
+        parser.error("Файл больше 4 МиБ.")
+    rows = [s for line in data.decode("utf-8", "replace").splitlines() if (s := sample(line.strip()))]
+    if any(a.ms > b.ms for a, b in zip(rows, rows[1:])):
+        parser.error("Время идёт назад. Передавайте один вывод phone history за раз.")
+    print("\n".join(describe(rows)))
+    return int(not rows)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -24,6 +24,7 @@ check: $(OUT)/press-test
 	python3 -B check_image.py --help >/dev/null
 	python3 -B tests/test_host.py
 	python3 -B tests/test_report.py
+	python3 -B tests/test_idle_report.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_keypad.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_init.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_usb_diag.py
