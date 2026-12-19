@@ -177,7 +177,7 @@ bl_fb_create(struct drm_device *dev, struct drm_file *file,
 	/* Bound dimensions before the helper's 32-bit minimum-size check. */
 	if (cmd->width != BL_KMS_WIDTH || cmd->height != BL_KMS_HEIGHT ||
 	    cmd->pixel_format != DRM_FORMAT_XRGB8888 ||
-	    (cmd->flags & ~DRM_MODE_FB_MODIFIERS) ||
+	    cmd->flags ||
 	    cmd->modifier[0] != DRM_FORMAT_MOD_LINEAR || cmd->offsets[0] ||
 	    cmd->pitches[0] != BL_KMS_PITCH)
 		return ERR_PTR(-EINVAL);
@@ -353,15 +353,12 @@ static struct drm_driver bl_driver = {
 	.date = "20261219",
 	.major = 0,
 	.minor = 4,
-	.patchlevel = 1,
+	.patchlevel = 2,
 };
 
 static int bl_register(struct device *parent)
 {
 	static const u32 formats[] = { DRM_FORMAT_XRGB8888 };
-	static const u64 modifiers[] = {
-		DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID,
-	};
 	struct bl8000_kms *kms;
 	struct drm_device *dev;
 	int ret;
@@ -396,7 +393,6 @@ static int bl_register(struct device *parent)
 	dev->mode_config.min_height = BL_KMS_HEIGHT;
 	dev->mode_config.max_height = BL_KMS_HEIGHT;
 	dev->mode_config.preferred_depth = 24;
-	dev->mode_config.allow_fb_modifiers = true;
 	drm_connector_helper_add(&kms->connector, &bl_connector_helpers);
 	ret = drm_connector_init(dev, &kms->connector, &bl_connector_funcs,
 				 DRM_MODE_CONNECTOR_DSI);
@@ -405,9 +401,13 @@ static int bl_register(struct device *parent)
 	kms->connector.status = connector_status_connected;
 	kms->connector.display_info.width_mm = kms->mode.width_mm;
 	kms->connector.display_info.height_mm = kms->mode.height_mm;
+	/* In 4.19 simple KMS has no format_mod_supported hook. Supplying
+	 * modifiers would publish an IN_FORMATS blob with an empty mask.
+	 * Advertise only implicit linear XRGB, checked in bl_fb_create().
+	 */
 	ret = drm_simple_display_pipe_init(dev, &kms->pipe, &bl_pipe_funcs,
 					   formats, ARRAY_SIZE(formats),
-					   modifiers, &kms->connector);
+					   NULL, &kms->connector);
 	if (ret)
 		goto cleanup;
 	drm_mode_config_reset(dev);
