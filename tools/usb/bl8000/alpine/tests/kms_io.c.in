@@ -39,17 +39,41 @@ typedef uint32_t u32;
 #define PAGE_ALIGN(n) (((n) + 4095) & ~4095U)
 #define READ_ONCE(v) (v)
 #define cond_resched() ((void)0)
+#define min(a,b) ((a) < (b) ? (a) : (b))
+#define BIT(k) (1U << (k))
+#define bl8000_scanout_slots() 5
+#define bl8000_scanout_first_frame() ((void)0)
+#define bl8000_scanout_pace(a,b) assert((a) < (b) && (b) - (a) <= 32)
+#define console_trylock() true
+#define console_unlock() ((void)0)
+#define bl8000_dirty(info, a, b) assert(0)
 #define wmb() ((void)0)
 #define __clean_dcache_area_poc(p, n) do { assert(p); assert(n); } while (0)
 #define mutex_lock(p) do { assert(!*(p)); *(p) = 1; } while (0)
 #define mutex_unlock(p) do { assert(*(p)); *(p) = 0; } while (0)
 static int scan_lock, clock_error;
+static bool admin;
+struct file { int id; };
+struct inode { int id; };
+#define __user
+#define capable(cap) (admin)
+#define IS_ERR(ptr) (!(ptr))
+#define PTR_ERR(ptr) (-EFAULT)
+#define vmemdup_user(ptr, n) ((void *)(ptr))
+#define kvfree(ptr) ((void)(ptr))
+#define loff_t int64_t
 struct test_fb { void *screen_buffer; };
 struct bl8000_fb {
 	struct test_fb *info;
 	unsigned char *vram;
+	unsigned char *staging;
+	bool first_frame;
+	unsigned int deferred;
 	int result, kms_error;
 	unsigned int kms_copies;
+	struct file *preview;
+	unsigned int previews;
+	unsigned int preview_match;
 	bool kms_front;
 };
 static struct bl8000_fb main_fb;
@@ -264,6 +288,7 @@ static int mock_unmap(void *ptr, size_t n)
 
 int main(void)
 {
+	struct file a = {1}, b = {2};
 	struct test_fb info = {malloc(BL_BYTES)};
 	u8 *vram = malloc(3 * BL_FRAME);
 	u32 *p = (u32 *)vram;
@@ -272,6 +297,8 @@ int main(void)
 	gem = malloc(DUMB_BYTES);
 	assert(gem && vram && info.screen_buffer);
 	main_fb.vram = vram;
+	main_fb.staging = malloc(BL_BYTES);
+	assert(main_fb.staging);
 	main_fb.info = &info;
 	memset(vram, 0x5c, 3 * BL_FRAME);
 	memset(info.screen_buffer, 0x70, BL_BYTES);
@@ -290,6 +317,31 @@ int main(void)
 	assert(!memcmp(vram, vram + 2 * BL_FRAME, BL_BYTES));
 	bl8000_display_restore();
 	assert(!main_fb.kms_front && !memcmp(vram, info.screen_buffer, BL_BYTES));
+	/* A short write, failed copy or unrelated close cannot own the LCD. */
+	const char *data = info.screen_buffer;
+	assert(bl8000_preview_write(&a, data, BL_BYTES, NULL) == -EPERM);
+	admin = true;
+	assert(bl8000_preview_write(&a, data, BL_BYTES - 1, NULL) == -EINVAL);
+	assert(bl8000_preview_write(&a, NULL, BL_BYTES, NULL) == -EFAULT);
+	assert(!main_fb.preview && !main_fb.previews);
+	assert(!bl8000_display_present(gem, DUMB_BYTES, PITCH));
+	assert(bl8000_preview_write(&a, data, BL_BYTES, NULL) == -EBUSY);
+	bl8000_display_restore();
+	assert(bl8000_preview_write(&a, data, BL_BYTES, NULL) == BL_BYTES);
+	assert(main_fb.preview == &a && main_fb.previews == 1 && !main_fb.kms_front);
+	memset(info.screen_buffer, 0x37, BL_BYTES);
+	assert(bl8000_preview_write(&b, data, BL_BYTES, NULL) == -EBUSY);
+	assert(bl8000_display_present(gem, DUMB_BYTES, PITCH) == -EBUSY);
+	bl8000_display_restore();
+	assert(!bl8000_preview_release(NULL, &b));
+	assert(main_fb.preview == &a && vram[0] == 0x70);
+	assert(!bl8000_preview_release(NULL, &a));
+	assert(main_fb.preview_match == 5);
+	assert(!main_fb.preview && !memcmp(vram, info.screen_buffer, BL_BYTES));
+	assert(bl8000_preview_write(&b, data, BL_BYTES, NULL) == BL_BYTES);
+	vram[2 * BL_FRAME + BL_BYTES - 1] ^= 0x04;
+	assert(!bl8000_preview_release(NULL, &b));
+	assert(main_fb.preview_match == 1);
 	assert(!kms_cmd(false) && !maps);
 	busy = true;
 	assert(kms_cmd(true) == -EBUSY && !maps);
@@ -311,6 +363,7 @@ int main(void)
 	for (unsigned int i = 2 * BL_FRAME + BL_BYTES; i < 3 * BL_FRAME; i++)
 		assert(vram[i] == 0x5c);
 	free(gem);
+	free(main_fb.staging);
 	free(vram);
 	free(info.screen_buffer);
 	puts("KMS geometry, stride, opaque alpha, ownership and console restore fixtures passed.");

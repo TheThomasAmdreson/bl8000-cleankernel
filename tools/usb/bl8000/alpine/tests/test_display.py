@@ -20,7 +20,7 @@ if panel.exists():
     enums = enums[enums.index('enum bl8000_panel_id {'):].split('};', 1)[0] + '};\n'
 layout = '\n'.join(line for line in layout.splitlines() if not line.startswith('#include '))
 width = bl[bl.index('static u32 bl8000_width('):bl.index('static int bl8000_level(')]
-copy = driver[driver.index('static void bl8000_copy_rows('):driver.index('static void bl8000_copy(')]
+copy = driver[driver.index('static void bl8000_push_rows('):driver.index('static void bl8000_copy(')]
 source = (here / 'display_io.c.in').read_text()
 source = source.replace('/* LAYOUT */', enums + layout)
 source = source.replace('/* WIDTH */', width).replace('/* COPY */', copy)

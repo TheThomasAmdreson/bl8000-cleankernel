@@ -40,7 +40,8 @@ class Checks(unittest.TestCase):
         check_image.check_profile(config)
         for n in ("BL8000_DSI_BLANK", "DRM_BL8000_LK", "VT_CONSOLE", "FB_BL8000_LK",
                   "FRAMEBUFFER_CONSOLE", "BACKLIGHT_BL8000", "FONT_SUN12x22",
-                  "USB_CONFIGFS_ACM", "USB_CONFIGFS_NCM", "MEDIATEK_WATCHDOG"):
+                  "USB_CONFIGFS_ACM", "USB_CONFIGFS_NCM", "MEDIATEK_WATCHDOG",
+                  "MTK_PMQOS", "MT6877_HELIO_DVFSRC", "MEDIATEK_DRAMC"):
             with self.subTest(required=n), self.assertRaisesRegex(ValueError, n):
                 check_image.check_profile(config.replace(f"CONFIG_{n}=y".encode(), b""))
         for n in ("DRM_MEDIATEK", "DRM_FBDEV_EMULATION", "FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER"):
@@ -109,6 +110,21 @@ class Checks(unittest.TestCase):
 @unittest.skipUnless(os.getenv("BL8000_BASE") and os.getenv("BL8000_APKS"),
                      "provide BL8000_BASE and BL8000_APKS for offline integration")
 class PinnedArchive(unittest.TestCase):
+    def test_control_only_changes_linux_arguments(self):
+        base = Path(os.environ["BL8000_BASE"])
+        apks = Path(os.environ["BL8000_APKS"])
+        fixture = bytes(56) + b"ARM\x64" + bytes(4)
+        regular = pack.split_boot(pack.assemble(base, fixture, example_elf(), apks))
+        keep = pack.split_boot(pack.assemble(base, fixture, example_elf(), apks, keep_overlay=True))
+        self.assertEqual(regular[1:], keep[1:])
+        self.assertEqual(regular[0][:64], keep[0][:64])
+        self.assertEqual(regular[0][576:], keep[0][576:])
+        for header, flag in ((regular[0], False), (keep[0], True)):
+            self.assertEqual(header[0x52:0x54], b"64")
+            check_image.check_cmdline(header, flag)
+            with self.assertRaisesRegex(ValueError, "LK parameters"):
+                check_image.check_cmdline(header, not flag)
+
     def test_in_memory(self):
         base = Path(os.environ["BL8000_BASE"])
         apks = Path(os.environ["BL8000_APKS"])

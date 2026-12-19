@@ -30,6 +30,8 @@ def run():
     code = code.replace('/* PANEL_CODE */', without_includes(fb / 'bl8000-panel.c'))
     code = code.replace('/* DSI_CODE */',
                         part(fb / 'bl8000-dsi.c', '#define DSI_START', 'static ssize_t panel_show('))
+    code = code.replace('/* DRM_MODE */',
+                        part(fb / 'bl8000-dsi.c', 'int bl8000_display_mode(', '#endif'))
     code = code.replace('/* FADE_CODE */',
                         part(src / 'drivers/video/backlight/bl8000.c',
                              'static int bl8000_fade(', 'static int bl8000_check_fb('))

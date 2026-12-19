@@ -54,4 +54,11 @@ int mtk_pm_qos_remove_notifier(int id, struct notifier_block *nb);
 int mt6877_dvfsrc_vcore_uv(unsigned int level);
 int mt6877_dvfsrc_check_scp(unsigned int gear);
 
+struct mt6877_display_status {
+	u32 srt_units, hrt_units;
+	u32 request, level, target;
+};
+
+int mt6877_dvfsrc_display_status(struct mt6877_display_status *status);
+
 #endif

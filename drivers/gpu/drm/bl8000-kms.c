@@ -350,9 +350,10 @@ static struct drm_driver bl_driver = {
 	.dumb_destroy = drm_gem_dumb_destroy,
 	.name = "bl8000-lk",
 	.desc = "BL8000 fixed-mode LCD",
-	.date = "20261218",
+	.date = "20261219",
 	.major = 0,
 	.minor = 4,
+	.patchlevel = 1,
 };
 
 static int bl_register(struct device *parent)

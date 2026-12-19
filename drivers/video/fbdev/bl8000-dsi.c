@@ -20,7 +20,7 @@
 #include <drm/drm_modes.h>
 #endif
 
-#include "bl8000-panel.h"
+#include "bl8000-scanout.h"
 
 #define BL_DSI_BASE		0x14013000
 #define BL_RDMA_BASE		0x14007000
@@ -32,23 +32,59 @@
 #define DSI_CON			0x010
 #define DSI_MODE		0x014
 #define DSI_TXRX		0x018
+#define DSI_PS			0x01c
 #define DSI_VSA			0x020
 #define DSI_VBP			0x024
 #define DSI_VFP			0x028
 #define DSI_VACT		0x02c
+#define DSI_SIZE		0x038
+#define DSI_HSA_WC		0x050
+#define DSI_HBP_WC		0x054
+#define DSI_HFP_WC		0x058
 #define DSI_PHY_LCCON		0x104
 #define DSI_VM_CMD_CON		0x130
 #define DSI_VM_EN		BIT(0)
 #define DSI_VM_VFP		BIT(5)
 #define DSI_VM_STATE		0x164
+#define RDMA_INTSTA		0x004
+#define RDMA_ERRORS		(BIT(3) | BIT(4))
 #define RDMA_GLOBAL_CON		0x010
+#define RDMA_SIZE0		0x014
+#define RDMA_SIZE1		0x018
+#define RDMA_GMC0		0x030
+#define RDMA_GMC1		0x034
+#define RDMA_FIFO_CON		0x040
+#define RDMA_FIFO_MIN		0x044
 #define RDMA_OUT_Y		0x12c
+
+/* Keep the actual registers even if no mode table matched. */
+struct bl8000_timing {
+	u32 con, mode, txrx, phy, ps, size, vm;
+	u32 vsa, vbp, vfp, vact, hsa, hbp, hfp;
+	u32 rdma, width, height, gmc0, gmc1, fifo;
+	u32 dsi_int, rdma_int, rdma_min;
+};
+
+#define BAD_CONTROL	BIT(0)
+#define BAD_MODE	BIT(1)
+#define BAD_LANES	BIT(2)
+#define BAD_PHY		BIT(3)
+#define BAD_RDMA	BIT(4)
+#define BAD_VERTICAL	BIT(5)
+#define NO_DSI_ENABLE	BIT(6)
+#define BAD_RDMA_SIZE	BIT(7)
+#define BAD_DSC		BIT(8)
+#define BAD_LK_WC	BIT(9)
+#define BAD_LK_TX	BIT(10)
+#define MODE_CHANGED	BIT(11)
+#define NO_VM_SETUP	BIT(12)
 
 enum link_state {
 	LINK_UNAVAILABLE,
 	LINK_ON,
 	LINK_OFF,
 	LINK_UNKNOWN,
+	LINK_VIDEO_ONLY,
 };
 
 struct bl8000_link {
@@ -57,6 +93,11 @@ struct bl8000_link {
 	struct regmap *gpio;
 	enum bl8000_panel_id panel;
 	const struct bl8000_panel_mode *mode;
+	struct bl8000_timing boot;
+	struct bl8000_timing last;
+	u32 mismatch;
+	bool sampled;
+	bool read_only;
 	enum link_state state;
 	const char *step;
 	bool submitted;
@@ -105,35 +146,113 @@ static int check_rails(struct bl8000_link *link)
 	return ret;
 }
 
-/* Vertical register layout from +0x75ec9c..+0x75ed60. Do not equate LK's
- * fallback fps field with a measured refresh rate.
+static void capture_timing(struct bl8000_link *link)
+{
+	struct bl8000_timing *t = &link->last;
+	void __iomem *regs = link->dsi;
+	void __iomem *rdma = link->rdma;
+
+	t->con = readl(regs + DSI_CON);
+	t->mode = readl(regs + DSI_MODE);
+	t->txrx = readl(regs + DSI_TXRX);
+	t->phy = readl(regs + DSI_PHY_LCCON);
+	t->ps = readl(regs + DSI_PS);
+	t->size = readl(regs + DSI_SIZE);
+	t->vm = readl(regs + DSI_VM_CMD_CON);
+	t->vsa = readl(regs + DSI_VSA);
+	t->vbp = readl(regs + DSI_VBP);
+	t->vfp = readl(regs + DSI_VFP);
+	t->vact = readl(regs + DSI_VACT);
+	t->hsa = readl(regs + DSI_HSA_WC);
+	t->hbp = readl(regs + DSI_HBP_WC);
+	t->hfp = readl(regs + DSI_HFP_WC);
+	t->rdma = readl(rdma + RDMA_GLOBAL_CON);
+	t->width = readl(rdma + RDMA_SIZE0);
+	t->height = readl(rdma + RDMA_SIZE1);
+	t->gmc0 = readl(rdma + RDMA_GMC0);
+	t->gmc1 = readl(rdma + RDMA_GMC1);
+	t->fifo = readl(rdma + RDMA_FIFO_CON);
+	t->dsi_int = readl(regs + DSI_INTSTA);
+	t->rdma_int = readl(rdma + RDMA_INTSTA);
+	t->rdma_min = readl(rdma + RDMA_FIFO_MIN);
+	if (!link->sampled) {
+		link->boot = *t;
+		link->sampled = true;
+	}
+}
+
+/*
+ * Image +75ec9c..+75ed60, LK +120c2..+12184, +12808..+12980.
+ * The Linux preconfiguration sets CON[1]. LK can leave the video path
+ * running without it. In that case require the additional LK packet
+ * signature, then verify both counters. Never enable DCS on this path.
  */
 static const struct bl8000_panel_mode *
-video_mode(struct bl8000_link *link)
+vertical_mode(const struct bl8000_link *link)
 {
 	static const u16 rates[] = { 60, 90, 120 };
-	void __iomem *regs = link->dsi;
+	const struct bl8000_timing *t = &link->last;
 	const struct bl8000_panel_mode *mode;
-	u32 vfp;
 	unsigned int i;
 
-	if ((readl(regs + DSI_CON) & (BIT(0) | BIT(1) | BIT(4))) != BIT(1) ||
-	    (readl(regs + DSI_MODE) & 3) != 2 ||
-	    (readl(regs + DSI_TXRX) & 0x3f) != 0x3c ||
-	    (readl(regs + DSI_PHY_LCCON) & 3) != 1 ||
-	    !(readl(link->rdma + RDMA_GLOBAL_CON) & BIT(0)))
-		return NULL;
-
-	vfp = readl(regs + DSI_VFP);
 	for (i = 0; i < ARRAY_SIZE(rates); i++) {
 		mode = bl8000_panel_get_mode(link->panel, rates[i]);
-		if (mode && mode->vfp == vfp &&
-		    mode->vsa == readl(regs + DSI_VSA) &&
-		    mode->vbp == readl(regs + DSI_VBP) &&
-		    mode->vactive == readl(regs + DSI_VACT))
+		if (mode && mode->vfp == t->vfp && mode->vsa == t->vsa &&
+		    mode->vbp == t->vbp && mode->vactive == t->vact)
 			return mode;
 	}
 	return NULL;
+}
+
+static const struct bl8000_panel_mode *
+video_mode(struct bl8000_link *link)
+{
+	const struct bl8000_timing *t = &link->last;
+	const struct bl8000_panel_mode *mode = vertical_mode(link);
+	bool lk = (t->hbp & 0xfff) == 68 && (t->hfp & 0xfff) == 56;
+	bool dj = (t->hbp & 0xfff) == 56 && (t->hfp & 0xfff) == 44;
+	u32 bad = 0;
+
+	if (t->con & (BIT(0) | BIT(4)))
+		bad |= BAD_CONTROL;
+	if ((t->mode & 3) != 2)
+		bad |= BAD_MODE;
+	if ((t->txrx & 0x3f) != 0x3c)
+		bad |= BAD_LANES;
+	if ((t->phy & 3) != 1)
+		bad |= BAD_PHY;
+	if ((t->rdma & 0x13) != 1)
+		bad |= BAD_RDMA;
+	if (!mode)
+		bad |= BAD_VERTICAL;
+	else if (link->mode && mode != link->mode)
+		bad |= MODE_CHANGED;
+	if ((t->width & 0x1fff) != 1080 || (t->height & 0xfffff) != 2460)
+		bad |= BAD_RDMA_SIZE;
+	if ((t->ps & 0x77fff) != 0x50438 || t->size != 0x099c0168)
+		bad |= BAD_DSC;
+	/* Image +75eb94..+75ec2c uses 18/18 on DJ. LK uses 22/22. */
+	if ((t->hsa & 0xfff) != 8 ||
+	    !(lk || (dj && link->panel == BL8000_PANEL_DJ)))
+		bad |= BAD_LK_WC;
+	if (!(t->con & BIT(1))) {
+		bad |= NO_DSI_ENABLE;
+		if (!lk || t->vfp != 40)
+			bad |= BAD_LK_WC;
+		if (!(t->txrx & BIT(16)))
+			bad |= BAD_LK_TX;
+	}
+	if ((t->vm & (DSI_VM_EN | DSI_VM_VFP)) != (DSI_VM_EN | DSI_VM_VFP))
+		bad |= NO_VM_SETUP;
+	if (link->mode && (link->boot.hbp != t->hbp ||
+			   link->boot.hfp != t->hfp))
+		bad |= MODE_CHANGED;
+	link->mismatch = bad;
+	if (bad & ~(NO_DSI_ENABLE | NO_VM_SETUP))
+		return NULL;
+	if (link->mode && !link->read_only && bad)
+		return NULL;
+	return mode;
 }
 
 struct bl8000_scan {
@@ -178,8 +297,9 @@ static int check_stream(struct bl8000_link *link)
 	if (ret)
 		return ret;
 	link->step = "timing";
+	capture_timing(link);
 	mode = video_mode(link);
-	if (!mode || (link->mode && link->mode != mode))
+	if (!mode)
 		return -ENOLINK;
 	link->step = "scan";
 	scan.initial_y = readl(link->rdma + RDMA_OUT_Y);
@@ -189,8 +309,10 @@ static int check_stream(struct bl8000_link *link)
 				 ready, 150, 50000);
 	if (ret)
 		return ret;
+	if (!link->mode)
+		link->read_only = !!link->mismatch;
 	link->mode = mode;
-	link->step = "active";
+	link->step = link->read_only ? "video-only" : "active";
 	return 0;
 }
 
@@ -212,6 +334,8 @@ static int bl8000_send_vm(void *ctx, bool dcs, const u8 *data, size_t len)
 	ret = check_stream(link);
 	if (ret)
 		return ret;
+	if (link->read_only)
+		return -EOPNOTSUPP;
 
 	link->step = "vm-busy";
 	start = readl(regs + DSI_START);
@@ -258,7 +382,7 @@ int bl8000_dsi_screen(bool on)
 		ret = -EIO;
 		goto out;
 	}
-	if (link->state == LINK_UNAVAILABLE ||
+	if (link->state == LINK_UNAVAILABLE || link->read_only ||
 	    !IS_ENABLED(CONFIG_BL8000_DSI_BLANK))
 		goto out;
 	if (!!on == (link->state == LINK_ON)) {
@@ -289,7 +413,7 @@ static ssize_t panel_show(struct kobject *kobj, struct kobj_attribute *attr,
 			  char *buf)
 {
 	static const char * const states[] = {
-		"unavailable", "on", "off", "unknown",
+		"unavailable", "on", "off", "unknown", "video-only",
 	};
 	struct bl8000_link *l = &lcd;
 	ssize_t ret;
@@ -299,16 +423,53 @@ static ssize_t panel_show(struct kobject *kobj, struct kobj_attribute *attr,
 			 "state=%s path=%s stage=%s err=%d vfp=%u table_hz=%u done=%u\n",
 			 states[l->state],
 			 IS_ENABLED(CONFIG_BL8000_DSI_BLANK) &&
-			 l->state != LINK_UNAVAILABLE ? "dsi" : "pwm-only",
-			 l->step, l->error, l->mode ? l->mode->vfp : 0,
+			 l->state != LINK_UNAVAILABLE && !l->read_only ?
+			 "dsi" : "pwm-only",
+			 l->step, l->error, l->last.vfp,
 			 l->mode ? l->mode->hz : 0, l->completed);
 	mutex_unlock(&link_lock);
 	return ret;
 }
 static struct kobj_attribute panel_attr = __ATTR_RO(panel);
 
-static void __iomem *__init map_display_block(const char *compatible,
-					      phys_addr_t expected)
+/* Diagnostic reads never clear a latched event or try to start a link. */
+static ssize_t stream_show(struct kobject *kobj, struct kobj_attribute *attr,
+			   char *buf)
+{
+	struct bl8000_link *l = &lcd;
+	const struct bl8000_timing *t = &l->last;
+	u32 si, ri, low;
+	bool live;
+	ssize_t ret;
+
+	mutex_lock(&link_lock);
+	if (!l->sampled) {
+		ret = scnprintf(buf, PAGE_SIZE, "sample=none stage=%s\n",
+				l->step);
+		goto out;
+	}
+	live = l->dsi && l->rdma && !bl8000_display_clocked();
+	si = live ? readl(l->dsi + DSI_INTSTA) : t->dsi_int;
+	ri = live ? readl(l->rdma + RDMA_INTSTA) : t->rdma_int;
+	low = live ? readl(l->rdma + RDMA_FIFO_MIN) : t->rdma_min;
+	ret = scnprintf(buf, PAGE_SIZE,
+			"check=%03x con=%x mode=%x txrx=%x phy=%x ps=%x size=%x vm=%x v=%u,%u,%u,%u hwc=%x,%x,%x rdma=%x dim=%x,%x gmc=%x,%x fifo=%x status=%s low=%x,%x irq0=%x,%x irq=%x,%x added=%x,%x\n",
+			l->mismatch, t->con, t->mode, t->txrx, t->phy,
+			t->ps, t->size, t->vm, t->vsa, t->vbp, t->vfp, t->vact,
+			t->hsa, t->hbp, t->hfp, t->rdma, t->width, t->height,
+			t->gmc0, t->gmc1, t->fifo, live ? "live" : "saved",
+			l->boot.rdma_min, low, l->boot.dsi_int,
+			l->boot.rdma_int, si, ri,
+			si & ~l->boot.dsi_int & (u32)DSI_STREAM_ERROR,
+			ri & ~l->boot.rdma_int & (u32)RDMA_ERRORS);
+out:
+	mutex_unlock(&link_lock);
+	return ret;
+}
+static struct kobj_attribute stream_attr = __ATTR_RO(stream);
+
+void __iomem *__init bl8000_map_block(const char *compatible,
+				      phys_addr_t expected)
 {
 	struct device_node *np;
 	struct resource res;
@@ -323,7 +484,7 @@ static void __iomem *__init map_display_block(const char *compatible,
 	return base;
 }
 
-static void __init release_display_block(void __iomem *addr, phys_addr_t base)
+void __init bl8000_unmap_block(void __iomem *addr, phys_addr_t base)
 {
 	if (IS_ERR_OR_NULL(addr))
 		return;
@@ -331,7 +492,8 @@ static void __init release_display_block(void __iomem *addr, phys_addr_t base)
 	release_mem_region(base, SZ_4K);
 }
 
-int __init bl8000_dsi_adopt(struct kobject *dir, enum bl8000_panel_id id)
+int __init bl8000_dsi_adopt(struct kobject *dir, enum bl8000_panel_id id,
+			    struct bl8000_video *video)
 {
 	struct bl8000_link *l = &lcd;
 	int ret;
@@ -347,13 +509,13 @@ int __init bl8000_dsi_adopt(struct kobject *dir, enum bl8000_panel_id id)
 		goto finish;
 	}
 	l->step = "dsi-regs";
-	l->dsi = map_display_block("mediatek,mt6877-dsi", BL_DSI_BASE);
+	l->dsi = bl8000_map_block("mediatek,mt6877-dsi", BL_DSI_BASE);
 	if (IS_ERR(l->dsi)) {
 		ret = PTR_ERR(l->dsi);
 		goto finish;
 	}
 	l->step = "rdma-regs";
-	l->rdma = map_display_block("mediatek,disp_rdma0", BL_RDMA_BASE);
+	l->rdma = bl8000_map_block("mediatek,disp_rdma0", BL_RDMA_BASE);
 	if (IS_ERR(l->rdma)) {
 		ret = PTR_ERR(l->rdma);
 		goto finish;
@@ -363,17 +525,30 @@ int __init bl8000_dsi_adopt(struct kobject *dir, enum bl8000_panel_id id)
 	if (!ret)
 		ret = bl8000_panel_prepare(id, &bl8000_active_ops, l, true);
 finish:
-	if (ret) {
-		release_display_block(l->dsi, BL_DSI_BASE);
-		release_display_block(l->rdma, BL_RDMA_BASE);
+	/* A rejected DSI command path still permits read-only diagnostics
+	 * of the owned RDMA range. Never lend a failed or released mapping.
+	 */
+	if (!l->sampled) {
+		bl8000_unmap_block(l->dsi, BL_DSI_BASE);
+		bl8000_unmap_block(l->rdma, BL_RDMA_BASE);
 		l->dsi = l->rdma = NULL;
-		l->mode = NULL;
 	} else {
-		l->state = LINK_ON;
+		video->rdma = l->rdma;
+		video->confirmed = !ret;
+		/* A bandwidth estimate can use an independently matched
+		 * vertical timing, never as permission to transmit commands.
+		 */
+		video->timing = vertical_mode(l);
 	}
+	if (ret)
+		l->mode = NULL;
+	else
+		l->state = l->read_only ? LINK_VIDEO_ONLY : LINK_ON;
 	l->error = ret;
 	if (sysfs_create_file(dir, &panel_attr.attr))
 		pr_warn("BL8000: panel diagnostics unavailable\n");
+	if (sysfs_create_file(dir, &stream_attr.attr))
+		pr_warn("BL8000: stream diagnostics unavailable\n");
 	return ret;
 }
 
@@ -394,6 +569,17 @@ int bl8000_display_mode(struct drm_display_mode *mode)
 	mode->vtotal = mode->vsync_end + v->vbp;
 	mode->clock = v->clock_khz;
 	mode->vrefresh = v->hz;
+	/* LK uses 22/4/22 even on DJ. This clock describes the nominal
+	 * software mode, not a PLL measurement or a requested rate change.
+	 */
+	if ((lcd.boot.hsa & 0xfff) == 8 && (lcd.boot.hbp & 0xfff) == 68 &&
+	    (lcd.boot.hfp & 0xfff) == 56 && v->hfp != 22) {
+		mode->hsync_start = mode->hdisplay + 22;
+		mode->hsync_end = mode->hsync_start + 4;
+		mode->htotal = mode->hsync_end + 22;
+		mode->clock = DIV_ROUND_CLOSEST(mode->htotal * mode->vtotal *
+						v->hz, 1000);
+	}
 	return 0;
 }
 #endif

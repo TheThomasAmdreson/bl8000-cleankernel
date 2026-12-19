@@ -3,6 +3,10 @@
 # Linux, case-sensitive filesystem. No downloads or device operations.
 set -euo pipefail
 export LC_ALL=C
+case "${BL8000_OVERLAY_CONTROL:-0}" in
+    0|1) ;;
+    *) echo 'BL8000_OVERLAY_CONTROL must be 0 or 1.' >&2; exit 2 ;;
+esac
 
 if (( $# < 3 || $# > 4 )); then
     echo "Usage: $0 base-dir-or-img apk-dir new-output-dir [lab-ed25519.pub]" >&2
@@ -49,13 +53,20 @@ make -C "$root" "${opts[@]}" -j"${JOBS:-4}" Image.gz dtbs 2>&1 | tee -a "$out/ke
 export BL8000_BASE="$base" BL8000_APKS="$apks"
 make -C "$src" OUT="$out/lab" TARGET_CC="$target" all check 2>&1 | tee "$out/userspace.log"
 img=$out/linux/arch/arm64/boot/Image
-for mode in ncm ecm acm; do
-    dest=$out/BL8000-0.4-$mode.img
+package_profile() {
+    local mode=$1 dest=$out/BL8000-0.4.1-$2.img
+    shift 2
     python3 -B "$src/pack.py" --kernel "$img.gz" --phone "$out/lab/phone" \
-        --usb "$mode" --base "$base" --apks "$apks" --out "$dest" "${key[@]}"
+        --usb "$mode" --base "$base" --apks "$apks" --out "$dest" "${key[@]}" "$@"
     python3 -B "$src/check_image.py" --config "$out/linux/.config" --raw "$img" \
-        --phone "$out/lab/phone" --usb "$mode" "$dest"
+        --phone "$out/lab/phone" --usb "$mode" "$@" "$dest"
+}
+for mode in ncm ecm acm; do
+    package_profile "$mode" "$mode"
 done
+if [[ ${BL8000_OVERLAY_CONTROL:-0} == 1 ]]; then
+    package_profile ncm ncm-keep --keep-overlay
+fi
 cp "$src/arch-link.sh" "$out/"
 (cd "$out" && sha256sum -- *.img arch-link.sh linux/.config lab/phone > SHA256SUMS)
 echo "Ready for review: $out"

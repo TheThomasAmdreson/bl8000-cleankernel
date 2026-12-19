@@ -28,7 +28,8 @@ struct bl8000_layout {
  * LK +0x4ee4..+0x4fc8. The packed property is little-endian even
  * though the containing DT uses big-endian cells. No text fallback.
  */
-static int bl8000_read_layout(const u8 *tag, int len, struct bl8000_layout *out)
+static inline int bl8000_read_layout(const u8 *tag, int len,
+				      struct bl8000_layout *out)
 {
 	static const char ls[] = "ili7807s_fhdp_dsi_vdo_auo_rt4831_ls";
 	static const char dj[] = "ili7807s_fhdp_dsi_vdo_auo_rt4831_dj";

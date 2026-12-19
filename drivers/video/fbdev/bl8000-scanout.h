@@ -1,0 +1,32 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef BL8000_SCANOUT_H
+#define BL8000_SCANOUT_H
+
+#include <linux/io.h>
+
+#include "bl8000-panel.h"
+
+struct bl8000_layout;
+struct clk;
+
+/* Owned by the built-in DSI driver. No user-supplied MMIO addresses. */
+struct bl8000_video {
+	void __iomem *rdma;
+	const struct bl8000_panel_mode *timing;
+	bool confirmed;
+};
+
+void __iomem *bl8000_map_block(const char *compatible, phys_addr_t expected);
+void bl8000_unmap_block(void __iomem *addr, phys_addr_t base);
+void bl8000_clock_vote(struct clk *mm);
+void bl8000_bandwidth_init(struct kobject *dir,
+			   const struct bl8000_panel_mode *mode,
+			   unsigned int layers);
+void bl8000_scanout_init(struct kobject *dir,
+			 const struct bl8000_layout *layout,
+			 struct clk **gates, const struct bl8000_video *video);
+void bl8000_scanout_first_frame(void);
+unsigned int bl8000_scanout_slots(void);
+void bl8000_scanout_pace(unsigned int first, unsigned int last);
+
+#endif

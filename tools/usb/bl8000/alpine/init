@@ -28,7 +28,7 @@ fi
 mdev -s
 if [ -c /dev/fb0 ] && [ -c /dev/tty1 ]; then
     # A slow local VT must never hold up the ACM supervisor.
-    (printf '\nBL8000 0.4 | Linux %s | Alpine %s\nUSB console: ACM\n' \
+    (printf '\nBL8000 0.4.1 | Linux %s | Alpine %s\nUSB console: ACM\n' \
         "$(uname -r)" "$(cat /etc/alpine-release)" >/dev/tty1 || :) &
 fi
 chmod 1777 /tmp
@@ -38,7 +38,7 @@ ip link set lo up
 if [ -r /etc/bl8000/authorized_keys ]; then
     cp /etc/bl8000/authorized_keys /run/bl8000/authorized_keys
 fi
-echo 'BL8000 Alpine init started (0.4)' > /dev/kmsg
+echo 'BL8000 Alpine init started (0.4.1)' > /dev/kmsg
 
 # If the supervisor cannot execute, stay alive and keep the original
 # local maintenance console. Never start the network service in this path.

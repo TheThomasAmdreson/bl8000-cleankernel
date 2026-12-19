@@ -12,9 +12,10 @@ src = here.parents[4]
 kms = (src / 'drivers/gpu/drm/bl8000-kms.c').read_text()
 fb = (src / 'drivers/video/fbdev/bl8000-lk.c').read_text()
 code = (here / 'kms_io.c.in').read_text()
-code = code.replace('/* FRAME */', fb[fb.index('static void bl8000_copy_rows('):
+code = code.replace('/* FRAME */', fb[fb.index('static void bl8000_push_rows('):
                                       fb.index('static void bl8000_copy(')] +
-                    fb[fb.index('int bl8000_display_present('):fb.index('static void bl8000_dirty(')])
+                    fb[fb.index('static int bl8000_present('):
+                       fb.index('static const struct file_operations bl8000_preview_ops')])
 code = code.replace('/* LIMITS */',
                     kms[kms.index('static enum drm_mode_status\nbl_mode_valid('):
                         kms.index('static void bl_restore(')] +

@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdbool.h>
 #include "pixels.h"
 
 typedef uint8_t u8;
@@ -27,7 +28,23 @@ static u64 get_unaligned_le64(const void *p)
 /* WIDTH */
 
 struct test_fb { char *screen_buffer; };
-struct bl8000_fb { u8 *vram; struct test_fb *info; };
+struct bl8000_fb {
+	u8 *vram, *staging;
+	struct test_fb *info;
+	bool first_frame;
+	unsigned int deferred;
+};
+static unsigned int test_slots = 5, handoffs, requeued;
+static bool console_busy, locked;
+#define BIT(k) (1U << (k))
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define cond_resched() ((void)0)
+#define bl8000_scanout_slots() test_slots
+#define bl8000_scanout_first_frame() handoffs++
+#define bl8000_scanout_pace(a,b) assert(!locked && (a) < (b) && (b) - (a) <= 32)
+#define console_trylock() (locked = !console_busy)
+#define console_unlock() do { assert(locked); locked = false; } while (0)
+#define bl8000_dirty(info, a, b) do { assert((info) && (b) > (a)); requeued++; } while (0)
 static int cleans;
 #define __clean_dcache_area_poc(p, n) do { assert((p) && (n)); cleans++; } while (0)
 #define wmb() ((void)0)
@@ -91,12 +108,13 @@ static void test_tag(void)
 int main(void)
 {
 	struct test_fb info = { .screen_buffer = calloc(1, BL_BYTES) };
-	struct bl8000_fb fb = { .vram = malloc(BL_VRAM), .info = &info };
+	struct bl8000_fb fb = { .vram = malloc(BL_VRAM), .info = &info,
+				.staging = malloc(BL_BYTES) };
 	u32 *row = (u32 *)info.screen_buffer;
 	unsigned int i;
 
 	test_tag();
-	assert(fb.vram && row);
+	assert(fb.vram && row && fb.staging);
 	assert(parse_level("0") == 0 && parse_level("255") == 255);
 	assert(parse_level("256") < 0 && parse_level("-1") < 0);
 	assert(parse_level("00x") < 0 && parse_level("") < 0);
@@ -114,8 +132,12 @@ int main(void)
 		assert(!pattern_row(row + i * (BL_PITCH / 4), i, "bars"));
 
 	memset(fb.vram, 0x5a, BL_VRAM);
+	console_busy = true;
+	bl8000_copy_rows(&fb, 0, BL_H);
+	assert(!handoffs && !cleans && fb.deferred == 1 && requeued == 1);
+	console_busy = false;
 	bl8000_copy_rows(&fb, 4, 6);
-	assert(cleans == 2);
+	assert(cleans == 2 && !handoffs);
 	for (i = 0; i < BL_VRAM; i++) {
 		unsigned int off = i % BL_FRAME;
 		u8 expect = i < 3 * BL_FRAME && i / BL_FRAME != 1 &&
@@ -129,6 +151,18 @@ int main(void)
 	assert(!memcmp(fb.vram + 2 * BL_FRAME, info.screen_buffer, BL_BYTES));
 	assert(fb.vram[BL_BYTES] == 0x5a && fb.vram[BL_FRAME] == 0x5a);
 	assert(fb.vram[BL_VRAM - 1] == 0x5a);
+	assert(handoffs == 1);
+	for (int active = 0; active <= 2; active += 2) {
+		test_slots = BIT(active);
+		memset(fb.vram, 0x5a, BL_VRAM);
+		bl8000_copy_rows(&fb, 0, BL_H);
+		assert(!memcmp(fb.vram + active * BL_FRAME, info.screen_buffer, BL_BYTES));
+		assert(handoffs == 1);
+		for (i = 0; i < BL_VRAM; i++)
+			if (i / BL_FRAME != (unsigned int)active || i % BL_FRAME >= BL_BYTES)
+				assert(fb.vram[i] == 0x5a);
+	}
+	free(fb.staging);
 	free(info.screen_buffer);
 	free(fb.vram);
 	puts("Display layout, bounds, PWM conversion and two-page copy passed.");

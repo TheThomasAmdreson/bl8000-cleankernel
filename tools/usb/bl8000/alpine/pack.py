@@ -292,13 +292,17 @@ def donor(base):
     return header, ramdisk, dtb
 
 
-def assemble(base, kernel, phone, apks, usb="ncm", key=None, assets=ASSETS):
+def assemble(base, kernel, phone, apks, usb="ncm", key=None, assets=ASSETS,
+             keep_overlay=False):
     header, ramdisk, dtb = donor(base)
     original = header[64:576].rstrip(b"\0")
-    require(len(original) + len(CONSOLE) < 512 and not any(header[608:1632]),
+    args = original + CONSOLE
+    if keep_overlay:
+        args += b" bl8000.keep_overlay=1"
+    require(len(args) < 512 and not any(header[608:1632]),
             "unexpected command line capacity")
     # Retain bootopt and its LK parsing position. No other header flags change.
-    header = header[:64] + (original + CONSOLE).ljust(512, b"\0") + header[576:]
+    header = header[:64] + args.ljust(512, b"\0") + header[576:]
     compressed = kernel_gzip(kernel)
     nodes = parse_newc(gunzip(ramdisk))
     populate(nodes, phone, usb, key, apks, assets)
@@ -323,12 +327,15 @@ def main():
     parser.add_argument("--apks", required=True, type=Path, help="directory with the pinned APKs")
     parser.add_argument("--out", required=True, type=Path, help="new boot image (must not exist)")
     parser.add_argument("--usb", choices=USB_MODES, default="ncm")
+    parser.add_argument("--keep-overlay", action="store_true",
+                        help="diagnostic control with the LK composition left in place")
     parser.add_argument("--authorized-key", type=Path, help="one lab Ed25519 public key")
     args = parser.parse_args()
     try:
         data = assemble(args.base, read(args.kernel, SLOT_SIZE),
                         read(args.phone, SLOT_SIZE), args.apks, args.usb,
-                        read(args.authorized_key, 8192) if args.authorized_key else None)
+                        read(args.authorized_key, 8192) if args.authorized_key else None,
+                        keep_overlay=args.keep_overlay)
         publish(args.out, data)
         print(f"{hashlib.sha256(data).hexdigest()}  {args.out}")
     except (ValueError, OSError, zlib.error, tarfile.TarError) as exc:

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Read-only, offline checks specific to the three BL8000 0.4 boot images."""
+"""Read-only, offline checks for the BL8000 0.4.1 boot profiles."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -21,7 +21,7 @@ CONFIGFS_FS PROC_FS SYSFS TMPFS UEVENT_HELPER
 FB FB_BL8000_LK FB_DEFERRED_IO FB_SYS_FOPS COMMON_CLK_MT6877_DISPSYS
 BACKLIGHT_LCD_SUPPORT BACKLIGHT_CLASS_DEVICE BACKLIGHT_BL8000 BL8000_DSI_BLANK
 DRM DRM_KMS_HELPER DRM_BL8000_LK VT VT_CONSOLE FRAMEBUFFER_CONSOLE
-FONT_SUN12x22
+FONT_SUN12x22 MTK_PMQOS MT6877_HELIO_DVFSRC MEDIATEK_DRAMC
 """.split()
 DTB_HASH = "f77e9bf3991b1ce7e807b73a755fdfc22ef381b2442eee1a1c2ef56561e58b10"
 CMDLINE = (b"bootopt=64S3,32N2,64N2 buildvariant=user init=/init"
@@ -48,10 +48,15 @@ def check_profile(config):
                      f"unexpected driver or option: {n}")
 
 
-def verify(image, mode, config=None, image_raw=None, phone=None):
-    header, kernel, ramdisk, dtb = pack.split_boot(image)
-    pack.require(header[64:576].rstrip(b"\0") == CMDLINE and not any(header[608:1632]),
+def check_cmdline(header, keep_overlay):
+    expected = CMDLINE + (b" bl8000.keep_overlay=1" if keep_overlay else b"")
+    pack.require(header[64:576].rstrip(b"\0") == expected and not any(header[608:1632]),
                  "unexpected LK parameters")
+
+
+def verify(image, mode, config=None, image_raw=None, phone=None, keep_overlay=False):
+    header, kernel, ramdisk, dtb = pack.split_boot(image)
+    check_cmdline(header, keep_overlay)
     for offset, expected in ((12, 0x40080000), (20, 0x51100000), (32, 0x47c80000)):
         pack.require(struct.unpack_from("<I", header, offset)[0] == expected, "load address")
     pack.require(struct.unpack_from("<Q", header, 1652)[0] == 0x47c80000, "DTB address")
@@ -60,7 +65,7 @@ def verify(image, mode, config=None, image_raw=None, phone=None):
     raw = pack.gunzip(kernel)
     pack.require(raw[56:60] == b"ARM\x64" and
                  struct.unpack_from("<Q", raw, 8)[0] == 0x80000, "arm64 header")
-    pack.require(b"Linux version 4.19.191-bl8000-0.4 " in raw and b"r383902)" in raw,
+    pack.require(b"Linux version 4.19.191-bl8000-0.4.1 " in raw and b"r383902)" in raw,
                  "unexpected kernel build or compiler")
     if image_raw is not None:
         pack.require(image_raw == raw, "Image does not match the build")
@@ -100,6 +105,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
     parser.add_argument("--usb", choices=pack.USB_MODES, required=True)
+    parser.add_argument("--keep-overlay", action="store_true")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--raw", type=Path)
     parser.add_argument("--phone", type=Path)
@@ -107,7 +113,8 @@ def main():
     try:
         data = pack.read(a.image, pack.SLOT_SIZE)
         result = verify(data, a.usb, a.config and a.config.read_bytes(),
-                        a.raw and a.raw.read_bytes(), a.phone and a.phone.read_bytes())
+                        a.raw and a.raw.read_bytes(), a.phone and a.phone.read_bytes(),
+                        keep_overlay=a.keep_overlay)
         print(f"OK {a.usb} ({result})  {hashlib.sha256(data).hexdigest()}  {a.image.name}")
     except (OSError, KeyError, ValueError, zlib.error, struct.error) as exc:
         parser.error(str(exc))

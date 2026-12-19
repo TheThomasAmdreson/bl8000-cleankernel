@@ -4,8 +4,10 @@
  * Keep the active hardware pipeline and give fbdev its own bounded shadow.
  */
 #include <linux/bitmap.h>
+#include <linux/capability.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/console.h>
 #include <linux/ctype.h>
 #include <linux/fb.h>
 #include <linux/initrd.h>
@@ -13,6 +15,7 @@
 #include <linux/kernel.h>
 #include <linux/kobject.h>
 #include <linux/mfd/syscon.h>
+#include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/of_address.h>
@@ -29,15 +32,23 @@
 #include <dt-bindings/clock/mt6877-clk.h>
 
 #include "bl8000-layout.h"
+#include "bl8000-scanout.h"
 
 #define BL_PG_MASK		BIT(18)
-#define BL_UPDATE_MS		80
+#define BL_UPDATE_MS		40
 
 struct bl8000_fb {
 	struct bl8000_layout layout;
 	struct fb_info *info;
 	struct kobject *dir;
 	bool kms_front;
+	struct file *preview;
+	unsigned int previews;
+	unsigned int preview_match;
+	bool connected;
+	bool first_frame;
+	u8 *staging;
+	unsigned int deferred;
 	unsigned int kms_copies;
 	int kms_error;
 	struct fb_deferred_io defio;
@@ -91,11 +102,13 @@ static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr,
 
 	mutex_lock(&scan_lock);
 	ret = scnprintf(buf, PAGE_SIZE,
-			"stage=%s result=%d link=%d panel=%s fps100=%u vram=%u gates=%08lx kms_front=%u kms_copies=%u kms_error=%d\n",
+			"stage=%s result=%d link=%d panel=%s fps100=%u vram=%u gates=%08lx kms_front=%u kms_copies=%u kms_error=%d preview=%d shows=%u match=%x first=%d deferred=%u\n",
 			fb->step, fb->result, bl8000_display_ready(),
 			panel_name(fb->layout.panel),
 			fb->layout.fps100, fb->layout.size, fb->held,
-			fb->kms_front, fb->kms_copies, fb->kms_error);
+			fb->kms_front, fb->kms_copies, fb->kms_error,
+			!!fb->preview, fb->previews, fb->preview_match,
+			fb->first_frame, fb->deferred);
 	mutex_unlock(&scan_lock);
 	return ret;
 }
@@ -362,6 +375,12 @@ static int __init bl8000_keep_clocks(struct bl8000_fb *fb)
 		fb->held |= BIT(i);
 	}
 	of_node_put(spec.np);
+	/* A retained MM clock needs its own floor even if the fb allocation
+	 * or later topology checks fail. No vote for a stopped clock.
+	 */
+	clk = fb->gates[CLK_MM_DISP_RDMA0];
+	if (clk && __clk_is_enabled(clk) && !bl8000_power_ok(fb->spm))
+		bl8000_clock_vote(clk);
 	if (ret)
 		return ret;
 	if (!(fb->held & BIT(CLK_MM_DSI0)) ||
@@ -372,27 +391,62 @@ static int __init bl8000_keep_clocks(struct bl8000_fb *fb)
 	return 0;
 }
 
-/*
- * +0x1c40 and +0x1fc8 in LK use slots 2 and 0, with a separate layer
- * in slot 1. Mirror only changed rows into the two main slots. Keep
- * the linear mapping cacheable, clean to PoC for the display DMA master.
+static void bl8000_dirty(struct fb_info *info, unsigned int first,
+			  unsigned int end);
+
+/* Copy only to the observed main slot, or both verified main slots if
+ * LK's choice could not be resolved. Slot 1 is never a copy target.
  */
-static void bl8000_copy_rows(struct bl8000_fb *fb, unsigned int first,
+static void bl8000_push_rows(struct bl8000_fb *fb, unsigned int first,
 			      unsigned int end)
 {
-	unsigned int slot;
-	size_t offset, bytes;
+	unsigned int slots = bl8000_scanout_slots();
+	unsigned int slot, next;
 
-	offset = first * BL_PITCH;
-	bytes = (end - first) * BL_PITCH;
-	for (slot = 0; slot <= 2; slot += 2) {
-		u8 *dst = fb->vram + slot * BL_FRAME + offset;
+	for (; first < end; first = next) {
+		size_t offset = first * BL_PITCH;
+		size_t bytes;
 
-		memcpy(dst, fb->info->screen_buffer + offset, bytes);
-		__clean_dcache_area_poc(dst, bytes);
+		next = min(first + 32U, end);
+		bytes = (next - first) * BL_PITCH;
+		bl8000_scanout_pace(first, next);
+		for (slot = 0; slot <= 2; slot += 2) {
+			u8 *dst = fb->vram + slot * BL_FRAME + offset;
+
+			if (!(slots & BIT(slot)))
+				continue;
+			memcpy(dst, fb->staging + offset, bytes);
+			__clean_dcache_area_poc(dst, bytes);
+		}
+		cond_resched();
 	}
 	/* Publish completed cache maintenance before any subsequent update. */
 	wmb();
+}
+
+static void bl8000_copy_rows(struct bl8000_fb *fb, unsigned int first,
+			      unsigned int end)
+{
+	size_t offset = first * BL_PITCH;
+
+	if (!bl8000_scanout_slots())
+		return;
+	/* A VT scroll may change most rows in a single transaction. Never
+	 * wait for a frame boundary while holding the global console lock.
+	 */
+	if (!console_trylock()) {
+		fb->deferred++;
+		bl8000_dirty(fb->info, first, end);
+		return;
+	}
+	memcpy(fb->staging + offset, fb->info->screen_buffer + offset,
+	       (end - first) * BL_PITCH);
+	console_unlock();
+	bl8000_push_rows(fb, first, end);
+	if (!fb->first_frame && !first && end == BL_HEIGHT) {
+		fb->first_frame = true;
+		bl8000_scanout_first_frame();
+	}
 }
 
 static void bl8000_copy(struct work_struct *work)
@@ -408,7 +462,7 @@ static void bl8000_copy(struct work_struct *work)
 	spin_unlock_irqrestore(&fb->dirty_lock, flags);
 
 	mutex_lock(&scan_lock);
-	if (fb->kms_front)
+	if (fb->kms_front || fb->preview)
 		goto done;
 	for (first = find_first_bit(rows, BL_HEIGHT); first < BL_HEIGHT;
 	     first = find_next_bit(rows, BL_HEIGHT, end)) {
@@ -422,7 +476,8 @@ done:
 /* The console shadow stays private. A modeset cannot expose its contents
  * as an uninitialised GEM object or give userspace direct access to VRAM.
  */
-int bl8000_display_present(const void *src, size_t size, u32 pitch)
+static int bl8000_present(const void *src, size_t size, u32 pitch,
+			   struct file *preview)
 {
 	struct bl8000_fb *fb = &main_fb;
 	unsigned int x, y;
@@ -435,12 +490,19 @@ int bl8000_display_present(const void *src, size_t size, u32 pitch)
 		return -EINVAL;
 	if (fb->result || !fb->info)
 		return -ENODEV;
+	if (!bl8000_scanout_slots())
+		return -ENOLINK;
 	mutex_lock(&scan_lock);
+	if (fb->preview || (preview && fb->kms_front)) {
+		ret = -EBUSY;
+		goto out;
+	}
 	ret = bl8000_display_clocked();
 	if (ret)
 		goto out;
-	fb->kms_front = true;
-	dst = fb->vram;
+	fb->preview = preview;
+	fb->kms_front = !preview;
+	dst = fb->staging;
 	for (y = 0; y < BL_HEIGHT; y++) {
 		const u32 *line = (const u32 *)((const u8 *)src + y * pitch);
 		u32 *target = (u32 *)(dst + y * BL_PITCH);
@@ -452,16 +514,21 @@ int bl8000_display_present(const void *src, size_t size, u32 pitch)
 		if (!(y % 128))
 			cond_resched();
 	}
-	memcpy(dst + 2 * BL_FRAME, dst, BL_BYTES);
-	__clean_dcache_area_poc(dst, BL_BYTES);
-	__clean_dcache_area_poc(dst + 2 * BL_FRAME, BL_BYTES);
-	/* Publish both copies before the KMS commit tail advances. */
-	wmb();
-	fb->kms_copies++;
+	bl8000_push_rows(fb, 0, BL_HEIGHT);
+	if (preview)
+		fb->previews++;
+	else
+		fb->kms_copies++;
 out:
-	fb->kms_error = ret;
+	if (!preview)
+		fb->kms_error = ret;
 	mutex_unlock(&scan_lock);
 	return ret;
+}
+
+int bl8000_display_present(const void *src, size_t size, u32 pitch)
+{
+	return bl8000_present(src, size, pitch, NULL);
 }
 
 void bl8000_display_restore(void)
@@ -476,6 +543,67 @@ void bl8000_display_restore(void)
 	mutex_unlock(&scan_lock);
 }
 
+/*
+ * One complete write, one owner until the last close. The preview does
+ * not use the VT shadow, even when the DSI/KMS probe was unsuccessful.
+ * The file has no read, ioctl, seek or mmap operations.
+ */
+static ssize_t bl8000_preview_write(struct file *file, const char __user *data,
+				    size_t count, loff_t *pos)
+{
+	void *copy;
+	int ret;
+
+	(void)pos;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (count != BL_BYTES)
+		return -EINVAL;
+	copy = vmemdup_user(data, count);
+	if (IS_ERR(copy))
+		return PTR_ERR(copy);
+	ret = bl8000_present(copy, count, BL_PITCH, file);
+	kvfree(copy);
+	return ret ? ret : (ssize_t)count;
+}
+
+static int bl8000_preview_release(struct inode *inode, struct file *file)
+{
+	struct bl8000_fb *fb = &main_fb;
+	unsigned int slot, slots = bl8000_scanout_slots();
+
+	(void)inode;
+	mutex_lock(&scan_lock);
+	if (fb->preview == file) {
+		/* CPU readback only. This cannot attest to the LCD image. */
+		fb->preview_match = 0;
+		for (slot = 0; slot <= 2; slot += 2)
+			if ((slots & BIT(slot)) &&
+			    !memcmp(fb->vram + slot * BL_FRAME, fb->staging,
+				    BL_BYTES))
+				fb->preview_match |= BIT(slot);
+		fb->preview = NULL;
+		bl8000_copy_rows(fb, 0, BL_HEIGHT);
+	}
+	mutex_unlock(&scan_lock);
+	return 0;
+}
+
+static const struct file_operations bl8000_preview_ops = {
+	.owner = THIS_MODULE,
+	.open = nonseekable_open,
+	.write = bl8000_preview_write,
+	.release = bl8000_preview_release,
+	.llseek = no_llseek,
+};
+
+static struct miscdevice bl8000_preview = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "bl8000-preview",
+	.fops = &bl8000_preview_ops,
+	.mode = 0600,
+};
+
 static void bl8000_dirty(struct fb_info *info, unsigned int first,
 			  unsigned int end)
 {
@@ -488,7 +616,10 @@ static void bl8000_dirty(struct fb_info *info, unsigned int first,
 	spin_lock_irqsave(&fb->dirty_lock, flags);
 	bitmap_set(fb->rows, first, end - first);
 	spin_unlock_irqrestore(&fb->dirty_lock, flags);
-	schedule_delayed_work(&fb->copy, msecs_to_jiffies(BL_UPDATE_MS));
+	/* Pair with publication after the scanout inspection. */
+	if (smp_load_acquire(&fb->connected))
+		schedule_delayed_work(&fb->copy,
+				      msecs_to_jiffies(BL_UPDATE_MS));
 }
 
 static ssize_t bl8000_write(struct fb_info *info, const char __user *buf,
@@ -592,6 +723,12 @@ static int __init bl8000_publish(struct bl8000_fb *fb)
 		ret = -ENOMEM;
 		goto free_info;
 	}
+	fb->staging = vzalloc(BL_BYTES);
+	if (!fb->staging) {
+		ret = -ENOMEM;
+		goto free_buffer;
+	}
+	memset32((u32 *)info->screen_buffer, 0xff000000, BL_BYTES / 4);
 
 	spin_lock_init(&fb->dirty_lock);
 	INIT_DELAYED_WORK(&fb->copy, bl8000_copy);
@@ -635,6 +772,8 @@ static int __init bl8000_publish(struct bl8000_fb *fb)
 	cancel_delayed_work_sync(&fb->copy);
 	fb_dealloc_cmap(&info->cmap);
 free_buffer:
+	vfree(fb->staging);
+	fb->staging = NULL;
 	vfree(info->screen_buffer);
 free_info:
 	framebuffer_release(info);
@@ -680,10 +819,57 @@ static int __init bl8000_register_fb(struct bl8000_fb *fb)
 	ret = bl8000_publish(fb);
 	if (ret)
 		return ret;
+	bl8000_preview.parent = fb->info->dev;
+	ret = misc_register(&bl8000_preview);
+	if (ret)
+		pr_warn("BL8000: preview unavailable (%d)\n", ret);
 	fb->step = "active";
 	return 0;
 }
 
+static void __init bl8000_connect(struct bl8000_fb *fb)
+{
+	struct bl8000_video video = { };
+	int ret;
+
+	if (fb->result || !fb->info)
+		return;
+	if (!fb->dir)
+		goto start_console;
+	ret = bl8000_dsi_adopt(fb->dir, fb->layout.panel, &video);
+	bl8000_scanout_init(fb->dir, &fb->layout, fb->gates, &video);
+	if (!bl8000_scanout_slots()) {
+		fb->step = "shadow-only";
+		pr_warn("BL8000: incompatible live buffers, no scanout writes\n");
+		goto start_console;
+	}
+	if (ret) {
+		pr_warn("BL8000: DSI handoff unavailable (%d), keeping fbdev\n",
+			ret);
+		goto start_console;
+	}
+#ifdef CONFIG_DRM_BL8000_LK
+	ret = bl8000_kms_register(fb->info->dev);
+	if (ret)
+		pr_warn("BL8000: KMS registration failed (%d), fbdev retained\n",
+			ret);
+#endif
+start_console:
+	/* Registering fbcon can dirty the shadow before clocks/planes have
+	 * been inspected. The first transfer must cover the entire screen.
+	 */
+	bl8000_dirty(fb->info, 0, BL_HEIGHT);
+	/* Publish the selected slots before accepting work from fbcon. */
+	smp_store_release(&fb->connected, true);
+	schedule_delayed_work(&fb->copy, 0);
+}
+
+/*
+ * MT6877 SCPSYS defers until its suppliers probe. 4.19 flushes that
+ * queue in deferred_probe_initcall (late). drivers/video precedes
+ * drivers/clk in this tree, so this late_sync runs before unused clocks
+ * and power domains are disabled. Keep dependent steps in this call.
+ */
 static int __init bl8000_init(void)
 {
 	struct bl8000_fb *fb = &main_fb;
@@ -693,10 +879,10 @@ static int __init bl8000_init(void)
 	if (!of_machine_is_compatible("mediatek,MT6877"))
 		return -ENODEV;
 	ret = bl8000_handoff(fb);
-	if (ret == -EPROBE_DEFER)
-		ret = -ENODEV;
-	/* Backlight adoption does not require mapping the framebuffer. */
-	smp_store_release(&fb->link, ret);
+	/* Publish domain and gate handles to bl8000_display_ready(). PWM
+	 * adoption does not require mapping the framebuffer.
+	 */
+	smp_store_release(&fb->link, ret == -EPROBE_DEFER ? -ENODEV : ret);
 	if (!ret)
 		ret = bl8000_register_fb(fb);
 	fb->result = ret;
@@ -714,29 +900,15 @@ static int __init bl8000_init(void)
 		pr_info("BL8000 display: ILI7807S %s, %ux%u stride %u, LK %u/100 Hz\n",
 			panel_name(fb->layout.panel), BL_WIDTH, BL_HEIGHT,
 			BL_PITCH, fb->layout.fps100);
-	return ret;
-}
-fs_initcall_sync(bl8000_init);
-
-static int __init bl8000_connect(void)
-{
-	struct bl8000_fb *fb = &main_fb;
-	int ret;
-
-	if (fb->result || !fb->info || !fb->dir)
-		return 0;
-	ret = bl8000_dsi_adopt(fb->dir, fb->layout.panel);
-	if (ret) {
-		pr_warn("BL8000: DSI handoff unavailable (%d), keeping fbdev\n",
-			ret);
-		return 0;
+	bl8000_connect(fb);
+#ifdef CONFIG_BACKLIGHT_BL8000
+	if (!bl8000_display_ready()) {
+		ret = bl8000_backlight_register();
+		if (ret)
+			pr_warn("BL8000: backlight registration failed (%d)\n",
+				ret);
 	}
-#ifdef CONFIG_DRM_BL8000_LK
-	ret = bl8000_kms_register(fb->info->dev);
-	if (ret)
-		pr_warn("BL8000: KMS registration failed (%d), fbdev retained\n",
-			ret);
 #endif
-	return 0;
+	return fb->result;
 }
-late_initcall_sync(bl8000_connect);
+late_initcall_sync(bl8000_init);

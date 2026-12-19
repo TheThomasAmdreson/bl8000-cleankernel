@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Continuous BL8000 scanout is a memory client even when fbcon is idle. */
+#include <linux/clk.h>
+#include <linux/clk-provider.h>
+#include <linux/init.h>
+#include <linux/kernel.h>
+#include <linux/kobject.h>
+#include <linux/of.h>
+#include <linux/soc/mediatek/mt6877-dramc.h>
+#include <linux/soc/mediatek/mt6877-pm-qos.h>
+#include <linux/sysfs.h>
+
+#include "bl8000-scanout.h"
+
+#ifdef CONFIG_MT6877_HELIO_DVFSRC
+struct bl8000_votes {
+	struct mtk_pm_qos_request srt, hrt, core;
+	struct clk *mm;
+	unsigned long rate;
+	unsigned int layers;
+	u32 srt_mbs, hrt_mbs;
+	u32 type;
+	int boot_rate;
+	int vopp;
+	int clock_error;
+	int error;
+};
+
+static struct bl8000_votes display = { .vopp = -1, .clock_error = -ENODEV };
+
+/*
+ * Image +75c858..+75c8e8 (video), +721108..+7213ec (linear overlay),
+ * +a1c450..+a1c474. Preserve integer truncation at each stage. The
+ * physical planes count, not the number of copies in main video memory.
+ */
+static int bl8000_bandwidth(const struct bl8000_panel_mode *v, u32 type,
+			    unsigned int layers, u32 *srt, u32 *hrt)
+{
+	unsigned int total, ratio, per_layer;
+	u64 bytes, realtime;
+
+	if (!v || !layers || layers > 2 || !type ||
+	    v->hactive != 1080 || v->vactive != 2460 ||
+	    v->vsa != 2 || v->vbp != 38 ||
+	    !((v->hz == 120 && v->vfp == 40) ||
+	      (v->hz == 90 && v->vfp == 889) ||
+	      (v->hz == 60 && v->vfp == 2584)))
+		return -EINVAL;
+	bytes = (u64)v->hactive * v->vactive * 4;
+	total = v->vactive + v->vfp + v->vsa + v->vbp;
+	ratio = total * 100 / v->vactive;
+	per_layer = bytes / 1000 * ratio / 100 * v->hz / 1000 * 133 / 100;
+	realtime = bytes * v->hz / 1000 * total / v->vactive / 1000;
+	*srt = per_layer * layers;
+	*hrt = realtime * layers * 1000 / (type == 8 ? 880 : 900);
+	return 0;
+}
+
+/* Validate all three parents. Do not select or reprogram one. */
+static const char *display_source(struct clk *mm)
+{
+	struct clk *ck, *sel, *parent;
+
+	if (!mm || strcmp(__clk_get_name(mm), "mm_disp_rdma0"))
+		return NULL;
+	ck = clk_get_parent(mm);
+	if (!ck || strcmp(__clk_get_name(ck), "disp0_ck"))
+		return NULL;
+	sel = clk_get_parent(ck);
+	if (!sel || strcmp(__clk_get_name(sel), "disp0_sel"))
+		return NULL;
+	parent = clk_get_parent(sel);
+	return parent ? __clk_get_name(parent) : NULL;
+}
+
+/* The inherited clock must already match a board operating point.
+ * Image +a1db04..+a1db48 requests a VCORE floor through class 5.
+ */
+static int __init display_vopp(struct bl8000_votes *q)
+{
+	struct device_node *np;
+	const char *source = display_source(q->mm);
+	unsigned long mhz = q->rate / 1000000UL;
+	const char *property;
+	u32 steps[4], desc[4], index;
+	int ret = -1;
+
+	if (!source || q->rate % 1000000UL || !__clk_is_enabled(q->mm))
+		return -1;
+	if (mhz == 546 && !strcmp(source, "mainpll_d4")) {
+		index = 0;
+		property = "disp_step0";
+	} else if (mhz == 416 && !strcmp(source, "univpll_d6")) {
+		index = 1;
+		property = "disp_step1";
+	} else {
+		return -1;
+	}
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mmdvfs_pmqos");
+	if (!np)
+		return -1;
+	if (of_device_is_available(np) &&
+	    !of_property_read_u32_array(np, "vopp_steps", steps, 4) &&
+	    !of_property_read_u32_array(np, property, desc, 4) &&
+	    desc[0] == mhz && desc[1] == 1 && !desc[2] &&
+	    desc[3] == index + 10 && steps[index] == index + 1)
+		ret = steps[index];
+	of_node_put(np);
+	return ret;
+}
+
+static int __init add_clock_vote(struct bl8000_votes *q)
+{
+	q->vopp = display_vopp(q);
+	if (q->vopp < 0)
+		return -ENODEV;
+	return mtk_pm_qos_add_request(&q->core, MTK_PM_QOS_VCORE_OPP, q->vopp);
+}
+
+static int __init add_votes(struct bl8000_votes *q)
+{
+	int ret;
+
+	ret = mtk_pm_qos_add_request(&q->srt, MTK_PM_QOS_MEMORY_BANDWIDTH,
+				     q->srt_mbs);
+	if (ret)
+		return ret;
+	ret = mtk_pm_qos_add_request(&q->hrt, MTK_PM_QOS_HRT_BANDWIDTH,
+				     q->hrt_mbs);
+	if (!ret)
+		return 0;
+	mtk_pm_qos_remove_request(&q->srt);
+	return ret;
+}
+
+static ssize_t bandwidth_show(struct kobject *kobj,
+			      struct kobj_attribute *attr, char *buf)
+{
+	struct bl8000_votes *q = &display;
+	struct mt6877_display_status hw = { };
+	const char *source = display_source(q->mm);
+	int ret = mt6877_dvfsrc_display_status(&hw);
+
+	return scnprintf(buf, PAGE_SIZE,
+			 "vote=%d layers=%u srt=%u hrt=%u vopp=%d clock_vote=%d mm0=%lu mm=%lu source=%s type=%u dram0=%d dram=%d hw=%d srt100=%u hrt30=%u req=%x level=%x target=%x\n",
+			 q->error, q->layers, q->srt_mbs, q->hrt_mbs, q->vopp,
+			 q->clock_error, q->rate,
+			 q->mm ? clk_get_rate(q->mm) : 0,
+			 source ?: "unknown", q->type, q->boot_rate,
+			 mtk_dramc_get_data_rate(), ret, hw.srt_units,
+			 hw.hrt_units, hw.request, hw.level, hw.target);
+}
+static struct kobj_attribute bandwidth_attr = __ATTR_RO(bandwidth);
+#endif
+
+void __init bl8000_clock_vote(struct clk *mm)
+{
+#ifdef CONFIG_MT6877_HELIO_DVFSRC
+	struct bl8000_votes *q = &display;
+
+	q->mm = mm;
+	q->rate = clk_get_rate(mm);
+	q->clock_error = add_clock_vote(q);
+	pr_info("BL8000: inherited mm=%lu vopp=%d request=%d\n",
+		q->rate, q->vopp, q->clock_error);
+#endif
+}
+
+void __init bl8000_bandwidth_init(struct kobject *dir,
+				  const struct bl8000_panel_mode *mode,
+				  unsigned int layers)
+{
+#ifdef CONFIG_MT6877_HELIO_DVFSRC
+	struct bl8000_votes *q = &display;
+
+	q->layers = layers;
+	q->error = -ENODEV;
+	if (mtk_dramc_ready()) {
+		q->type = mtk_dramc_get_ddr_type();
+		q->boot_rate = mtk_dramc_get_data_rate();
+		q->error = bl8000_bandwidth(mode, q->type, layers,
+					     &q->srt_mbs, &q->hrt_mbs);
+		if (!q->error)
+			q->error = add_votes(q);
+	}
+	/* The display survives a blank. Hold the requests for the lifetime
+	 * of the scanout, including when a plane has only been masked.
+	 */
+	pr_info("BL8000: display mm=%lu layers=%u srt=%u hrt=%u vopp=%d vote=%d\n",
+		q->rate, q->layers, q->srt_mbs, q->hrt_mbs, q->vopp, q->error);
+	if (sysfs_create_file(dir, &bandwidth_attr.attr))
+		pr_warn("BL8000: bandwidth diagnostics unavailable\n");
+#endif
+}

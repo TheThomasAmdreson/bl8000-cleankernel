@@ -381,4 +381,11 @@ static struct platform_driver bl8000_driver = {
 		.suppress_bind_attrs = true,
 	},
 };
-builtin_platform_driver(bl8000_driver);
+
+/* Register after the display link is published. There may be no more
+ * successful probes to wake a driver deferred at device_initcall time.
+ */
+int __init bl8000_backlight_register(void)
+{
+	return platform_driver_register(&bl8000_driver);
+}

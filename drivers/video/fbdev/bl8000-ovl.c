@@ -1,0 +1,653 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * BL8000 handoff of the LK video composition. Offsets in lk-a-core.bin:
+ * +1bde..+1c7c buffers, +94a4..+95c8 route, +9a32..+9af0 layers,
+ * +b282..+b294 source mask, +17c06..+17c24 frame boundary.
+ */
+#include <linux/clk.h>
+#include <linux/clk-provider.h>
+#include <linux/delay.h>
+#include <linux/init.h>
+#include <linux/iopoll.h>
+#include <linux/irqflags.h>
+#include <linux/kernel.h>
+#include <linux/ktime.h>
+#include <linux/kobject.h>
+#include <linux/mfd/syscon.h>
+#include <linux/mutex.h>
+#include <linux/of_address.h>
+#include <linux/regmap.h>
+#include <linux/soc/mediatek/bl8000-display.h>
+#include <linux/sysfs.h>
+#include <linux/timekeeping.h>
+#include <dt-bindings/clock/mt6877-clk.h>
+
+#include "bl8000-layout.h"
+#include "bl8000-scanout.h"
+
+#define MMSYS_BASE	0x14000000
+#define OVL0_BASE	0x14005000
+#define OVL0_2L_BASE	0x14006000
+#define MMSYS_OVL	0xf04
+#define OVL_IRQ		0x008
+#define OVL_EN		0x00c
+#define OVL_ROI		0x020
+#define OVL_PATH	0x024
+#define OVL_SRC		0x02c
+#define OVL_CONFIG	0x030
+#define OVL_SIZE	0x038
+#define OVL_OFFSET	0x03c
+#define OVL_PITCH_MSB	0x040
+#define OVL_PITCH	0x044
+#define OVL_CLIP	0x04c
+#define OVL_DMA		0x0c0
+#define OVL_WCG0	0x2d8
+#define OVL_WCG1	0x2dc
+#define OVL_EXT		0x324
+#define OVL_ADDR	0xf40
+#define OVL_FRAME_ERRORS	(BIT(2) | GENMASK(8, 5))
+#define RDMA_IEN	0x000
+#define RDMA_IRQ	0x004
+#define RDMA_CTRL	0x010
+#define RDMA_W		0x014
+#define RDMA_H		0x018
+#define RDMA_OUT_Y	0x12c
+#define FRAME_START	BIT(1)
+#define FRAME_DONE	BIT(2)
+#define FRAME_MASK	(FRAME_START | FRAME_DONE)
+#define LK_BGRA		0x21ff
+#define LK_SIZE		((BL_HEIGHT << 16) | BL_WIDTH)
+#define BOTH_SLOTS	(BIT(0) | BIT(2))
+
+struct bl8000_plane {
+	u32 en, roi, path, src, ext;
+	u32 cfg, size, offset, pitch_hi, pitch, clip, dma, addr;
+};
+
+struct bl8000_route {
+	struct bl8000_plane main, aux;
+	u32 route, rdma, width, height, ien, wcg0, wcg1;
+};
+
+struct bl8000_compositor {
+	struct clk **gates;
+	struct regmap *mmsys;
+	void __iomem *main;
+	void __iomem *aux;
+	void __iomem *rdma;
+	u32 base;
+	struct bl8000_route boot;
+	u32 main_irq, aux_irq;
+	unsigned int layers;
+	unsigned int slots;
+	unsigned int paced;
+	unsigned int missed;
+	const char *step;
+	int error;
+	bool sampled;
+	bool pending;
+	bool written;
+	bool retired;
+	bool moving;
+};
+
+static DEFINE_MUTEX(plane_lock);
+static struct bl8000_compositor comp = {
+	.slots = BOTH_SLOTS,
+	.step = "pending",
+	.error = -ENODEV,
+};
+
+/* Diagnostic boot option. Leave the firmware composition unchanged. */
+static bool keep_overlay __ro_after_init;
+
+static int __init parse_keep_overlay(char *s)
+{
+	if (!strcmp(s, "1"))
+		keep_overlay = true;
+	return 1;
+}
+__setup("bl8000.keep_overlay=", parse_keep_overlay);
+
+static bool overlay_clocks(struct bl8000_compositor *c)
+{
+	static const u8 required[] = {
+		CLK_MM_DISP_OVL0, CLK_MM_DISP_OVL0_2L, CLK_MM_APB_BUS,
+		CLK_MM_DISP_MUTEX0, CLK_MM_SMI_IOMMU,
+		CLK_MM_SMI_INFRA, CLK_MM_SMI_COMMON, CLK_MM_SMI_GALS,
+	};
+	unsigned int i;
+
+	if (bl8000_display_clocked())
+		return false;
+	for (i = 0; i < ARRAY_SIZE(required); i++) {
+		struct clk *clk = c->gates[required[i]];
+
+		if (!clk || !__clk_is_enabled(clk))
+			return false;
+	}
+	return true;
+}
+
+static void read_plane(void __iomem *regs, u32 layer, struct bl8000_plane *p)
+{
+	void __iomem *l = regs + 0x20 * layer;
+
+	p->en = readl(regs + OVL_EN);
+	p->roi = readl(regs + OVL_ROI);
+	p->path = readl(regs + OVL_PATH);
+	p->src = readl(regs + OVL_SRC);
+	p->ext = readl(regs + OVL_EXT);
+	p->cfg = readl(l + OVL_CONFIG);
+	p->size = readl(l + OVL_SIZE);
+	p->offset = readl(l + OVL_OFFSET);
+	p->pitch_hi = readl(l + OVL_PITCH_MSB);
+	p->pitch = readl(l + OVL_PITCH);
+	p->clip = readl(l + OVL_CLIP);
+	/* LK +ac44..+ac48: FIFO occupancy changes during every frame. */
+	p->dma = readl(l + OVL_DMA) & ~GENMASK(27, 16);
+	p->addr = readl(l + OVL_ADDR);
+}
+
+/* Only configuration words. Position and sticky IRQ flags are separate. */
+static void read_layers(struct bl8000_compositor *c, struct bl8000_route *r)
+{
+	read_plane(c->main, 0, &r->main);
+	read_plane(c->aux, 1, &r->aux);
+	r->wcg0 = readl(c->aux + OVL_WCG0);
+	r->wcg1 = readl(c->aux + OVL_WCG1);
+	r->rdma = readl(c->rdma + RDMA_CTRL) & 0x13;
+	r->ien = readl(c->rdma + RDMA_IEN);
+	r->width = readl(c->rdma + RDMA_W) & 0x1fff;
+	r->height = readl(c->rdma + RDMA_H) & 0xfffff;
+}
+
+static int read_route(struct bl8000_compositor *c, struct bl8000_route *r)
+{
+	int ret;
+
+	if (!overlay_clocks(c))
+		return -EHOSTDOWN;
+	ret = regmap_read(c->mmsys, MMSYS_OVL, &r->route);
+	if (ret)
+		return ret;
+	r->route &= 0xf;
+	read_layers(c, r);
+	return 0;
+}
+
+/* Return only a slot number in diagnostics. Never export a bus address. */
+static int slot_of(u32 base, u32 addr)
+{
+	unsigned int i;
+
+	for (i = 0; i < 3; i++)
+		if (addr == base + i * BL_FRAME)
+			return i;
+	return -1;
+}
+
+/* A known main buffer is usable even if an extra OVL feature prevents
+ * changing the composition. Conflicting addresses are never a reason
+ * to mirror into both slots.
+ */
+static unsigned int main_slot(const struct bl8000_route *r, u32 base)
+{
+	const struct bl8000_plane *p = &r->main;
+	const struct bl8000_plane *a = &r->aux;
+	int slot = slot_of(base, p->addr);
+
+	if ((slot != 0 && slot != 2) || !(p->en & 1) ||
+	    (p->src & 0xf) != 1 || (p->ext & 7) ||
+	    (p->path & BIT(4)) || !(p->dma & 1) ||
+	    p->size != LK_SIZE || p->offset || p->pitch_hi ||
+	    (p->pitch & 0xffff) != BL_PITCH)
+		return 0;
+	if ((a->ext & 7) || ((a->src & 0xf) &&
+	    ((a->src & 0xf) != 2 || slot_of(base, a->addr) != 1)))
+		return 0;
+	return BIT(slot);
+}
+
+static bool linear_plane(const struct bl8000_plane *p, bool aux)
+{
+	u32 layer = aux ? 1 : 0;
+
+	return (p->en & 1) && p->roi == LK_SIZE &&
+	       !(p->path & BIT(4 + layer)) &&
+	       !!(p->path & BIT(2)) == aux &&
+	       p->src == BIT(layer) && !(p->ext & 7) &&
+	       p->cfg == LK_BGRA && p->size == LK_SIZE && !p->offset &&
+	       !p->pitch_hi && p->pitch == (aux ? BL_WIDTH * 4 : BL_PITCH) &&
+	       !p->clip && p->dma == 1;
+}
+
+/* No fallback address. The tag and all reserved pages have already
+ * passed bl8000_reservation(). A different bus mapping is not identity.
+ */
+static unsigned int known_layers(const struct bl8000_route *r, u32 base)
+{
+	int slot = slot_of(base, r->main.addr);
+
+	if (r->route != 9 || r->rdma != 1 || r->width != BL_WIDTH ||
+	    r->height != BL_HEIGHT || (slot != 0 && slot != 2) ||
+	    !linear_plane(&r->main, false) || !(r->aux.en & 1) ||
+	    r->aux.roi != LK_SIZE || !(r->aux.path & BIT(2)) ||
+	    (r->aux.ext & 7))
+		return 0;
+	if (!r->aux.src)
+		return 1;
+	if (slot_of(base, r->aux.addr) != 1 || !linear_plane(&r->aux, true))
+		return 0;
+	return 2;
+}
+
+static bool can_retire(const struct bl8000_route *r, u32 base)
+{
+	/* No colour transforms, extended layers or compression to release.
+	 * Image +720504..+7205d8 uses CMDQ for the more general case.
+	 */
+	return known_layers(r, base) == 2 &&
+	       (r->ien & FRAME_MASK) == FRAME_MASK &&
+	       !(r->wcg0 & 0x70) && !(r->wcg1 & 0xf0);
+}
+
+/*
+ * LK event 1 is 0x70004. Use fresh START followed by fresh DONE with
+ * bounded waits, without consuming underflow or unrelated W0C status.
+ * The controller window is exclusively claimed, no IRQ handler is shared.
+ */
+static int frame_end(struct bl8000_compositor *c)
+{
+	void __iomem *irq = c->rdma + RDMA_IRQ;
+	u32 status;
+	int ret;
+
+	writel((u32)~FRAME_MASK, irq);
+	if (readl(irq) & FRAME_MASK)
+		return -EAGAIN;
+	ret = readl_poll_timeout(irq, status, status & FRAME_START,
+				 30, 35000);
+	if (ret)
+		return ret;
+	/* Starting mid-scan normally latches the previous DONE before
+	 * START. Discard both here. Only the next DONE is a candidate.
+	 */
+	if (status == U32_MAX)
+		return -EIO;
+	writel((u32)~FRAME_MASK, irq);
+	if (readl(irq) & FRAME_MASK)
+		return -EAGAIN;
+	ret = readl_poll_timeout(irq, status, status & FRAME_MASK,
+				 20, 35000);
+	if (ret)
+		return ret;
+	return (status & FRAME_MASK) == FRAME_DONE ? 0 : -EAGAIN;
+}
+
+static bool same_route(struct bl8000_compositor *c, struct bl8000_route *r)
+{
+	return !memcmp(&c->boot, r, sizeof(*r));
+}
+
+/*
+ * LK +b282..+b294 updates SRC_CON with a CPU store. The main plane
+ * is upstream on OVL0_2L. Change exactly the L1 bit on OVL0. Neither
+ * video memory belonging to the auxiliary plane nor its DMA config
+ * is written. No automatic retry is allowed after submission.
+ */
+static int retire_aux(struct bl8000_compositor *c)
+{
+	struct bl8000_route r;
+	unsigned long flags;
+	int ret;
+	u32 src;
+
+	ret = read_route(c, &r);
+	if (ret)
+		return ret;
+	if (!same_route(c, &r) || !can_retire(&r, c->base))
+		return -ESTALE;
+	c->step = "wait-done";
+	ret = frame_end(c);
+	if (ret)
+		return ret;
+	/* The wait can span more than one frame. Recheck clocks and the
+	 * MMSYS route outside the interrupt-masked section.
+	 */
+	ret = read_route(c, &r);
+	if (ret)
+		return ret;
+	if (!same_route(c, &r))
+		return -ESTALE;
+
+	/* No sleep, allocation or polling under the local interrupt mask. */
+	local_irq_save(flags);
+	read_layers(c, &r);
+	ret = -EAGAIN;
+	if (same_route(c, &r) &&
+	    (readl(c->rdma + RDMA_IRQ) & FRAME_MASK) == FRAME_DONE) {
+		src = r.aux.src & ~BIT(1);
+		c->written = true;
+		writel(src, c->aux + OVL_SRC);
+		ret = readl(c->aux + OVL_SRC) == src ? 0 : -EIO;
+	}
+	local_irq_restore(flags);
+	if (ret)
+		return ret;
+	c->step = "verify-done";
+	ret = frame_end(c);
+	if (ret)
+		return ret;
+	ret = read_route(c, &r);
+	if (ret)
+		return ret;
+	if (r.aux.src || known_layers(&r, c->base) != 1)
+		return -EIO;
+	r.aux.src = c->boot.aux.src;
+	if (!same_route(c, &r))
+		return -ESTALE;
+	c->retired = true;
+	c->step = "linux";
+	return 0;
+}
+
+void bl8000_scanout_first_frame(void)
+{
+	struct bl8000_compositor *c = &comp;
+	int i;
+
+	mutex_lock(&plane_lock);
+	if (c->pending) {
+		c->pending = false;
+		for (i = 0; i < 2; i++) {
+			c->error = retire_aux(c);
+			if (c->written || c->error != -EAGAIN)
+				break;
+		}
+		if (c->error)
+			pr_warn("BL8000: layer handoff %s failed (%d), sent=%u\n",
+				c->step, c->error, c->written);
+	}
+	mutex_unlock(&plane_lock);
+}
+
+/* No register programming for ordinary console, pattern or KMS copies. */
+unsigned int bl8000_scanout_slots(void)
+{
+	return comp.slots;
+}
+
+/* Do not start a band directly under the scan cursor. This is a bounded
+ * best effort, not a hardware page flip. Space includes the frame wrap.
+ */
+static bool near_cursor(u32 y, unsigned int first, unsigned int end)
+{
+	if (y >= BL_HEIGHT)
+		return false;
+	return (y + BL_HEIGHT + 48 - first) % BL_HEIGHT < end - first + 56;
+}
+
+void bl8000_scanout_pace(unsigned int first, unsigned int end)
+{
+	struct bl8000_compositor *c = &comp;
+	u32 y;
+	int ret;
+
+	if (!c->moving || c->slots == BOTH_SLOTS || bl8000_display_clocked())
+		return;
+	y = readl(c->rdma + RDMA_OUT_Y);
+	if (!near_cursor(y, first, end))
+		return;
+
+	ret = readl_poll_timeout(c->rdma + RDMA_OUT_Y, y,
+				 !near_cursor(y, first, end), 15, 800);
+	if (ret)
+		WRITE_ONCE(c->missed, c->missed + 1);
+	else
+		WRITE_ONCE(c->paced, c->paced + 1);
+}
+
+struct scan_sample {
+	u32 first, last, last_read, max_gap, wraps, min_period, max_period;
+	bool high;
+};
+
+/* Count only high-to-low wraps. Keep the estimates distinct from LK's
+ * pre-boot fps100. A late sampling thread can miss a whole scan.
+ */
+static void observe_row(struct scan_sample *s, u32 y, u32 us)
+{
+	u32 period;
+
+	if (us - s->last_read > s->max_gap)
+		s->max_gap = us - s->last_read;
+	s->last_read = us;
+	if (y > BL_HEIGHT)
+		return;
+	if (y >= BL_HEIGHT * 3 / 4)
+		s->high = true;
+	if (!s->high || y >= BL_HEIGHT / 4)
+		return;
+	s->high = false;
+	if (!s->wraps) {
+		s->first = us;
+	} else {
+		period = us - s->last;
+		if (!s->min_period || period < s->min_period)
+			s->min_period = period;
+		if (period > s->max_period)
+			s->max_period = period;
+	}
+	s->wraps++;
+	s->last = us;
+}
+
+static u32 estimate_fps100(const struct scan_sample *s)
+{
+	if (s->wraps < 3 || s->max_gap > 1200 || s->min_period < 6000 ||
+	    s->max_period > 21000 || s->last <= s->first)
+		return 0;
+	return 100000000U * (s->wraps - 1) / (s->last - s->first);
+}
+
+static ssize_t cadence_show(struct kobject *kobj, struct kobj_attribute *attr,
+			    char *buf)
+{
+	struct bl8000_compositor *c = &comp;
+	struct scan_sample s = { };
+	ktime_t start;
+	s64 us;
+	u32 y;
+
+	mutex_lock(&plane_lock);
+	if (!c->sampled || !overlay_clocks(c)) {
+		mutex_unlock(&plane_lock);
+		return scnprintf(buf, PAGE_SIZE, "sample=unavailable\n");
+	}
+	start = ktime_get();
+	do {
+		y = readl(c->rdma + RDMA_OUT_Y);
+		us = ktime_us_delta(ktime_get(), start);
+		if (us >= 80000 || y == U32_MAX)
+			break;
+		observe_row(&s, y, us);
+		if (s.wraps == 4)
+			break;
+		usleep_range(80, 140);
+	} while (1);
+	mutex_unlock(&plane_lock);
+	return scnprintf(buf, PAGE_SIZE,
+			 "rdma_est100=%u wraps=%u min_us=%u max_us=%u gap_us=%u\n",
+			 estimate_fps100(&s), s.wraps, s.min_period,
+			 s.max_period, s.max_gap);
+}
+static struct kobj_attribute cadence_attr = __ATTR_RO(cadence);
+
+static ssize_t planes_show(struct kobject *kobj, struct kobj_attribute *attr,
+			   char *buf)
+{
+	struct bl8000_compositor *c = &comp;
+	struct bl8000_route r;
+	const struct bl8000_plane *m = &r.main, *a = &r.aux;
+	u32 mi, ai;
+	bool live;
+	ssize_t ret;
+
+	mutex_lock(&plane_lock);
+	if (!c->sampled) {
+		ret = scnprintf(buf, PAGE_SIZE, "sample=none stage=%s err=%d\n",
+				c->step, c->error);
+		goto out;
+	}
+	live = !read_route(c, &r);
+	if (!live)
+		r = c->boot;
+	mi = live ? readl(c->main + OVL_IRQ) : c->main_irq;
+	ai = live ? readl(c->aux + OVL_IRQ) : c->aux_irq;
+	ret = scnprintf(buf, PAGE_SIZE,
+			"stage=%s err=%d status=%s start=%u slots=%x write=%u retired=%u motion=%u route=%x rdma=%x dim=%u,%u ien=%x paced=%u missed=%u ",
+			c->step, c->error, live ? "live" : "saved",
+			c->layers, c->slots, c->written, c->retired,
+			c->moving, r.route, r.rdma, r.width, r.height, r.ien,
+			READ_ONCE(c->paced), READ_ONCE(c->missed));
+	ret += scnprintf(buf + ret, PAGE_SIZE - ret,
+			 "main=%d,%u,%x,%x,%x,%x,%x,%x,%x,%x,%x,%x,%x aux=%d,%u,%x,%x,%x,%x,%x,%x,%x,%x,%x,%x,%x ",
+			 slot_of(c->base, m->addr), m->pitch, m->cfg, m->src,
+			 m->dma, m->en, m->roi, m->size, m->path, m->ext,
+			 m->offset, m->pitch_hi, m->clip,
+			 slot_of(c->base, a->addr), a->pitch, a->cfg, a->src,
+			 a->dma, a->en, a->roi, a->size, a->path, a->ext,
+			 a->offset, a->pitch_hi, a->clip);
+	ret += scnprintf(buf + ret, PAGE_SIZE - ret,
+			 "wcg=%x,%x irq0=%x,%x irq=%x,%x added=%x,%x\n",
+			 r.wcg0, r.wcg1, c->main_irq, c->aux_irq, mi, ai,
+			 mi & ~c->main_irq & (u32)OVL_FRAME_ERRORS,
+			 ai & ~c->aux_irq & (u32)OVL_FRAME_ERRORS);
+out:
+	mutex_unlock(&plane_lock);
+	return ret;
+}
+static struct kobj_attribute planes_attr = __ATTR_RO(planes);
+
+static struct regmap *__init mmsys_regmap(void)
+{
+	struct device_node *np;
+	struct resource res;
+	struct regmap *map = ERR_PTR(-ENODEV);
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6877-dispsys");
+	if (np && of_device_is_available(np) &&
+	    !of_address_to_resource(np, 0, &res) &&
+	    res.start == MMSYS_BASE && resource_size(&res) == SZ_4K)
+		map = syscon_node_to_regmap(np);
+	of_node_put(np);
+	return map;
+}
+
+static int __init map_planes(struct bl8000_compositor *c)
+{
+	c->step = "clocks";
+	if (!c->rdma || !overlay_clocks(c))
+		return -ENOLINK;
+	c->step = "mmsys";
+	c->mmsys = mmsys_regmap();
+	if (IS_ERR(c->mmsys))
+		return PTR_ERR(c->mmsys);
+	c->step = "ovl0-2l";
+	c->main = bl8000_map_block("mediatek,disp_ovl0_2l", OVL0_2L_BASE);
+	if (IS_ERR(c->main))
+		return PTR_ERR(c->main);
+	c->step = "ovl0";
+	c->aux = bl8000_map_block("mediatek,disp_ovl0", OVL0_BASE);
+	if (IS_ERR(c->aux)) {
+		bl8000_unmap_block(c->main, OVL0_2L_BASE);
+		c->main = NULL;
+		return PTR_ERR(c->aux);
+	}
+	return 0;
+}
+
+static int __init inspect_planes(struct bl8000_compositor *c,
+				  const struct bl8000_video *video)
+{
+	struct bl8000_route r;
+	int ret;
+	u32 y, first;
+
+	c->step = "snapshot";
+	ret = read_route(c, &c->boot);
+	if (ret)
+		return ret;
+	c->sampled = true;
+	c->slots = main_slot(&c->boot, c->base);
+	c->main_irq = readl(c->main + OVL_IRQ);
+	c->aux_irq = readl(c->aux + OVL_IRQ);
+	c->step = "route";
+	if (!known_layers(&c->boot, c->base))
+		return -ENOLINK;
+
+	c->step = "motion";
+	first = readl(c->rdma + RDMA_OUT_Y);
+	ret = readl_poll_timeout(c->rdma + RDMA_OUT_Y, y,
+				 y < BL_HEIGHT && y != first, 80, 40000);
+	if (ret || first == U32_MAX)
+		return ret ?: -EIO;
+	c->moving = true;
+	c->step = "changed";
+	ret = read_route(c, &r);
+	if (ret || !same_route(c, &r)) {
+		c->slots = 0;
+		return ret ?: -ESTALE;
+	}
+
+	c->layers = known_layers(&r, c->base);
+	if (c->layers == 1) {
+		c->step = "single";
+		return 0;
+	}
+	c->step = "preserved";
+	if (keep_overlay) {
+		c->step = "keep-option";
+		return 0;
+	}
+	if (!video->confirmed || !can_retire(&r, c->base))
+		return -EOPNOTSUPP;
+	c->step = "first-frame";
+	c->pending = true;
+	return 0;
+}
+
+void __init bl8000_scanout_init(struct kobject *dir,
+				const struct bl8000_layout *layout,
+				struct clk **gates,
+				const struct bl8000_video *video)
+{
+	struct bl8000_compositor *c = &comp;
+	const struct bl8000_panel_mode *v = video->timing;
+	u32 fps = layout->fps100;
+
+	c->rdma = video->rdma;
+	c->gates = gates;
+	c->base = layout->base;
+	c->error = map_planes(c);
+	if (!c->error)
+		c->error = inspect_planes(c, video);
+	/* For a bandwidth vote the LK interval alone is insufficient.
+	 * Require matching vertical timing and a stable, moving composition.
+	 */
+	if (v && (fps < v->hz * 97U || fps > v->hz * 103U))
+		v = NULL;
+	if (!v && c->pending) {
+		c->step = "rate-mismatch";
+		c->error = -ERANGE;
+		c->pending = false;
+	}
+	if (sysfs_create_file(dir, &planes_attr.attr))
+		pr_warn("BL8000: layer diagnostics unavailable\n");
+	if (sysfs_create_file(dir, &cadence_attr.attr))
+		pr_warn("BL8000: scan diagnostics unavailable\n");
+	bl8000_bandwidth_init(dir, v, c->layers);
+	pr_info("BL8000: layers=%u slots=%x stage=%s error=%d\n",
+		c->layers, c->slots, c->step, c->error);
+}

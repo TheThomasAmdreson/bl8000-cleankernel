@@ -152,6 +152,14 @@ static void writel(u32 value, void *p);
 
 /* DSI_CODE */
 
+struct drm_display_mode {
+	int hdisplay, hsync_start, hsync_end, htotal;
+	int vdisplay, vsync_start, vsync_end, vtotal;
+	int clock, vrefresh;
+};
+#define DIV_ROUND_CLOSEST(x, y) (((x) + (y) / 2) / (y))
+/* DRM_MODE */
+
 static u32 readl(const void *p)
 {
 	if (p == &dsi[DSI_VM_STATE / 4] && moving_vm)
@@ -269,6 +277,14 @@ static void reset_link(enum bl8000_panel_id panel, u32 vfp)
 	dsi[DSI_CON / 4] = BIT(1);
 	dsi[DSI_MODE / 4] = 2;
 	dsi[DSI_TXRX / 4] = 0x3c;
+	dsi[DSI_VM_CMD_CON / 4] = 0x21;
+	dsi[DSI_PS / 4] = 0x50438;
+	dsi[DSI_SIZE / 4] = 0x099c0168;
+	dsi[DSI_HSA_WC / 4] = 8;
+	dsi[DSI_HBP_WC / 4] = panel == BL8000_PANEL_DJ ? 56 : 68;
+	dsi[DSI_HFP_WC / 4] = panel == BL8000_PANEL_DJ ? 44 : 56;
+	rdma[RDMA_SIZE0 / 4] = 1080;
+	rdma[RDMA_SIZE1 / 4] = 2460;
 	dsi[DSI_PHY_LCCON / 4] = 1;
 	dsi[DSI_VSA / 4] = 2;
 	dsi[DSI_VBP / 4] = 38;
@@ -317,6 +333,75 @@ static void test_toggle(void)
 	assert(!attr_write("brightness", "0") && !duty);
 	assert(!screen("toggle") && duty == 96 && starts == 2);
 	assert(screen("other") == -EINVAL);
+}
+
+static void test_lk_video(void)
+{
+	struct drm_display_mode mode = {0};
+	struct {
+		u32 *p, bad, reason;
+	} fail[] = {
+		{ &dsi[DSI_CON / 4], BIT(0), BAD_CONTROL },
+		{ &dsi[DSI_CON / 4], BIT(4), BAD_CONTROL },
+		{ &dsi[DSI_MODE / 4], 0, BAD_MODE },
+		{ &dsi[DSI_TXRX / 4], 0x1003d, BAD_LANES },
+		{ &dsi[DSI_PHY_LCCON / 4], 3, BAD_PHY },
+		{ &rdma[RDMA_GLOBAL_CON / 4], 3, BAD_RDMA },
+		{ &rdma[RDMA_GLOBAL_CON / 4], 0x11, BAD_RDMA },
+		{ &dsi[DSI_VFP / 4], 41, BAD_VERTICAL },
+		{ &rdma[RDMA_SIZE0 / 4], 1079, BAD_RDMA_SIZE },
+		{ &rdma[RDMA_SIZE1 / 4], 2461, BAD_RDMA_SIZE },
+		{ &dsi[DSI_PS / 4], 0x40438, BAD_DSC },
+		{ &dsi[DSI_SIZE / 4], 0x099c0438, BAD_DSC },
+		{ &dsi[DSI_HBP_WC / 4], 66, BAD_LK_WC },
+		{ &dsi[DSI_TXRX / 4], 0x3c, BAD_LK_TX },
+	};
+
+	reset_link(BL8000_PANEL_DJ, 40);
+	dsi[DSI_CON / 4] = 0;
+	dsi[DSI_TXRX / 4] = 0x1003c;
+	dsi[DSI_PS / 4] = 0x50438;
+	dsi[DSI_SIZE / 4] = 0x099c0168;
+	dsi[DSI_HSA_WC / 4] = 8;
+	dsi[DSI_HBP_WC / 4] = 68;
+	dsi[DSI_HFP_WC / 4] = 56;
+	rdma[RDMA_SIZE0 / 4] = 1080;
+	rdma[RDMA_SIZE1 / 4] = 2460;
+	/* A link that loses its enable during use may not change policy. */
+	assert(check_stream(&lcd) == -ENOLINK && !writes);
+	lcd.sampled = false;
+	lcd.mode = NULL;
+	assert(!check_stream(&lcd) && lcd.read_only && lcd.sampled);
+	assert(lcd.mismatch == NO_DSI_ENABLE && lcd.mode->hz == 120);
+	assert(lcd.boot.vfp == 40 && !bl8000_display_mode(&mode));
+	assert(mode.htotal == 1128 && mode.vtotal == 2540 && mode.clock == 343814);
+	assert(!screen("toggle") && !duty && !writes);
+	assert(!screen("toggle") && duty == 122 && !writes);
+	for (size_t i = 0; i < ARRAY_SIZE(fail); ++i) {
+		u32 original = *fail[i].p;
+
+		*fail[i].p = fail[i].bad;
+		assert(check_stream(&lcd) == -ENOLINK && !writes);
+		assert(lcd.mismatch & fail[i].reason);
+		assert(lcd.boot.vfp == 40 && lcd.last.vfp == dsi[DSI_VFP / 4]);
+		*fail[i].p = original;
+	}
+	dsi[DSI_CON / 4] = BIT(1);
+	assert(!check_stream(&lcd) && lcd.read_only);
+	reset_link(BL8000_PANEL_DJ, 40);
+	dsi[DSI_SIZE / 4] ^= 1;
+	assert(screen("off") == -ENOLINK && !writes && (lcd.mismatch & BAD_DSC));
+	reset_link(BL8000_PANEL_LS, 40);
+	dsi[DSI_VM_CMD_CON / 4] = 0;
+	assert(screen("off") == -ENOLINK && !writes && (lcd.mismatch & NO_VM_SETUP));
+	lcd.mode = NULL;
+	assert(!check_stream(&lcd) && lcd.read_only);
+	reset_link(BL8000_PANEL_LS, 889);
+	lcd.mode = NULL;
+	dsi[DSI_CON / 4] = 0;
+	dsi[DSI_TXRX / 4] |= BIT(16);
+	assert(check_stream(&lcd) == -ENOLINK && (lcd.mismatch & BAD_LK_WC));
+	puts("DJ video-only mode and register mismatch diagnostics passed.");
 }
 
 static void test_failures(void)
@@ -383,6 +468,7 @@ int main(void)
 	test_table(BL8000_PANEL_LS, "LS", 306, 1009);
 	test_table(BL8000_PANEL_DJ, "DJ", 493, 1206);
 	test_toggle();
+	test_lk_video();
 	test_failures();
 	puts("Panel mode, backlight, DSI ordering, timeout and retry fixtures passed.");
 	return 0;

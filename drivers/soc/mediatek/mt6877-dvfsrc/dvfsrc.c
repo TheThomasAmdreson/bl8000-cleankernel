@@ -295,6 +295,31 @@ int mt6877_dvfsrc_check_scp(unsigned int gear)
 	return ret;
 }
 
+/* PM QoS success means that a request was queued. Report the aggregate
+ * hardware fields separately, without initiating a level transition.
+ */
+int mt6877_dvfsrc_display_status(struct mt6877_display_status *status)
+{
+	/* Paired with publication after a complete controller probe. */
+	struct mt6877_dvfsrc *rc = smp_load_acquire(&controller);
+	int ret = 0;
+
+	if (!rc)
+		return READ_ONCE(controller_error);
+	mutex_lock(&rc->lock);
+	if (!rc->enabled) {
+		ret = -ENODEV;
+	} else {
+		status->srt_units = readl(rc->base + 0x26c) & 0xff;
+		status->hrt_units = readl(rc->base + 0x290) & 0x3ff;
+		status->request = readl(rc->base + DVFS_REQ);
+		status->level = readl(rc->base + DVFS_LEVEL);
+		status->target = readl(rc->base + DVFS_TARGET);
+	}
+	mutex_unlock(&rc->lock);
+	return ret;
+}
+
 static int dvfs_force(struct mt6877_dvfsrc *rc, u32 target, bool wait)
 {
 	unsigned int i;

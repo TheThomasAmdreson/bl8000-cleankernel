@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Deliberately separate CPU stores, RDMA latched events and static state. */
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define U32_MAX UINT32_MAX
+#ifndef ENOLINK
+#define ENOLINK 67
+#endif
+#define BIT(i) (1U << (i))
+#define GENMASK(h,l) ((UINT32_MAX >> (31 - (h))) & (UINT32_MAX << (l)))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define DIV_ROUND_CLOSEST(x,y) (((x) + (y) / 2) / (y))
+#define BL_HEIGHT 2460U
+#define BL_WIDTH 1080U
+#define BL_PITCH 4352U
+#define BL_FRAME 0xa3a000U
+#define __iomem
+#define __init
+#define __ro_after_init
+#define __setup(key, handler)
+#define WRITE_ONCE(a,v) ((a) = (v))
+#define pr_warn(...) ((void)0)
+#define DEFINE_MUTEX(n) int n
+#define mutex_lock(p) do { assert(!*(p)); *(p) = 1; } while (0)
+#define mutex_unlock(p) do { assert(*(p)); *(p) = 0; } while (0)
+#define local_irq_save(x) do { assert(!atomic_phase); atomic_phase = 1; (x) = 0; } while (0)
+#define local_irq_restore(x) do { assert(atomic_phase); atomic_phase = (x); } while (0)
+#define readl_poll_timeout(p,v,ok,delay,timeout) \
+	({ int rc = -ETIMEDOUT; assert(!atomic_phase); \
+	   for (int i = 0; i < (timeout) / (delay); ++i) { \
+		(v) = readl(p); if (ok) { rc = 0; break; } \
+	   } rc; })
+enum { CLK_MM_DISP_OVL0, CLK_MM_DISP_OVL0_2L, CLK_MM_APB_BUS,
+       CLK_MM_DISP_MUTEX0, CLK_MM_SMI_IOMMU,
+       CLK_MM_SMI_INFRA, CLK_MM_SMI_COMMON, CLK_MM_SMI_GALS, N_GATES };
+struct clk { const char *name; struct clk *parent; bool enabled; };
+struct regmap { u32 routing; };
+struct bl8000_video { bool confirmed; };
+static struct clk gate, *gates[N_GATES];
+static struct regmap syscon;
+static int no_power, atomic_phase, masks, reads, changes;
+static bool freeze_y;
+static u32 occupancy;
+enum failure { NONE, NO_START, NO_DONE, EARLY_START, SHIFT, ROUTE, IGNORE, STICKY, LOST_AFTER };
+static enum failure fault;
+static u32 main_regs[1024], aux_regs[1024], rdma_regs[1024];
+#define __clk_is_enabled(c) ((c)->enabled)
+static int bl8000_display_clocked(void) { return no_power; }
+static int regmap_read(struct regmap *map, int reg, u32 *out)
+{
+	assert(!atomic_phase && map == &syscon && reg == 0xf04);
+	*out = map->routing;
+	return 0;
+}
+static u32 readl(void *p);
+static void writel(u32 value, void *p);
+
+/* OVL */
+
+static u32 readl(void *p)
+{
+	assert(!no_power);
+	if (p == &main_regs[OVL_DMA / 4] || p == &aux_regs[(OVL_DMA + 0x20) / 4])
+		return *(u32 *)p | ((++occupancy & 0xfff) << 16);
+	if (p == &rdma_regs[RDMA_OUT_Y / 4] && !freeze_y) {
+		u32 *y = p;
+		*y = (*y + 3) % BL_HEIGHT;
+	}
+	if (p == &rdma_regs[RDMA_IRQ / 4]) {
+		u32 *irq = p;
+
+		++reads;
+		if ((masks & 1) && reads == 2)
+			*irq |= FRAME_DONE;
+		if (reads == 3 && !(changes && fault == LOST_AFTER)) {
+			if ((masks & 1) && fault != NO_START)
+				*irq |= FRAME_START;
+			if (!(masks & 1) && fault != NO_DONE) {
+				*irq |= FRAME_DONE;
+				if (fault == ROUTE)
+					syscon.routing = 4;
+			}
+		}
+		if (atomic_phase && fault == EARLY_START)
+			*irq |= FRAME_START;
+	}
+	if (p == &aux_regs[(OVL_ADDR + 0x20) / 4] && atomic_phase && fault == SHIFT)
+		return 0x88880000;
+	return *(u32 *)p;
+}
+
+static void writel(u32 v, void *p)
+{
+	assert(!no_power);
+	if (p == &rdma_regs[RDMA_IRQ / 4]) {
+		assert(!atomic_phase && v == (u32)~FRAME_MASK);
+		masks++;
+		reads = 0;
+		if (fault != STICKY)
+			rdma_regs[RDMA_IRQ / 4] &= v;
+	} else {
+		assert(atomic_phase && p == &aux_regs[OVL_SRC / 4]);
+		assert(!v && aux_regs[OVL_SRC / 4] == 2 && masks == 2);
+		assert(++changes == 1);
+		if (fault != IGNORE)
+			aux_regs[OVL_SRC / 4] = v;
+	}
+}
+
+static void populate_plane(u32 *bank, bool aux, u32 address)
+{
+	u32 *layer = bank + (aux ? 8 : 0);
+
+	memset(bank, 0, 4096);
+	bank[OVL_EN / 4] = 1;
+	bank[OVL_ROI / 4] = 0x099c0438;
+	bank[OVL_PATH / 4] = aux ? 0x05000005 : 0x05000001;
+	bank[OVL_SRC / 4] = aux ? 2 : 1;
+	layer[OVL_CONFIG / 4] = 0x21ff;
+	layer[OVL_SIZE / 4] = 0x099c0438;
+	layer[OVL_PITCH / 4] = aux ? 4320 : 4352;
+	layer[OVL_ADDR / 4] = address;
+	layer[OVL_DMA / 4] = 1;
+}
+
+static void reset_path(unsigned int slot)
+{
+	unsigned int i;
+
+	no_power = atomic_phase = masks = reads = changes = 0;
+	freeze_y = false;
+	fault = NONE;
+	for (i = 0; i < N_GATES; i++)
+		gates[i] = &gate;
+	gate.enabled = true;
+	syscon.routing = 9;
+	memset(rdma_regs, 0, sizeof(rdma_regs));
+	rdma_regs[RDMA_CTRL / 4] = 1;
+	rdma_regs[RDMA_W / 4] = BL_WIDTH;
+	rdma_regs[RDMA_H / 4] = BL_HEIGHT;
+	rdma_regs[RDMA_IEN / 4] = 0x1e;
+	rdma_regs[RDMA_IRQ / 4] = 0x1e;
+	populate_plane(main_regs, false, 0x7d150000U + BL_FRAME * slot);
+	populate_plane(aux_regs, true, 0x7db8a000U);
+	comp = (struct bl8000_compositor){
+		.main = main_regs, .aux = aux_regs, .rdma = rdma_regs,
+		.base = 0x7d150000U, .gates = gates, .mmsys = &syscon,
+		.slots = BOTH_SLOTS,
+	};
+}
+
+static void test_lk(void)
+{
+	struct bl8000_video v = {true};
+	u32 before[1024];
+
+	for (unsigned int slot = 0; slot <= 2; slot += 2) {
+		reset_path(slot);
+		assert(!inspect_planes(&comp, &v) && !masks && !changes);
+		assert(bl8000_scanout_slots() == BIT(slot));
+		assert(comp.layers == 2 && comp.moving && comp.pending);
+		memcpy(before, aux_regs, sizeof(before));
+		bl8000_scanout_first_frame();
+		assert(comp.retired && comp.written && !comp.error);
+		assert(!comp.pending && masks == 4 && changes == 1);
+		assert(!(aux_regs[OVL_SRC / 4] & BIT(1)));
+		before[OVL_SRC / 4] = 0;
+		assert(!memcmp(before, aux_regs, sizeof(before)));
+		assert((rdma_regs[RDMA_IRQ / 4] & 0x18) == 0x18);
+		bl8000_scanout_first_frame();
+		assert(changes == 1 && masks == 4);
+	}
+	assert(near_cursor(2459, 0, 32) && near_cursor(7, 0, 32));
+	assert(!near_cursor(1000, 0, 32) && !near_cursor(U32_MAX, 0, 32));
+	rdma_regs[RDMA_OUT_Y / 4] = 0;
+	bl8000_scanout_pace(0, 32);
+	assert(comp.paced == 1);
+	freeze_y = true;
+	rdma_regs[RDMA_OUT_Y / 4] = 1;
+	bl8000_scanout_pace(0, 32);
+	assert(comp.missed == 1);
+	reset_path(0);
+	aux_regs[OVL_SRC / 4] = 0;
+	assert(!inspect_planes(&comp, &v) && comp.layers == 1 && !comp.pending);
+	bl8000_scanout_first_frame();
+	assert(!masks && !changes);
+	reset_path(2);
+	parse_keep_overlay("1");
+	assert(!inspect_planes(&comp, &v) && comp.layers == 2 && !comp.pending);
+	bl8000_scanout_first_frame();
+	assert(!masks && !changes && !strcmp(comp.step, "keep-option"));
+	keep_overlay = false;
+}
+
+static void test_cadence(void)
+{
+	struct scan_sample frozen = {0};
+	const u32 periods[] = {8333, 11111, 16667};
+
+	for (u32 t = 0; t < 80000; t += 100)
+		observe_row(&frozen, 123, t);
+	assert(!estimate_fps100(&frozen) && !frozen.wraps);
+	for (u32 i = 0; i < ARRAY_SIZE(periods); i++) {
+		struct scan_sample s = {0};
+		u32 period = periods[i];
+
+		for (u32 t = 0; t < 80000 && s.wraps < 4; t += 100)
+			observe_row(&s, (t % period) * BL_HEIGHT / period, t);
+		assert(s.wraps == 4 && s.max_gap == 100);
+		assert(estimate_fps100(&s) + 60 >= 100000000 / period);
+		assert(estimate_fps100(&s) <= 100000000 / period + 60);
+		observe_row(&s, 44, s.last_read + 4000);
+		assert(!estimate_fps100(&s));
+	}
+}
+
+static void test_rejections(void)
+{
+	struct bl8000_video v = {true};
+	struct { u32 *reg; u32 invalid; } bad[] = {
+		{ &syscon.routing, 4 },
+		{ &main_regs[OVL_PATH / 4], BIT(2) },
+		{ &main_regs[OVL_SRC / 4], 3 },
+		{ &aux_regs[OVL_SRC / 4], 6 },
+		{ &aux_regs[OVL_PATH / 4], 0 },
+		{ &aux_regs[OVL_PATH / 4], 0x24 },
+		{ &aux_regs[OVL_EXT / 4], 2 },
+		{ &aux_regs[OVL_EN / 4], 0 },
+		{ &aux_regs[(OVL_CONFIG + 32) / 4], 0x21fe },
+		{ &aux_regs[(OVL_ADDR + 32) / 4], 0x7e5c4000 },
+		{ &main_regs[OVL_ADDR / 4], 0x7db8a000 },
+		{ &main_regs[OVL_PITCH / 4], 4320 },
+		{ &aux_regs[(OVL_PITCH + 32) / 4], 4352 },
+		{ &aux_regs[(OVL_PITCH_MSB + 32) / 4], 1 },
+		{ &aux_regs[(OVL_OFFSET + 32) / 4], 1 },
+		{ &main_regs[OVL_SIZE / 4], 1 },
+		{ &main_regs[OVL_ROI / 4], 0 },
+		{ &main_regs[OVL_CLIP / 4], 1 },
+		{ &main_regs[OVL_DMA / 4], 0 },
+		{ &aux_regs[OVL_WCG0 / 4], 0x10 },
+		{ &aux_regs[OVL_WCG1 / 4], 0x20 },
+		{ &rdma_regs[RDMA_CTRL / 4], 3 },
+		{ &rdma_regs[RDMA_W / 4], 720 },
+		{ &rdma_regs[RDMA_H / 4], 1080 },
+		{ &rdma_regs[RDMA_IEN / 4], 0 },
+	};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(bad); i++) {
+		reset_path(2);
+		*bad[i].reg = bad[i].invalid;
+		assert(inspect_planes(&comp, &v) && !comp.pending);
+		bl8000_scanout_first_frame();
+		assert(!masks && !changes);
+	}
+	reset_path(2);
+	aux_regs[(OVL_ADDR + 32) / 4] = main_regs[OVL_ADDR / 4];
+	assert(inspect_planes(&comp, &v) == -ENOLINK && !comp.slots);
+	reset_path(2);
+	aux_regs[(OVL_CONFIG + 32) / 4] = 0x21fe;
+	assert(inspect_planes(&comp, &v) == -ENOLINK && comp.slots == BIT(2));
+	reset_path(2);
+	no_power = 1;
+	assert(inspect_planes(&comp, &v) == -EHOSTDOWN);
+	reset_path(2);
+	gates[CLK_MM_DISP_OVL0] = NULL;
+	assert(inspect_planes(&comp, &v) == -EHOSTDOWN);
+	reset_path(2);
+	freeze_y = true;
+	assert(inspect_planes(&comp, &v) == -ETIMEDOUT && !comp.pending);
+	reset_path(2);
+	v.confirmed = false;
+	assert(inspect_planes(&comp, &v) == -EOPNOTSUPP && !comp.pending);
+	v.confirmed = true;
+	reset_path(2);
+	assert(!inspect_planes(&comp, &v));
+	main_regs[OVL_ADDR / 4] = comp.base;
+	bl8000_scanout_first_frame();
+	assert(!masks && !changes && comp.error == -ESTALE);
+	for (int i = NO_START; i <= LOST_AFTER; ++i) {
+		reset_path(2);
+		assert(!inspect_planes(&comp, &v));
+		fault = i;
+		bl8000_scanout_first_frame();
+		assert(!comp.retired && comp.error && !atomic_phase);
+		assert(changes == (i == IGNORE || i == LOST_AFTER));
+		assert((rdma_regs[RDMA_IRQ / 4] & 0x18) == 0x18);
+		int attempts = masks;
+		bl8000_scanout_first_frame();
+		assert(masks == attempts);
+	}
+}
+
+/* MODES */
+enum { MTK_PM_QOS_MEMORY_BANDWIDTH = 1, MTK_PM_QOS_HRT_BANDWIDTH = 3,
+       MTK_PM_QOS_VCORE_OPP = 5 };
+struct mtk_pm_qos_request { int id; };
+static int votes, failure;
+static int mtk_pm_qos_add_request(struct mtk_pm_qos_request *req, int id, int value)
+{
+	assert(!req->id && !(votes & BIT(id)));
+	assert((id == 1 && value == 3492) || (id == 3 && value == 2990) ||
+	       (id == 5 && value == 1));
+	if (id == failure)
+		return -EIO;
+	req->id = id;
+	votes |= BIT(id);
+	return 0;
+}
+static void mtk_pm_qos_remove_request(struct mtk_pm_qos_request *req)
+{
+	assert(req->id && (votes & BIT(req->id)));
+	votes &= ~BIT(req->id);
+	req->id = 0;
+}
+static struct device_node { bool ready; } tree;
+static struct device_node *of_find_compatible_node(void *prev, void *name, const char *type)
+{
+	assert(!prev && !name && !strcmp(type, "mediatek,mmdvfs_pmqos"));
+	return &tree;
+}
+#define of_device_is_available(node) ((node)->ready)
+#define of_node_put(node) assert((node) == &tree)
+#define clk_get_parent(clk) ((clk)->parent)
+#define __clk_get_name(clk) ((clk)->name)
+static int of_property_read_u32_array(struct device_node *np, const char *key,
+				     u32 *out, int num)
+{
+	static const u32 steps[] = {1, 2, 3, 4};
+	static const u32 row0[] = {546, 1, 0, 10};
+	static const u32 row1[] = {416, 1, 0, 11};
+
+	assert(np->ready && num == 4);
+	if (!strcmp(key, "vopp_steps"))
+		memcpy(out, steps, sizeof(steps));
+	else if (!strcmp(key, "disp_step0"))
+		memcpy(out, row0, sizeof(row0));
+	else if (!strcmp(key, "disp_step1"))
+		memcpy(out, row1, sizeof(row1));
+	else
+		return -EINVAL;
+	return 0;
+}
+
+/* BANDWIDTH */
+
+static void test_bw(void)
+{
+	struct clk pll = {.name = "mainpll_d4"};
+	struct clk sel = {.name = "disp0_sel", .parent = &pll};
+	struct clk ck = {.name = "disp0_ck", .parent = &sel};
+	struct clk input = {.name = "mm_disp_rdma0", .parent = &ck, .enabled = true};
+	const struct bl8000_panel_mode *modes[] = {ls_modes, dj_modes};
+	u32 srt, hrt;
+
+	for (int k = 0; k < 2; k++) {
+		for (int i = 0; i < 3; i++) {
+			const struct bl8000_panel_mode *v = modes[k] + i;
+
+			for (u32 n = 1; n <= 2; n++) {
+				assert(!bl8000_bandwidth(v, 8, n, &srt, &hrt));
+				assert(srt == n * (i == 1 ? 1742 : 1746));
+				assert(hrt == (i ? (n == 1 ? 1496 : 2993) : n * 1495));
+				assert(!bl8000_bandwidth(v, 6, n, &srt, &hrt));
+				assert(hrt == n * (i ? 1463 : 1462));
+			}
+		}
+	}
+	assert(bl8000_bandwidth(NULL, 8, 1, &srt, &hrt) == -EINVAL);
+	assert(bl8000_bandwidth(ls_modes, 8, 0, &srt, &hrt) == -EINVAL);
+	assert(bl8000_bandwidth(dj_modes, 8, 3, &srt, &hrt) == -EINVAL);
+	assert(bl8000_bandwidth(dj_modes, 0, 1, &srt, &hrt) == -EINVAL);
+	display.mm = &input;
+	display.rate = 546000000;
+	assert(display_vopp(&display) < 0);
+	tree.ready = true;
+	assert(display_vopp(&display) == 1);
+	pll.name = "univpll_d6";
+	assert(display_vopp(&display) < 0);
+	display.rate = 416000000;
+	assert(display_vopp(&display) == 2);
+	display.rate++;
+	assert(display_vopp(&display) < 0);
+	display.rate--;
+	input.enabled = false;
+	assert(display_vopp(&display) < 0);
+	input.enabled = true;
+	sel.parent = NULL;
+	assert(display_vopp(&display) < 0);
+	assert(add_clock_vote(&display) == -ENODEV && !votes);
+	sel.parent = &pll;
+	pll.name = "mainpll_d4";
+	display.rate = 546000000;
+	failure = 5;
+	assert(add_clock_vote(&display) == -EIO && !votes);
+	failure = 0;
+	assert(!add_clock_vote(&display) && votes == BIT(5));
+	assert(!bl8000_bandwidth(dj_modes, 8, 2, &display.srt_mbs, &display.hrt_mbs));
+	for (failure = 1; failure <= 3; failure += 2)
+		assert(add_votes(&display) == -EIO && votes == BIT(5));
+	failure = 0;
+	assert(!add_votes(&display) && votes == (BIT(1) | BIT(3) | BIT(5)));
+}
+
+int main(void)
+{
+	test_lk();
+	test_rejections();
+	test_cadence();
+	test_bw();
+	puts("Scanout, frame boundaries, rejected routes, bandwidth and rollback checks passed.");
+	return 0;
+}

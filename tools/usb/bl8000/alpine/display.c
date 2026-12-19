@@ -16,6 +16,7 @@
 #define BL "/sys/class/backlight/bl8000/"
 #define DIAG "/sys/kernel/bl8000_display/"
 #define FB "/dev/fb0"
+#define PREVIEW "/dev/bl8000-preview"
 
 static int attr_read(const char *path, char *out, size_t cap)
 {
@@ -93,7 +94,7 @@ static int set_level(int level)
 
 static void field(const char *label, const char *path)
 {
-	char value[256];
+	char value[1024];
 	int ret = attr_read(path, value, sizeof(value));
 
 	printf("%-14s %s\n", label, ret ? strerror(-ret) : value);
@@ -103,6 +104,10 @@ void display_info(void)
 {
 	field("display", DIAG "status");
 	field("panel", DIAG "panel");
+	field("stream", DIAG "stream");
+	field("planes", DIAG "planes");
+	field("bandwidth", DIAG "bandwidth");
+	field("cadence", DIAG "cadence");
 	field("consoles", "/sys/class/tty/console/active");
 	field("VT", "/sys/class/tty/tty0/active");
 	field("DRM", "/sys/class/drm/card0-DSI-1/status");
@@ -169,17 +174,18 @@ static int screen(const char *action)
 	return 0;
 }
 
-/* Write only a validated BL8000 shadow. Never map a physical address. */
+/* Inspect the console geometry without ever writing the console shadow. */
 static int draw_pattern(const char *name)
 {
 	struct fb_fix_screeninfo f;
 	struct fb_var_screeninfo v;
 	uint32_t *frame;
-	size_t pos, size;
+	size_t size;
+	ssize_t n;
 	int fd, ret;
 	unsigned int y;
 
-	fd = open(FB, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+	fd = open(FB, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
 		return -errno;
 	if (ioctl(fd, FBIOGET_FSCREENINFO, &f) ||
@@ -198,6 +204,10 @@ static int draw_pattern(const char *name)
 		goto out;
 	}
 	size = f.smem_len;
+	close(fd);
+	fd = open(PREVIEW, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return -errno;
 	frame = malloc(size);
 	if (!frame) {
 		ret = -ENOMEM;
@@ -209,22 +219,22 @@ static int draw_pattern(const char *name)
 		if (ret)
 			goto free;
 	}
-	for (pos = 0; pos < size;) {
-		ssize_t n = write(fd, (const char *)frame + pos, size - pos);
-
-		if (n == -1 && errno == EINTR)
-			continue;
-		if (n <= 0) {
-			ret = n ? -errno : -EIO;
-			goto free;
-		}
-		pos += (size_t)n;
+	do {
+		n = write(fd, frame, size);
+	} while (n < 0 && errno == EINTR);
+	if (n != (ssize_t)size) {
+		ret = n < 0 ? -errno : -EIO;
+		goto free;
 	}
-	printf("fb0: submitted %s, %ux%u, stride %u\n", name, BL_W, BL_H, BL_STRIDE);
+	printf("Preview %s for 5 seconds, %ux%u, stride %u\n", name, BL_W, BL_H, BL_STRIDE);
+	fflush(stdout);
+	sleep(5);
 free:
 	free(frame);
 out:
 	close(fd);
+	if (!ret)
+		display_info();
 	return ret;
 }
 
@@ -248,10 +258,21 @@ int display_cmd(int argc, char **argv)
 		fputs("Use phone help on the local ACM console.\n", stderr);
 		return 2;
 	}
-	if (!strcmp(argv[1], "kms")) {
-		if (argc == 3 && strcmp(argv[2], "bars"))
+	if (!strcmp(argv[1], "kms") || !strcmp(argv[1], "pattern")) {
+		bool kms = !strcmp(argv[1], "kms");
+
+		if (kms && argc == 3 && strcmp(argv[2], "bars"))
 			return 2;
-		ret = kms_cmd(argc == 3);
+		/* Do not delay Power and brightness during the timed display. */
+		lock = open(RUN "preview.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+		if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) {
+			ret = -errno;
+			if (lock >= 0)
+				close(lock);
+			goto error;
+		}
+		ret = kms ? kms_cmd(argc == 3) : draw_pattern(argc == 3 ? argv[2] : "bars");
+		close(lock);
 		if (ret)
 			goto error;
 		return 0;
@@ -265,8 +286,6 @@ int display_cmd(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "screen") && argc == 3) {
 		ret = screen(argv[2]);
-	} else if (!strcmp(argv[1], "pattern")) {
-		ret = draw_pattern(argc == 3 ? argv[2] : "bars");
 	} else if (!strcmp(argv[1], "brightness") && argc == 3) {
 		int level = parse_level(argv[2]);
 

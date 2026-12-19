@@ -60,7 +60,9 @@ int bl8000_panel_display(enum bl8000_panel_id id,
 			  void *ctx, bool on);
 
 struct kobject;
-int bl8000_dsi_adopt(struct kobject *dir, enum bl8000_panel_id id);
+struct bl8000_video;
+int bl8000_dsi_adopt(struct kobject *dir, enum bl8000_panel_id id,
+		      struct bl8000_video *video);
 
 /*
  * DCS only. The caller must keep power, reset, panel configuration and the
