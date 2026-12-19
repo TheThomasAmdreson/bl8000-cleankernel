@@ -14,6 +14,7 @@ drivers/cpuidle/governors/mtk-menu.c	cpuidle.rst	0x00daebf8 menu_enable_device �
 drivers/dma/mediatek/mtk-uart-apdma.c	uart.rst	0x00040de8 mtk_uart_apdma_probe
 drivers/extcon/extcon-mtk-usb.c	usb-routing.rst	0x00b27354 mtk_usb_extcon_probe · 0x00b2722c mtk_usb_extcon_update_role · 0x00b27dd8 mtk_usb_extcon_psy_notifier · 0x00b27f84 mtk_extcon_tcpc_notifier
 drivers/firmware/psci.c	mrdump.rst	0x009cd8c4 mrdump_common_die+0x1b0
+drivers/gpu/drm/bl8000-kms.c	kms.rst	новая реализация KMS над выводом LK · параметры режимов Image +0x47950 и +0x4e598
 drivers/i2c/busses/i2c-mt6877.c	i2c.rst	0x00cd7610 mt_i2c_probe · 0x01bfc698 mt_i2c_init
 drivers/iio/adc/mt6359p-auxadc.c	pmic-sensors.rst	0x00e337f0 mt635x_auxadc_probe · 0x00859200 pmic_auxadc_suspend · 0x008592d8 pmic_auxadc_resume
 drivers/input/keyboard/mt6877-kpd.c	keypad.rst	0x00c87cf4 kpd_pdrv_probe · 0x00c88314 kpd_irq_handler · 0x00c88370 kpd_keymap_handler
@@ -94,12 +95,16 @@ drivers/usb/typec/mt6877_typec.c	typec.rst	0x00b37058 tcpc_typec_init · 0x00b35
 drivers/usb/typec/mt6877_u3_mux.c	typec.rst	0x00b34634 tcpc_typec_handle_cc_change+0xc4 · 0x00b28144 mtk_extcon_tcpc_notifier+0x1c0
 drivers/usb/typec/tcpc_mt6360.c	typec.rst	0x00b2dc7c mt6360_i2c_probe
 drivers/video/backlight/bl8000.c	backlight.rst	0x0003c6fc mtk_disp_pwm_probe · 0x00a561ac led_level_pwm_set · LK +0x190e0
+drivers/video/fbdev/bl8000-dsi.c	dsi-blank.rst	0x00759df8 mtk_dsi_vm_cmdq · 0x007657c8…0x00765898 · 0x00725440 mtk_rdma_analysis · LK +0x11856
 drivers/video/fbdev/bl8000-lk.c	release-0.3.rst	0x0078afb0 _parse_tag_videolfb · 0x0078b598 mtk_fbdev_probe · 0x007547a8 mtk_drm_fb_gem_insert
+drivers/video/fbdev/bl8000-panel.c	panel.rst	0x00047a6c и 0x0004e6b4 lcm_panel_init · 0x0004752c и 0x0004e174 lcm_unprepare
 drivers/watchdog/mtk_wdt.c	watchdog.rst	0x000bfbf4 mtk_wdt_probe · 0x000bfc84 mtk_wdt_probe+0x90 · 0x000c00a0 mtk_wdt_start+0x58 · 0x000c0164 mtk_wdt_set_timeout
 init/main.c	boot-log.rst	0x00180628 do_one_initcall+0x194
 kernel/dma/direct.c	dma.rst	0x002452a8 dma_direct_alloc+0x98
-tools/usb/bl8000/alpine/display.c	release-0.3.rst	команды Linux для диагностики и тестового рисунка
-tools/usb/bl8000/alpine/keys.c	release-0.2.rst	новая обработка событий evdev и удержания Power
+tools/usb/bl8000/alpine/display.c	release-0.4.rst	команды Alpine для диагностики, регулировки яркости и переключения экрана
+tools/usb/bl8000/alpine/keys.c	release-0.4.rst	обработка событий evdev, короткого нажатия и удержания Power
+tools/usb/bl8000/alpine/kms.c	kms.rst	новая проверка интерфейса DRM через UAPI 4.19
 tools/usb/bl8000/alpine/phone.c	release-0.2.rst	новые служебные команды для Alpine
-tools/usb/bl8000/alpine/supervise.c	release-0.2.rst	новый PID 1 для Alpine и запрос RESTART2
+tools/usb/bl8000/alpine/supervise.c	release-0.4.rst	управление Alpine, службами USB, питанием и экраном
+tools/usb/bl8000/alpine/test_press.c	release-0.4.rst	программные проверки Power, границы 3 с, переподключения и потери событий
 tools/usb/bl8000/init.c	acm-console.rst	новая программа Linux для изолированной консоли

@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include "pixels.h"
+
+static int mock_open(const char *path, int flags);
+static int mock_close(int fd);
+static int mock_ioctl(int fd, unsigned long op, void *arg);
+static void *mock_mmap(void *addr, size_t n, int prot, int flags, int fd, off_t off);
+static int mock_unmap(void *ptr, size_t n);
+#define open mock_open
+#define close mock_close
+#define ioctl mock_ioctl
+#define mmap mock_mmap
+#define munmap mock_unmap
+#define geteuid() 0
+#define sleep(n) assert((n) == 3)
+#include "kms.c"
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+#define BL_KMS_WIDTH BL_W
+#define BL_KMS_HEIGHT BL_H
+#define BL_WIDTH BL_W
+#define BL_HEIGHT BL_H
+#define BL_PITCH BL_STRIDE
+#define BL_BYTES (BL_PITCH * BL_HEIGHT)
+#define BL_FRAME 0xa3a000U
+#define IS_ALIGNED(n, a) (((n) % (a)) == 0)
+#define PAGE_ALIGN(n) (((n) + 4095) & ~4095U)
+#define READ_ONCE(v) (v)
+#define cond_resched() ((void)0)
+#define wmb() ((void)0)
+#define __clean_dcache_area_poc(p, n) do { assert(p); assert(n); } while (0)
+#define mutex_lock(p) do { assert(!*(p)); *(p) = 1; } while (0)
+#define mutex_unlock(p) do { assert(*(p)); *(p) = 0; } while (0)
+static int scan_lock, clock_error;
+struct test_fb { void *screen_buffer; };
+struct bl8000_fb {
+	struct test_fb *info;
+	unsigned char *vram;
+	int result, kms_error;
+	unsigned int kms_copies;
+	bool kms_front;
+};
+static struct bl8000_fb main_fb;
+static int bl8000_display_clocked(void)
+{
+	return clock_error;
+}
+
+/* FRAME */
+
+enum drm_mode_status { MODE_OK, MODE_BAD };
+struct drm_display_mode { int clock; bool bad; };
+struct bl8000_kms { struct drm_display_mode mode; };
+struct drm_device { struct bl8000_kms *dev_private; };
+struct drm_crtc { struct drm_device *dev; };
+struct drm_crtc_state { bool enable, no_vblank; struct drm_display_mode mode; };
+struct drm_plane { int unused; };
+struct drm_plane_state {
+	int src_x, src_y, crtc_x, crtc_y;
+	unsigned int crtc_w, crtc_h, src_w, src_h;
+	bool fb;
+};
+struct drm_atomic_state {
+	struct drm_crtc crtc;
+	struct drm_crtc_state crtc_state;
+	struct drm_plane plane;
+	struct drm_plane_state plane_state;
+};
+#define drm_mode_equal(a, b) (!(a)->bad && !(b)->bad)
+#define drm_atomic_helper_check(d, s) ((d) && (s) ? 0 : -EINVAL)
+#define for_each_new_crtc_in_state(s, c, cs, i) \
+	for (i = 0, c = &(s)->crtc, cs = &(s)->crtc_state; i < 1; i++)
+#define for_each_new_plane_in_state(s, p, ps, i) \
+	for (i = 0, p = &(s)->plane, ps = &(s)->plane_state; i < 1 && p; i++)
+
+/* LIMITS */
+
+static void check_bounds(void)
+{
+	struct bl8000_kms kms = {.mode = {.clock = 339927}};
+	struct drm_device dev = {&kms};
+	struct drm_atomic_state s = {
+		.crtc = {&dev}, .crtc_state = {.enable = true, .mode = {.clock = 339927}},
+		.plane_state = {
+			.fb = true, .crtc_w = BL_W, .crtc_h = BL_H,
+			.src_w = BL_W << 16, .src_h = BL_H << 16,
+		},
+	};
+
+	assert(!bl_atomic_check(&dev, &s) && s.crtc_state.no_vblank);
+	s.crtc_state.mode.clock++;
+	assert(bl_atomic_check(&dev, &s) == -EINVAL);
+	s.crtc_state.mode.clock--;
+	s.crtc_state.mode.bad = true;
+	assert(bl_atomic_check(&dev, &s) == -EINVAL);
+	s.crtc_state.mode.bad = false;
+	s.plane_state.crtc_x = BL_W;
+	assert(bl_atomic_check(&dev, &s) == -EINVAL);
+	s.plane_state.crtc_x = 0;
+	s.plane_state.src_h--;
+	assert(bl_atomic_check(&dev, &s) == -EINVAL);
+	s.plane_state.fb = s.crtc_state.enable = false;
+	assert(!bl_atomic_check(&dev, &s));
+}
+
+static int opens, closes, start, stop, dirty, maps;
+static u32 *gem;
+static bool busy, wrong_driver, invalid_pitch, fail_dirty;
+
+static int mock_open(const char *path, int flags)
+{
+	assert(!strcmp(path, CARD) && (flags & O_NOFOLLOW));
+	opens++;
+	return 8;
+}
+
+static int mock_close(int fd)
+{
+	assert(fd == 8);
+	closes++;
+	return 0;
+}
+
+static int mock_ioctl(int fd, unsigned long op, void *arg)
+{
+	assert(fd == 8);
+	switch (op) {
+	case DRM_IOCTL_VERSION: {
+		struct drm_version *v = arg;
+		const char *name = wrong_driver ? "unrelated" : "bl8000-lk";
+
+		assert(v->name_len > strlen(name));
+		v->name_len = strlen(name);
+		memcpy(v->name, name, strlen(name));
+		break;
+	}
+	case DRM_IOCTL_MODE_GETRESOURCES: {
+		struct drm_mode_card_res *res = arg;
+
+		assert(res->count_connectors == 1 && res->count_crtcs == 1);
+		*(u32 *)(uintptr_t)res->connector_id_ptr = 34;
+		*(u32 *)(uintptr_t)res->crtc_id_ptr = 42;
+		break;
+	}
+	case DRM_IOCTL_MODE_GETCONNECTOR: {
+		struct drm_mode_get_connector *con = arg;
+
+		assert(con->connector_id == 34 && !con->count_encoders && !con->count_props);
+		con->connector_type = DRM_MODE_CONNECTOR_DSI;
+		con->connection = 1;
+		con->count_encoders = 1;
+		con->count_props = 3;
+		if (con->count_modes) {
+			struct drm_mode_modeinfo *m = (void *)(uintptr_t)con->modes_ptr;
+
+			assert(con->count_modes == 1 && m);
+			m->clock = 339927;
+			m->hdisplay = BL_W;
+			m->vdisplay = BL_H;
+		}
+		con->count_modes = 1;
+		break;
+	}
+	case DRM_IOCTL_MODE_GETCRTC: {
+		struct drm_mode_crtc *c = arg;
+
+		assert(c->crtc_id == 42);
+		c->mode_valid = busy || main_fb.kms_front;
+		c->fb_id = c->mode_valid ? 80 : 0;
+		break;
+	}
+	case DRM_IOCTL_MODE_CREATE_DUMB: {
+		struct drm_mode_create_dumb *d = arg;
+
+		assert(d->width == BL_W && d->height == BL_H && d->bpp == 32);
+		d->handle = 22;
+		d->pitch = invalid_pitch ? BL_PITCH : PITCH;
+		d->size = DUMB_BYTES;
+		break;
+	}
+	case DRM_IOCTL_MODE_MAP_DUMB: {
+		struct drm_mode_map_dumb *m = arg;
+
+		assert(m->handle == 22);
+		m->offset = 0x100000000ULL;
+		break;
+	}
+	case DRM_IOCTL_MODE_ADDFB2: {
+		struct drm_mode_fb_cmd2 *f = arg;
+
+		assert(f->handles[0] == 22 && f->pitches[0] == PITCH);
+		assert(f->pixel_format == DRM_FORMAT_XRGB8888);
+		f->fb_id = 80;
+		break;
+	}
+	case DRM_IOCTL_MODE_SETCRTC: {
+		struct drm_mode_crtc *c = arg;
+
+		assert(c->crtc_id == 42);
+		if (!c->mode_valid) {
+			assert(!c->fb_id && !c->count_connectors);
+			bl8000_display_restore();
+			stop++;
+		} else {
+			assert(c->fb_id == 80 && c->mode.clock == 339927);
+			assert(c->count_connectors == 1 && *(u32 *)(uintptr_t)c->set_connectors_ptr == 34);
+			assert(!bl8000_display_present(gem, DUMB_BYTES, PITCH));
+			start++;
+		}
+		break;
+	}
+	case DRM_IOCTL_MODE_DIRTYFB: {
+		struct drm_mode_fb_dirty_cmd *d = arg;
+
+		dirty++;
+		assert(d->fb_id == 80 && main_fb.kms_front);
+		if (fail_dirty) {
+			errno = EIO;
+			return -1;
+		}
+		assert(!bl8000_display_present(gem, DUMB_BYTES, PITCH));
+		break;
+	}
+	default:
+		assert(0);
+	}
+	return 0;
+}
+
+static void *mock_mmap(void *addr, size_t n, int prot, int flags, int fd, off_t off)
+{
+	assert(!addr && n == DUMB_BYTES && (prot & PROT_WRITE));
+	assert(flags == MAP_SHARED && fd == 8 && off == 0x100000000LL);
+	maps++;
+	memset(gem, 0x3c, n);
+	return gem;
+}
+
+static int mock_unmap(void *ptr, size_t n)
+{
+	u32 row[BL_PITCH / 4];
+
+	assert(ptr == gem && n == DUMB_BYTES);
+	for (int y = 0; y < (int)BL_H; y++) {
+		assert(!pattern_row(row, y, "bars"));
+		assert(!memcmp(gem + y * BL_W, row, PITCH));
+	}
+	for (unsigned int i = PITCH * BL_H; i < n; i++)
+		assert(((u8 *)gem)[i] == 0x3c);
+	return 0;
+}
+
+int main(void)
+{
+	struct test_fb info = {malloc(BL_BYTES)};
+	u8 *vram = malloc(3 * BL_FRAME);
+	u32 *p = (u32 *)vram;
+
+	check_bounds();
+	gem = malloc(DUMB_BYTES);
+	assert(gem && vram && info.screen_buffer);
+	main_fb.vram = vram;
+	main_fb.info = &info;
+	memset(vram, 0x5c, 3 * BL_FRAME);
+	memset(info.screen_buffer, 0x70, BL_BYTES);
+	memset(gem, 0, DUMB_BYTES);
+	gem[BL_W] = 0x00102030;
+	assert(bl8000_display_present(gem, DUMB_BYTES, PITCH - 4) == -EINVAL);
+	assert(bl8000_display_present(gem, PITCH * BL_H - 1, PITCH) == -EINVAL);
+	assert(bl8000_display_present((u8 *)gem + 1, DUMB_BYTES, PITCH) == -EINVAL);
+	clock_error = -EIO;
+	assert(bl8000_display_present(gem, DUMB_BYTES, PITCH) == -EIO);
+	assert(!main_fb.kms_front && main_fb.kms_error == -EIO && !main_fb.kms_copies);
+	clock_error = 0;
+	assert(!bl8000_display_present(gem, DUMB_BYTES, PITCH));
+	assert(main_fb.kms_front && !main_fb.kms_error && main_fb.kms_copies == 1);
+	assert(p[BL_PITCH / 4] == 0xff102030 && p[BL_W] == 0xff000000);
+	assert(!memcmp(vram, vram + 2 * BL_FRAME, BL_BYTES));
+	bl8000_display_restore();
+	assert(!main_fb.kms_front && !memcmp(vram, info.screen_buffer, BL_BYTES));
+	assert(!kms_cmd(false) && !maps);
+	busy = true;
+	assert(kms_cmd(true) == -EBUSY && !maps);
+	busy = false;
+	wrong_driver = true;
+	assert(kms_cmd(true) == -ENODEV && !maps);
+	wrong_driver = false;
+	invalid_pitch = true;
+	assert(kms_cmd(true) == -EPROTO && !maps);
+	invalid_pitch = false;
+	assert(!kms_cmd(true) && maps == 1 && start == 1 && stop == 1 && dirty == 1);
+	fail_dirty = true;
+	assert(kms_cmd(true) == -EIO && maps == 2 && start == 2 && stop == 2 && dirty == 2);
+	assert(!main_fb.kms_front && !scan_lock && opens == closes);
+	assert(!memcmp(vram, info.screen_buffer, BL_BYTES));
+	assert(!memcmp(vram + 2 * BL_FRAME, info.screen_buffer, BL_BYTES));
+	for (unsigned int i = BL_BYTES; i < BL_FRAME * 2; i++)
+		assert(vram[i] == 0x5c);
+	for (unsigned int i = 2 * BL_FRAME + BL_BYTES; i < 3 * BL_FRAME; i++)
+		assert(vram[i] == 0x5c);
+	free(gem);
+	free(vram);
+	free(info.screen_buffer);
+	puts("KMS geometry, stride, opaque alpha, ownership and console restore fixtures passed.");
+	return 0;
+}

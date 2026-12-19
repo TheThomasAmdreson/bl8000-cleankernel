@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Test double for DSI and backlight. No target hardware or userspace files. */
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "pixels.h"
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+#define U32_MAX UINT32_MAX
+#ifndef ENOLINK
+#define ENOLINK 67
+#endif
+#define BIT(n) (1U << (n))
+#define GENMASK(h, l) ((UINT32_MAX >> (31 - (h))) & (UINT32_MAX << (l)))
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#define BUILD_BUG_ON(x) _Static_assert(!(x), #x)
+#define pr_err(...) ((void)0)
+
+static unsigned int elapsed_us;
+static void msleep(unsigned int n)
+{
+	elapsed_us += 1000 * n;
+}
+
+static void usleep_range(unsigned int a, unsigned int b)
+{
+	assert(a <= b);
+	elapsed_us += a;
+}
+
+/* PANEL_HEADER */
+/* PANEL_CODE */
+
+struct recorder {
+	FILE *file;
+	unsigned int count, bytes, bias, controls, fail;
+	int error;
+};
+
+static int record_packet(void *ctx, bool dcs, const u8 *data, size_t len)
+{
+	struct recorder *r = ctx;
+
+	assert(len && len <= 175);
+	if (++r->count == r->fail)
+		return r->error;
+	r->bytes += len;
+	if (r->file) {
+		assert(fputc(dcs, r->file) == (int)dcs);
+		assert(fputc((int)len, r->file) == (int)len);
+		assert(fwrite(data, 1, len, r->file) == len);
+	}
+	return 0;
+}
+
+static int record_bias(void *ctx, u8 addr, u8 value)
+{
+	struct recorder *r = ctx;
+
+	assert(addr == r->bias && addr < 2 && value == 0x0f);
+	r->bias++;
+	return 0;
+}
+
+static int record_gpio(void *ctx, enum bl8000_panel_control control, bool on)
+{
+	struct recorder *r = ctx;
+
+	if (!r->controls)
+		assert(control == BL8000_PANEL_RESET && !on);
+	r->controls++;
+	return 0;
+}
+
+static void test_table(enum bl8000_panel_id id, const char *path,
+		       unsigned int packets, unsigned int bytes)
+{
+	const struct bl8000_panel_ops ops = {
+		.write = record_packet, .bias_write = record_bias,
+		.control = record_gpio,
+	};
+	const struct bl8000_panel_ops no_bias = {
+		.write = record_packet, .control = record_gpio,
+	};
+	struct recorder r = {0};
+
+	assert(bl8000_panel_prepare(0, &ops, &r, true) == -ENODEV);
+	assert(!bl8000_panel_get_mode(id, 59));
+	assert(!bl8000_panel_get_mode(0, 60));
+	assert(bl8000_panel_prepare(id, &no_bias, &r, false) == -EOPNOTSUPP);
+	assert(bl8000_panel_unprepare(id, &no_bias, &r) == -EOPNOTSUPP);
+	assert(bl8000_panel_prepare(id, &ops, &r, true) == 0);
+	assert(!(r.count || r.bias || r.controls));
+	r.file = fopen(path, "wb");
+	assert(r.file);
+	assert(!bl8000_panel_prepare(id, &ops, &r, false));
+	assert(!fclose(r.file));
+	r.file = NULL;
+	assert(r.count == packets && r.bytes == bytes);
+	assert(r.bias == 2 && r.controls == 11);
+	elapsed_us = 0;
+	assert(!bl8000_panel_unprepare(id, &ops, &r));
+	assert(r.count == packets + 2 && r.bytes == bytes + 2);
+	assert(r.controls == 18 && elapsed_us == 215000);
+	r = (struct recorder){.fail = 7, .error = -ETIMEDOUT};
+	assert(bl8000_panel_prepare(id, &ops, &r, false) == -ETIMEDOUT);
+	/* Six lines, three reset edges, then release the six acquired lines. */
+	assert(r.count == 7 && r.controls == 15);
+	r = (struct recorder){.fail = 1, .error = 1};
+	assert(bl8000_panel_sleep(id, &ops, &r) == -EIO && r.count == 1);
+}
+
+/* Only the two display commands may be submitted with PWM already dark. */
+struct regmap { u32 regs[256]; };
+static struct regmap pins;
+static u32 dsi[1024], rdma[1024];
+static bool moving, moving_vm, no_completion, stale, bad_stream;
+static int clock_error, starts, writes, duty;
+#define __iomem
+#define DEFINE_MUTEX(n) int n
+#define mutex_lock(p) do { assert(!*(p)); *(p) = 1; } while (0)
+#define mutex_unlock(p) do { assert(*(p)); *(p) = 0; } while (0)
+#define lockdep_assert_held(p) assert(*(p))
+#define IS_ENABLED(config) (config)
+#define CONFIG_BL8000_DSI_BLANK 1
+#define readx_poll_timeout(fn, arg, value, ok, delay, timeout) \
+	({ int rc = -ETIMEDOUT; \
+	   for (int j = 0; j < (timeout) / (delay); j++) { \
+		(value) = fn(arg); \
+		if (ok) { rc = 0; break; } \
+	   } rc; })
+#define readl_poll_timeout(p, v, ok, delay, timeout) \
+	readx_poll_timeout(readl, p, v, ok, delay, timeout)
+
+static int bl8000_display_clocked(void)
+{
+	return clock_error;
+}
+
+static int regmap_read(struct regmap *map, u32 offset, unsigned int *value)
+{
+	assert(map == &pins && offset / 4 < ARRAY_SIZE(map->regs));
+	*value = map->regs[offset / 4];
+	return 0;
+}
+
+static u32 readl(const void *p);
+static void writel(u32 value, void *p);
+
+/* DSI_CODE */
+
+static u32 readl(const void *p)
+{
+	if (p == &dsi[DSI_VM_STATE / 4] && moving_vm)
+		dsi[DSI_VM_STATE / 4] = dsi[DSI_VM_STATE / 4] == 0x20 ? 0x40 : 0x20;
+	if (p == &rdma[RDMA_OUT_Y / 4] && moving)
+		rdma[RDMA_OUT_Y / 4]++;
+	return *(const u32 *)p;
+}
+
+static void writel(u32 value, void *p)
+{
+	assert(duty == 0);
+	writes++;
+	if (p == &dsi[DSI_INTSTA / 4]) {
+		assert(value == (u32)~DSI_VM_CMD_DONE);
+		if (!stale)
+			dsi[DSI_INTSTA / 4] &= value;
+	} else if (p == &dsi[DSI_START / 4]) {
+		if (value & DSI_VM_START) {
+			starts++;
+			if (!no_completion)
+				dsi[DSI_INTSTA / 4] |= DSI_VM_CMD_DONE;
+			if (bad_stream)
+				dsi[DSI_INTSTA / 4] |= BIT(12);
+		}
+		dsi[DSI_START / 4] = value;
+	} else {
+		assert(p == &dsi[DSI_VM_CMD_CON / 4]);
+		assert(value == 0x00280521 || value == 0x00290521);
+		dsi[DSI_VM_CMD_CON / 4] = value;
+	}
+}
+
+#define BL_MAX 255U
+#define FB_BLANK_UNBLANK 0
+#define FB_BLANK_POWERDOWN 4
+#define min(a,b) ((a) < (b) ? (a) : (b))
+struct bl8000_pwm { bool blanked; };
+struct backlight_device {
+	struct { int brightness, power; } props;
+	struct bl8000_pwm pwm;
+};
+static struct backlight_device bd;
+#define bl_get_data(b) (&(b)->pwm)
+static int fail_step, pwm_writes;
+static int bl8000_pwm_set(struct bl8000_pwm *bl, int value)
+{
+	assert(bl == &bd.pwm && value >= 0 && value <= 255);
+	if (++pwm_writes == fail_step)
+		return -EIO;
+	duty = value;
+	if (value)
+		assert(lcd.state == LINK_ON || lcd.state == LINK_UNAVAILABLE);
+	return 0;
+}
+
+static int bl8000_level(struct bl8000_pwm *bl)
+{
+	assert(bl == &bd.pwm);
+	return duty;
+}
+
+/* FADE_CODE */
+
+#define BL ""
+#define DIAG ""
+#define field(label,path) ((void)0)
+static int get_level(void)
+{
+	return duty;
+}
+
+static int get_power(void)
+{
+	return bd.props.power;
+}
+
+static int attr_read(const char *path, char *out, size_t cap)
+{
+	assert(!strcmp(path, "brightness"));
+	snprintf(out, cap, "%d", bd.props.brightness);
+	return 0;
+}
+
+/* backlight.c, bl_power_store and backlight_device_set_brightness. */
+static int attr_write(const char *path, const char *value)
+{
+	int old = bd.props.power, v = parse_level(value);
+	int ret;
+
+	assert(v >= 0);
+	if (!strcmp(path, "brightness")) {
+		bd.props.brightness = v;
+		return bl8000_update_status(&bd);
+	}
+	assert(!strcmp(path, "bl_power") && (v == 0 || v == 4));
+	if (old == v)
+		return 0;
+	bd.props.power = v;
+	ret = bl8000_update_status(&bd);
+	if (ret)
+		bd.props.power = old;
+	return ret;
+}
+
+/* SCREEN_CODE */
+
+static void reset_link(enum bl8000_panel_id panel, u32 vfp)
+{
+	memset(&pins, 0, sizeof(pins));
+	memset(dsi, 0, sizeof(dsi));
+	memset(rdma, 0, sizeof(rdma));
+	pins.regs[0x010 / 4] = pins.regs[0x110 / 4] = BIT(8);
+	pins.regs[0x030 / 4] = pins.regs[0x130 / 4] = BIT(6) | BIT(12) | BIT(13);
+	dsi[DSI_CON / 4] = BIT(1);
+	dsi[DSI_MODE / 4] = 2;
+	dsi[DSI_TXRX / 4] = 0x3c;
+	dsi[DSI_PHY_LCCON / 4] = 1;
+	dsi[DSI_VSA / 4] = 2;
+	dsi[DSI_VBP / 4] = 38;
+	dsi[DSI_VFP / 4] = vfp;
+	dsi[DSI_VACT / 4] = 2460;
+	dsi[DSI_INTSTA / 4] = BIT(2) | DSI_VM_CMD_DONE;
+	rdma[RDMA_GLOBAL_CON / 4] = 1;
+	lcd = (struct bl8000_link){
+		.dsi = dsi, .rdma = rdma, .gpio = &pins, .panel = panel,
+		.state = LINK_ON,
+	};
+	bd = (struct backlight_device){.props = {122, 0}};
+	duty = 122;
+	moving = moving_vm = true;
+	no_completion = stale = bad_stream = false;
+	clock_error = starts = writes = fail_step = pwm_writes = elapsed_us = 0;
+	assert(!check_stream(&lcd));
+}
+
+static void test_toggle(void)
+{
+	for (int panel = 1; panel <= 2; panel++) {
+		const int rates[] = {120, 90, 60};
+		const int vfp[] = {40, 889, 2584};
+
+		for (int i = 0; i < 3; i++) {
+			reset_link(panel, vfp[i]);
+			assert(lcd.mode->hz == rates[i]);
+			assert(lcd.mode->clock_khz == (panel == 1 ? 339927U : 341644U));
+			assert(!screen("toggle"));
+			assert(lcd.state == LINK_OFF && !duty && get_power() == 4);
+			assert(pwm_writes == 16 && elapsed_us == 200000);
+			assert(starts == 1 && lcd.completed == 1);
+			assert(dsi[DSI_VM_CMD_CON / 4] == 0x00280521);
+			assert(dsi[DSI_INTSTA / 4] == BIT(2));
+			assert(!(dsi[DSI_START / 4] & DSI_VM_START));
+			assert(!screen("off") && starts == 1);
+			assert(!screen("toggle"));
+			assert(lcd.state == LINK_ON && duty == 122 && !get_power());
+			assert(dsi[DSI_VM_CMD_CON / 4] == 0x00290521);
+			assert(pwm_writes == 32 && elapsed_us == 370000);
+			assert(starts == 2 && lcd.completed == 2);
+			assert(!screen("on") && starts == 2);
+		}
+	}
+	assert(!attr_write("brightness", "0") && !duty);
+	assert(!screen("toggle") && duty == 96 && starts == 2);
+	assert(screen("other") == -EINVAL);
+}
+
+static void test_failures(void)
+{
+	u8 data[] = {0x11, 0x29};
+
+	reset_link(1, 40);
+	mutex_lock(&link_lock);
+	assert(bl8000_send_vm(&lcd, true, data, 1) == -EOPNOTSUPP);
+	assert(bl8000_send_vm(&lcd, true, data + 1, 2) == -EOPNOTSUPP);
+	assert(bl8000_send_vm(&lcd, false, data + 1, 1) == -EOPNOTSUPP);
+	mutex_unlock(&link_lock);
+	assert(!writes);
+	clock_error = -ENOLINK;
+	assert(screen("off") == -ENOLINK && !get_power() && !duty);
+	assert(screen("toggle") == -ENOLINK && !duty);
+	clock_error = 0;
+	assert(!screen("toggle") && duty == 122 && !writes);
+	moving = false;
+	assert(screen("off") == -ETIMEDOUT && !writes);
+	moving = true;
+	moving_vm = false;
+	assert(screen("off") == -ETIMEDOUT && !writes);
+	dsi[DSI_VM_STATE / 4] = 0xff;
+	assert(screen("off") == -ETIMEDOUT && !writes);
+	moving_vm = true;
+	pins.regs[0x130 / 4] &= ~BIT(12);
+	assert(screen("on") == -ENOLINK && !writes);
+	pins.regs[0x130 / 4] |= BIT(12);
+	dsi[DSI_VFP / 4] = 889;
+	assert(screen("on") == -ENOLINK && !writes);
+	dsi[DSI_VFP / 4] = 40;
+	dsi[DSI_START / 4] = DSI_VM_START;
+	assert(screen("off") == -EBUSY && !writes);
+	dsi[DSI_START / 4] = 0;
+	stale = true;
+	assert(screen("off") == -EIO && starts == 0);
+	stale = false;
+	assert(!screen("on") && duty == 122);
+	assert(!screen("off") && !duty);
+	fail_step = pwm_writes + 3;
+	assert(screen("on") == -EIO && !duty && get_power() == 4);
+	assert(!screen("toggle") && duty == 122 && starts == 2);
+	reset_link(2, 889);
+	no_completion = true;
+	assert(screen("toggle") == -ETIMEDOUT && !duty);
+	assert(lcd.state == LINK_UNKNOWN && starts == 1 && !lcd.completed);
+	assert(!(dsi[DSI_START / 4] & DSI_VM_START));
+	no_completion = false;
+	assert(screen("on") == -EIO && !duty && starts == 1);
+	assert(screen("off") == -EIO && !duty && starts == 1);
+	reset_link(1, 2584);
+	bad_stream = true;
+	assert(screen("off") == -EIO && lcd.state == LINK_UNKNOWN);
+	assert(!duty && !lcd.completed);
+	reset_link(1, 40);
+	lcd.state = LINK_UNAVAILABLE;
+	assert(!screen("toggle") && !duty && !writes);
+	assert(!screen("toggle") && duty == 122 && !writes);
+}
+
+int main(void)
+{
+	test_table(BL8000_PANEL_LS, "LS", 306, 1009);
+	test_table(BL8000_PANEL_DJ, "DJ", 493, 1206);
+	test_toggle();
+	test_failures();
+	puts("Panel mode, backlight, DSI ordering, timeout and retry fixtures passed.");
+	return 0;
+}

@@ -50,7 +50,7 @@ export BL8000_BASE="$base" BL8000_APKS="$apks"
 make -C "$src" OUT="$out/lab" TARGET_CC="$target" all check 2>&1 | tee "$out/userspace.log"
 img=$out/linux/arch/arm64/boot/Image
 for mode in ncm ecm acm; do
-    dest=$out/BL8000-0.3-$mode.img
+    dest=$out/BL8000-0.4-$mode.img
     python3 -B "$src/pack.py" --kernel "$img.gz" --phone "$out/lab/phone" \
         --usb "$mode" --base "$base" --apks "$apks" --out "$dest" "${key[@]}"
     python3 -B "$src/check_image.py" --config "$out/linux/.config" --raw "$img" \

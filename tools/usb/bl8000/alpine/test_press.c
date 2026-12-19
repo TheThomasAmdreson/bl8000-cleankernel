@@ -14,7 +14,13 @@ int main(void)
 
 	/* Release just before the threshold, including a delayed reader. */
 	CHECK(!press_event(&p, 1, t));
+	CHECK(!press_short(&p, 1, t));
+	CHECK(!press_short(&p, 2, t + 200000));
+	CHECK(!press_short(&p, 0, t - 1));
+	CHECK(press_short(&p, 0, t + HOLD_US - 1));
+	CHECK(!press_short(&p, 0, t + HOLD_US));
 	CHECK(!press_event(&p, 0, t + HOLD_US - 1));
+	CHECK(!press_short(&p, 0, t + HOLD_US - 1));
 	CHECK(!press_check(&p, false, t + 2 * HOLD_US));
 	/* Neither repeat nor a duplicate make event may rearm the deadline. */
 	t += 3 * HOLD_US;
@@ -24,6 +30,7 @@ int main(void)
 	CHECK(!press_event(&p, 1, t + 2800000));
 	CHECK(!press_check(&p, true, t + HOLD_US - 1));
 	CHECK(press_check(&p, true, t + HOLD_US));
+	CHECK(!press_short(&p, 0, t + HOLD_US + 1));
 	CHECK(!press_check(&p, true, t + 2 * HOLD_US));
 	CHECK(!press_event(&p, 0, t + 3 * HOLD_US));
 	/* A delayed release at exactly the threshold is also long. */
@@ -34,6 +41,7 @@ int main(void)
 	/* Initial press inherited from LK, queue overflow or hotplug. */
 	t += 2 * HOLD_US;
 	press_sync(&p, true);
+	CHECK(!press_short(&p, 0, t + 1));
 	CHECK(!press_event(&p, 2, t));
 	CHECK(!press_check(&p, true, t + HOLD_US));
 	CHECK(!press_event(&p, 0, t + 2 * HOLD_US));

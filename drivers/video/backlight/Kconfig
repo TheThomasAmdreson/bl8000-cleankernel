@@ -184,6 +184,14 @@ config BACKLIGHT_BL8000
 	  and bootloader brightness until an explicit backlight request.
 	  This driver does not control panel power or the rear display.
 
+config BL8000_DSI_BLANK
+	bool "Send display off/on on the live BL8000 DSI link"
+	depends on BACKLIGHT_BL8000
+	help
+	  After verifying the display path, send DCS 28/29 between fades.
+	  Keep bias, reset, video and shared touch rails untouched. With
+	  this option off, bl_power controls only the backlight.
+
 config BACKLIGHT_ATMEL_LCDC
 	bool "Atmel LCDC Contrast-as-Backlight control"
 	depends on FB_ATMEL

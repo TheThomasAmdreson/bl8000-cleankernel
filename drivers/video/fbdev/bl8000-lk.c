@@ -14,6 +14,7 @@
 #include <linux/kobject.h>
 #include <linux/mfd/syscon.h>
 #include <linux/mm.h>
+#include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of_graph.h>
 #include <linux/of_reserved_mem.h>
@@ -35,6 +36,10 @@
 struct bl8000_fb {
 	struct bl8000_layout layout;
 	struct fb_info *info;
+	struct kobject *dir;
+	bool kms_front;
+	unsigned int kms_copies;
+	int kms_error;
 	struct fb_deferred_io defio;
 	struct delayed_work copy;
 	spinlock_t dirty_lock;
@@ -50,6 +55,9 @@ struct bl8000_fb {
 	int link;
 	int result;
 };
+
+/* Process context only. fbcon notifies the worker from atomic contexts. */
+static DEFINE_MUTEX(scan_lock);
 
 /* Single built-in owner. No bind/unbind or hot removal of this boot display. */
 static struct bl8000_fb main_fb = {
@@ -79,12 +87,17 @@ static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr,
 			   char *buf)
 {
 	struct bl8000_fb *fb = &main_fb;
+	ssize_t ret;
 
-	return scnprintf(buf, PAGE_SIZE,
-			 "stage=%s result=%d link=%d panel=%s fps100=%u vram=%u gates=%08lx\n",
-			 fb->step, fb->result, bl8000_display_ready(),
-			 panel_name(fb->layout.panel),
-			 fb->layout.fps100, fb->layout.size, fb->held);
+	mutex_lock(&scan_lock);
+	ret = scnprintf(buf, PAGE_SIZE,
+			"stage=%s result=%d link=%d panel=%s fps100=%u vram=%u gates=%08lx kms_front=%u kms_copies=%u kms_error=%d\n",
+			fb->step, fb->result, bl8000_display_ready(),
+			panel_name(fb->layout.panel),
+			fb->layout.fps100, fb->layout.size, fb->held,
+			fb->kms_front, fb->kms_copies, fb->kms_error);
+	mutex_unlock(&scan_lock);
+	return ret;
 }
 
 static struct kobj_attribute status_attr = __ATTR_RO(status);
@@ -236,6 +249,28 @@ static int bl8000_power_ok(struct regmap *spm)
 	return 0;
 }
 
+int bl8000_display_clocked(void)
+{
+	static const unsigned int ids[] = {
+		CLK_MM_DSI0, CLK_MM_DSI0_DSI_DOMAIN,
+		CLK_MM_DISP_RDMA0, CLK_MM_DISP_DSC_WRAP,
+	};
+	struct bl8000_fb *fb = &main_fb;
+	unsigned int i;
+	int ret;
+
+	ret = bl8000_display_ready();
+	if (ret)
+		return ret;
+	ret = bl8000_power_ok(fb->spm);
+	if (ret)
+		return ret;
+	for (i = 0; i < ARRAY_SIZE(ids); i++)
+		if (!fb->gates[ids[i]] || !__clk_is_enabled(fb->gates[ids[i]]))
+			return -ENOLINK;
+	return 0;
+}
+
 /*
  * The LK display never releases its buffers. Keep the matching CCF references
  * for the full boot, including after a later fbdev allocation failure.
@@ -372,11 +407,73 @@ static void bl8000_copy(struct work_struct *work)
 	bitmap_zero(fb->rows, BL_HEIGHT);
 	spin_unlock_irqrestore(&fb->dirty_lock, flags);
 
+	mutex_lock(&scan_lock);
+	if (fb->kms_front)
+		goto done;
 	for (first = find_first_bit(rows, BL_HEIGHT); first < BL_HEIGHT;
 	     first = find_next_bit(rows, BL_HEIGHT, end)) {
 		end = find_next_zero_bit(rows, BL_HEIGHT, first);
 		bl8000_copy_rows(fb, first, end);
 	}
+done:
+	mutex_unlock(&scan_lock);
+}
+
+/* The console shadow stays private. A modeset cannot expose its contents
+ * as an uninitialised GEM object or give userspace direct access to VRAM.
+ */
+int bl8000_display_present(const void *src, size_t size, u32 pitch)
+{
+	struct bl8000_fb *fb = &main_fb;
+	unsigned int x, y;
+	u8 *dst;
+	int ret;
+
+	if (!src || !IS_ALIGNED((unsigned long)src, 4) || (pitch & 3) ||
+	    pitch < BL_WIDTH * 4 || pitch > PAGE_ALIGN(BL_WIDTH * 4) ||
+	    size < (size_t)pitch * BL_HEIGHT)
+		return -EINVAL;
+	if (fb->result || !fb->info)
+		return -ENODEV;
+	mutex_lock(&scan_lock);
+	ret = bl8000_display_clocked();
+	if (ret)
+		goto out;
+	fb->kms_front = true;
+	dst = fb->vram;
+	for (y = 0; y < BL_HEIGHT; y++) {
+		const u32 *line = (const u32 *)((const u8 *)src + y * pitch);
+		u32 *target = (u32 *)(dst + y * BL_PITCH);
+
+		for (x = 0; x < BL_WIDTH; x++)
+			target[x] = READ_ONCE(line[x]) | 0xff000000;
+		for (; x < BL_PITCH / 4; x++)
+			target[x] = 0xff000000;
+		if (!(y % 128))
+			cond_resched();
+	}
+	memcpy(dst + 2 * BL_FRAME, dst, BL_BYTES);
+	__clean_dcache_area_poc(dst, BL_BYTES);
+	__clean_dcache_area_poc(dst + 2 * BL_FRAME, BL_BYTES);
+	/* Publish both copies before the KMS commit tail advances. */
+	wmb();
+	fb->kms_copies++;
+out:
+	fb->kms_error = ret;
+	mutex_unlock(&scan_lock);
+	return ret;
+}
+
+void bl8000_display_restore(void)
+{
+	struct bl8000_fb *fb = &main_fb;
+
+	mutex_lock(&scan_lock);
+	if (fb->kms_front) {
+		fb->kms_front = false;
+		bl8000_copy_rows(fb, 0, BL_HEIGHT);
+	}
+	mutex_unlock(&scan_lock);
 }
 
 static void bl8000_dirty(struct fb_info *info, unsigned int first,
@@ -604,8 +701,12 @@ static int __init bl8000_init(void)
 		ret = bl8000_register_fb(fb);
 	fb->result = ret;
 	dir = kobject_create_and_add("bl8000_display", kernel_kobj);
-	if (dir && sysfs_create_file(dir, &status_attr.attr))
-		kobject_put(dir);
+	if (dir) {
+		if (sysfs_create_file(dir, &status_attr.attr))
+			kobject_put(dir);
+		else
+			fb->dir = dir;
+	}
 	if (ret)
 		pr_err("BL8000 display: %s failed (%d), keeping USB console\n",
 		       fb->step, ret);
@@ -616,3 +717,26 @@ static int __init bl8000_init(void)
 	return ret;
 }
 fs_initcall_sync(bl8000_init);
+
+static int __init bl8000_connect(void)
+{
+	struct bl8000_fb *fb = &main_fb;
+	int ret;
+
+	if (fb->result || !fb->info || !fb->dir)
+		return 0;
+	ret = bl8000_dsi_adopt(fb->dir, fb->layout.panel);
+	if (ret) {
+		pr_warn("BL8000: DSI handoff unavailable (%d), keeping fbdev\n",
+			ret);
+		return 0;
+	}
+#ifdef CONFIG_DRM_BL8000_LK
+	ret = bl8000_kms_register(fb->info->dev);
+	if (ret)
+		pr_warn("BL8000: KMS registration failed (%d), fbdev retained\n",
+			ret);
+#endif
+	return 0;
+}
+late_initcall_sync(bl8000_connect);

@@ -8,17 +8,14 @@
 #include <linux/sizes.h>
 #include <asm/unaligned.h>
 
+#include "bl8000-panel.h"
+
 #define BL_WIDTH	1080U
 #define BL_HEIGHT	2460U
 #define BL_PITCH	(ALIGN(BL_WIDTH, 32) * 4U)
 #define BL_FRAME	(BL_PITCH * ALIGN(BL_HEIGHT, 32))
 #define BL_BYTES	(BL_PITCH * BL_HEIGHT)
 #define BL_VRAM		ALIGN(3U * BL_FRAME, SZ_64K)
-
-enum bl8000_panel_id {
-	BL8000_PANEL_LS = 1,
-	BL8000_PANEL_DJ = 2,
-};
 
 struct bl8000_layout {
 	u64 base;

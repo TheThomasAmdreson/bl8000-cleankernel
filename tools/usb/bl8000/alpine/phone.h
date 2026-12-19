@@ -17,6 +17,7 @@ int request_action(const char *action);
 int status(void);
 void display_info(void);
 int display_cmd(int argc, char **argv);
+int kms_cmd(bool bars);
 int regulators(void);
 int authorize(void);
 int hostkey(void);

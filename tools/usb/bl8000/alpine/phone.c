@@ -41,7 +41,7 @@ int status(void)
 	size_t i;
 
 	if (!uname(&uts))
-		printf("BL8000 Alpine 0.3   %s %s\n", uts.release, uts.machine);
+		printf("BL8000 Alpine 0.4   %s %s\n", uts.release, uts.machine);
 	show("Alpine", "/etc/alpine-release");
 	show("uptime", "/proc/uptime");
 	display_info();
@@ -197,7 +197,8 @@ int main(int argc, char **argv)
 {
 	const char *cmd = argc == 2 ? argv[1] : "";
 
-	if (argc > 1 && (!strcmp(argv[1], "display") ||
+	if (argc > 1 && (!strcmp(argv[1], "display") || !strcmp(argv[1], "screen") ||
+			 !strcmp(argv[1], "kms") ||
 			 !strcmp(argv[1], "pattern") || !strcmp(argv[1], "brightness")))
 		return display_cmd(argc, argv);
 	if (!strcmp(cmd, "init"))
@@ -218,6 +219,7 @@ int main(int argc, char **argv)
 		return request_action(cmd);
 	puts("phone status | keys | power | watchdog | authorize | hostkey");
 	puts("phone display | brightness [0..255] | pattern [bars|black|white|red|green|blue]");
+	puts("phone screen [on|off|toggle] | kms [bars]");
 	puts("phone poweroff | reboot | fastboot");
 	return argc == 1 || !strcmp(cmd, "help") ? 0 : 2;
 }

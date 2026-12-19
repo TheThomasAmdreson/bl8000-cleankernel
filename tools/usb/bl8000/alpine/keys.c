@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <linux/input.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -182,10 +183,14 @@ static int drain(int fd, struct device *dev, bool monitor)
 				continue;
 			if (monitor) {
 				printf("%s %s %d\n", dev->name, key, e->value);
-			} else if (e->code == KEY_POWER &&
-				   press_event(&dev->press, e->value,
-					       e->time.tv_sec * 1000000LL + e->time.tv_usec)) {
-				return LONG_POWER;
+			} else if (e->code == KEY_POWER) {
+				int64_t at = e->time.tv_sec * 1000000LL + e->time.tv_usec;
+				bool toggle = press_short(&dev->press, e->value, at);
+
+				if (press_event(&dev->press, e->value, at))
+					return LONG_POWER;
+				if (toggle && getppid() == 1 && kill(1, SIGRTMIN + 1))
+					perror("screen request");
 			}
 		}
 	}

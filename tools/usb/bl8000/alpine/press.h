@@ -27,8 +27,15 @@ static inline bool press_expired(const struct power_press *p, int64_t now)
 	return p->armed && now >= p->since_us && now - p->since_us >= HOLD_US;
 }
 
+/* Evaluate before press_event clears the hold on release. */
+static inline bool press_short(const struct power_press *p, int value, int64_t at)
+{
+	return !value && p->armed && p->down && at >= p->since_us &&
+		!press_expired(p, at);
+}
+
 /* Return true once on a long release if the reader ran late. Auto-repeat
- * never extends the deadline. The short-press action is deliberately idle.
+ * never extends the deadline.
  */
 static inline bool press_event(struct power_press *p, int value, int64_t at)
 {

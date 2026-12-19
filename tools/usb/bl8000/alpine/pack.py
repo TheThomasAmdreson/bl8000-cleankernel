@@ -37,6 +37,7 @@ APKS = {
 SLOT_SIZE = 64 * 1024 * 1024
 PAGE = 2048
 USB_MODES = ("ncm", "ecm", "acm")
+CONSOLE = b" console=tty0 consoleblank=0 fbcon=font:SUN12x22"
 ASSETS = Path(__file__).resolve().parent
 
 
@@ -293,6 +294,11 @@ def donor(base):
 
 def assemble(base, kernel, phone, apks, usb="ncm", key=None, assets=ASSETS):
     header, ramdisk, dtb = donor(base)
+    original = header[64:576].rstrip(b"\0")
+    require(len(original) + len(CONSOLE) < 512 and not any(header[608:1632]),
+            "unexpected command line capacity")
+    # Retain bootopt and its LK parsing position. No other header flags change.
+    header = header[:64] + (original + CONSOLE).ljust(512, b"\0") + header[576:]
     compressed = kernel_gzip(kernel)
     nodes = parse_newc(gunzip(ramdisk))
     populate(nodes, phone, usb, key, apks, assets)

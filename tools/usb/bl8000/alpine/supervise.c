@@ -18,9 +18,9 @@
 #include <unistd.h>
 #include "phone.h"
 
-enum service { POWER, USB, ACM, SSH, NSERVICES };
+enum service { POWER, USB, ACM, SSH, SCREEN, NSERVICES };
 enum action { NONE, OFF, RESTART, BOOTLOADER };
-static const char *names[] = { "power keys", "USB", "ACM shell", "SSH" };
+static const char *names[] = { "power keys", "USB", "ACM shell", "SSH", "screen" };
 
 static bool bootloader_available(void)
 {
@@ -200,6 +200,7 @@ static pid_t start(enum service svc)
 	signal(SIGUSR2, SIG_DFL);
 	signal(SIGCHLD, SIG_DFL);
 	signal(SIGRTMIN, SIG_DFL);
+	signal(SIGRTMIN + 1, SIG_DFL);
 	sigemptyset(&mask);
 	sigprocmask(SIG_SETMASK, &mask, NULL);
 	if (setsid() < 0)
@@ -208,6 +209,10 @@ static pid_t start(enum service svc)
 		acm_shell();
 	if (svc == POWER)
 		_exit(keys(false));
+	if (svc == SCREEN) {
+		execl("/sbin/phone", "phone", "screen", "toggle", (char *)NULL);
+		_exit(127);
+	}
 	execl("/bin/sh", "sh", svc == USB ? "/lib/bl8000/usb.sh" :
 	      "/lib/bl8000/ssh.sh", (char *)NULL);
 	_exit(127);
@@ -221,7 +226,8 @@ static void caught(int signo)
 
 static int init_signals(void)
 {
-	const int signals[] = { SIGCHLD, SIGTERM, SIGUSR1, SIGUSR2, SIGINT, SIGRTMIN };
+	const int signals[] = { SIGCHLD, SIGTERM, SIGUSR1, SIGUSR2, SIGINT,
+				SIGRTMIN, SIGRTMIN + 1 };
 	struct sigaction act = { .sa_handler = caught };
 	sigset_t mask;
 	size_t i;
@@ -243,6 +249,7 @@ int supervise(void)
 	pid_t children[NSERVICES] = {0};
 	int64_t retry[NSERVICES] = {0};
 	bool bound = false;
+	bool toggle = false;
 	struct pollfd pfd = { .events = POLLIN };
 	int i, fd;
 
@@ -274,6 +281,12 @@ int supervise(void)
 				action = OFF;
 			if (signo == SIGRTMIN)
 				action = BOOTLOADER;
+			/* Only the supervised PMIC reader may request a toggle.
+			 * A burst of pending toggles has even or odd parity.
+			 */
+			if (signo == SIGRTMIN + 1 && children[POWER] > 0 &&
+			    sig.ssi_pid == (unsigned int)children[POWER] && !sig.ssi_uid)
+				toggle = !toggle;
 		}
 		while ((child = waitpid(-1, &status, WNOHANG)) > 0) {
 			for (i = 0; i < NSERVICES; i++)
@@ -282,6 +295,12 @@ int supervise(void)
 			if (i == NSERVICES)
 				continue;
 			children[i] = 0;
+			if (i == SCREEN) {
+				if (!WIFEXITED(status) || WEXITSTATUS(status))
+					fprintf(stderr, "BL8000: screen request failed (%d)\n", status);
+				retry[i] = 0;
+				continue;
+			}
 			if (i == POWER && WIFEXITED(status) &&
 			    WEXITSTATUS(status) == LONG_POWER) {
 				action = OFF;
@@ -297,6 +316,7 @@ int supervise(void)
 			/* Reap and restart any stopped children on failure. */
 			memset(children, 0, sizeof(children));
 			bound = false;
+			toggle = false;
 			continue;
 		}
 		for (i = 0; i < NSERVICES; i++) {
@@ -308,7 +328,11 @@ int supervise(void)
 				continue;
 			if (i == SSH && (access(AUTH, R_OK) || access(RUN "net", R_OK)))
 				continue;
+			if (i == SCREEN && !toggle)
+				continue;
 			children[i] = start(i);
+			if (i == SCREEN && children[i])
+				toggle = false;
 			retry[i] = now + 1000000;
 		}
 		poll(&pfd, 1, 500);

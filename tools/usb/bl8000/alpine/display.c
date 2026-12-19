@@ -59,6 +59,20 @@ static int get_level(void)
 	return ret ? ret : parse_level(text);
 }
 
+static int get_power(void)
+{
+	char text[16];
+	int ret = attr_read(BL "bl_power", text, sizeof(text));
+
+	if (ret)
+		return ret;
+	if (!strcmp(text, "0"))
+		return FB_BLANK_UNBLANK;
+	if (!strcmp(text, "4"))
+		return FB_BLANK_POWERDOWN;
+	return -EIO;
+}
+
 static int set_level(int level)
 {
 	char text[16];
@@ -66,6 +80,9 @@ static int set_level(int level)
 
 	if (level < 0 || level > 255)
 		return -EINVAL;
+	ret = get_power();
+	if (ret != FB_BLANK_UNBLANK)
+		return ret < 0 ? ret : -EHOSTDOWN;
 	snprintf(text, sizeof(text), "%u", (unsigned int)level);
 	ret = attr_write(BL "brightness", text);
 	if (ret)
@@ -85,11 +102,71 @@ static void field(const char *label, const char *path)
 void display_info(void)
 {
 	field("display", DIAG "status");
+	field("panel", DIAG "panel");
+	field("consoles", "/sys/class/tty/console/active");
+	field("VT", "/sys/class/tty/tty0/active");
+	field("DRM", "/sys/class/drm/card0-DSI-1/status");
 	field("fb0", "/sys/class/graphics/fb0/name");
 	field("brightness", BL "brightness");
 	field("actual", BL "actual_brightness");
 	field("max", BL "max_brightness");
 	field("bl_power", BL "bl_power");
+}
+
+/* Preserve the kernel brightness request across power transitions. A
+ * deliberately zero setting has no visible level to restore on wake.
+ */
+static int screen(const char *action)
+{
+	char text[16];
+	int actual = get_level();
+	int power = get_power();
+	bool on;
+	int target, ret;
+
+	if (actual < 0 || power < 0)
+		return actual < 0 ? actual : power;
+	if (!strcmp(action, "toggle"))
+		on = power == FB_BLANK_POWERDOWN || !actual;
+	else if (!strcmp(action, "off"))
+		on = false;
+	else if (!strcmp(action, "on"))
+		on = true;
+	else
+		return -EINVAL;
+	ret = attr_read(BL "brightness", text, sizeof(text));
+	if (ret)
+		return ret;
+	target = parse_level(text);
+	if (target < 0)
+		return target;
+	/* 4.19 rolls bl_power back on error, without restoring PWM.
+	 * Rewriting the brightness triggers update_status even if the
+	 * requested power state already matches.
+	 */
+	if ((on && !target) ||
+	    (on && power == FB_BLANK_UNBLANK && actual != target) ||
+	    (!on && power == FB_BLANK_POWERDOWN && actual)) {
+		if (on && !target)
+			target = 96;
+		snprintf(text, sizeof(text), "%u", (unsigned int)target);
+		ret = attr_write(BL "brightness", text);
+		if (ret)
+			return ret;
+	}
+	ret = attr_write(BL "bl_power", on ? "0" : "4");
+	if (ret)
+		return ret;
+	power = get_power();
+	actual = get_level();
+	if (actual < 0 || power < 0)
+		return actual < 0 ? actual : power;
+	if (power != (on ? FB_BLANK_UNBLANK : FB_BLANK_POWERDOWN) ||
+	    actual != (on ? target : 0))
+		return -EIO;
+	printf("BL8000 screen request %s, PWM %d/255\n", on ? "on" : "off", actual);
+	field("panel", DIAG "panel");
+	return 0;
 }
 
 /* Write only a validated BL8000 shadow. Never map a physical address. */
@@ -155,7 +232,7 @@ int display_cmd(int argc, char **argv)
 {
 	int lock, ret;
 
-	if (!strcmp(argv[1], "display") && argc == 2) {
+	if ((!strcmp(argv[1], "display") || !strcmp(argv[1], "screen")) && argc == 2) {
 		display_info();
 		return 0;
 	}
@@ -171,6 +248,14 @@ int display_cmd(int argc, char **argv)
 		fputs("Use phone help on the local ACM console.\n", stderr);
 		return 2;
 	}
+	if (!strcmp(argv[1], "kms")) {
+		if (argc == 3 && strcmp(argv[2], "bars"))
+			return 2;
+		ret = kms_cmd(argc == 3);
+		if (ret)
+			goto error;
+		return 0;
+	}
 	lock = open(RUN "display.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (lock < 0 || flock(lock, LOCK_EX)) {
 		perror("display lock");
@@ -178,7 +263,9 @@ int display_cmd(int argc, char **argv)
 			close(lock);
 		return 1;
 	}
-	if (!strcmp(argv[1], "pattern")) {
+	if (!strcmp(argv[1], "screen") && argc == 3) {
+		ret = screen(argv[2]);
+	} else if (!strcmp(argv[1], "pattern")) {
 		ret = draw_pattern(argc == 3 ? argv[2] : "bars");
 	} else if (!strcmp(argv[1], "brightness") && argc == 3) {
 		int level = parse_level(argv[2]);

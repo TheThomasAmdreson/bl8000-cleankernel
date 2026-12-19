@@ -14,6 +14,7 @@ import tempfile
 import unittest
 import zlib
 
+import check_image
 import pack
 
 
@@ -34,6 +35,18 @@ KEY = b"ssh-ed25519 " + base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + by
 
 
 class Checks(unittest.TestCase):
+    def test_display_profile(self):
+        config = "".join(f"CONFIG_{n}=y\n" for n in check_image.REQUIRED).encode()
+        check_image.check_profile(config)
+        for n in ("BL8000_DSI_BLANK", "DRM_BL8000_LK", "VT_CONSOLE", "FB_BL8000_LK",
+                  "FRAMEBUFFER_CONSOLE", "BACKLIGHT_BL8000", "FONT_SUN12x22",
+                  "USB_CONFIGFS_ACM", "USB_CONFIGFS_NCM", "MEDIATEK_WATCHDOG"):
+            with self.subTest(required=n), self.assertRaisesRegex(ValueError, n):
+                check_image.check_profile(config.replace(f"CONFIG_{n}=y".encode(), b""))
+        for n in ("DRM_MEDIATEK", "DRM_FBDEV_EMULATION", "FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER"):
+            with self.subTest(excluded=n), self.assertRaisesRegex(ValueError, n):
+                check_image.check_profile(config + f"CONFIG_{n}=y\n".encode())
+
     def test_arm64_gzip(self):
         image = bytes(56) + b"ARM\x64" + bytes(4)
         zipped = pack.kernel_gzip(image)
@@ -128,8 +141,13 @@ class PinnedArchive(unittest.TestCase):
                     new, zipped, archive, tree = pack.split_boot(image)
                     self.assertEqual(dtb, tree)
                     self.assertEqual(gzip.decompress(zipped), kernel)
-                    for a, b in ((0, 8), (12, 16), (20, 576), (596, 2048)):
+                    for a, b in ((0, 8), (12, 16), (20, 64), (596, 2048)):
                         self.assertEqual(header[a:b], new[a:b])
+                    self.assertEqual(new[64:576].rstrip(b"\0"),
+                                     header[64:576].rstrip(b"\0") +
+                                     b" console=tty0 consoleblank=0 fbcon=font:SUN12x22")
+                    self.assertEqual(new[64:576].rstrip(b"\0"), check_image.CMDLINE)
+                    self.assertEqual(new[0x52:0x54], b"64")
                     self.assertEqual(new[576:596], hashlib.sha1(
                         b"".join(s + len(s).to_bytes(4, "little")
                                  for s in (zipped, archive, b"", b"", dtb)),

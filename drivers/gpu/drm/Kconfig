@@ -322,6 +322,20 @@ source "drivers/gpu/drm/hisilicon/Kconfig"
 
 source "drivers/gpu/drm/mediatek/Kconfig"
 
+config DRM_BL8000_LK
+	bool "Blackview BL8000 fixed-mode KMS on the LK display"
+	depends on DRM=y && MMU && ARM64 && MACH_MT6877 && OF_RESERVED_MEM
+	depends on COMMON_CLK_MT6877_DISPSYS && DRM_MEDIATEK=n
+	# MACH_MT6877 and COMMON_CLK_MT6877 already select MFD_SYSCON.
+	select FB
+	select FB_BL8000_LK
+	select DRM_KMS_HELPER
+	help
+	  Expose one KMS primary plane over an already running BL8000 main
+	  display. CPU copies of private XRGB8888 GEM buffers use the same
+	  scanout owner as the existing fbdev console. This driver does not
+	  register a second fbdev, start DSI from reset or import DMA-BUFs.
+
 source "drivers/gpu/drm/zte/Kconfig"
 
 source "drivers/gpu/drm/mxsfb/Kconfig"

@@ -8,6 +8,7 @@
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/delay.h>
 #include <linux/fb.h>
 #include <linux/io.h>
 #include <linux/mfd/syscon.h>
@@ -37,6 +38,7 @@ struct bl8000_pwm {
 	struct clk *parent;
 	unsigned long rate;
 	u32 divider;
+	bool blanked;
 };
 
 /* The DT also describes other LED interfaces with the same label. */
@@ -176,17 +178,13 @@ static int bl8000_get_brightness(struct backlight_device *bd)
 	return level;
 }
 
-static int bl8000_update_status(struct backlight_device *bd)
+static int bl8000_pwm_set(struct bl8000_pwm *bl, unsigned int level)
 {
-	struct bl8000_pwm *bl = bl_get_data(bd);
-	unsigned int level = bd->props.brightness;
 	u32 en, con1, commit, width;
 	int ret;
 
 	if (level > BL_MAX)
 		return -EINVAL;
-	if (bd->props.power != FB_BLANK_UNBLANK)
-		level = 0;
 	ret = bl8000_read_pwm(bl, &en, &con1);
 	if (ret)
 		return ret;
@@ -212,6 +210,61 @@ static int bl8000_update_status(struct backlight_device *bd)
 	    FIELD_GET(DISP_PWM_HIGH, con1) != width)
 		return -EIO;
 	return 0;
+}
+
+static int bl8000_fade(struct bl8000_pwm *bl, int from, int to)
+{
+	int i, steps = min(16, abs(to - from));
+	int ret;
+
+	if (!steps)
+		return bl8000_pwm_set(bl, to);
+	for (i = 1; i <= steps; i++) {
+		ret = bl8000_pwm_set(bl, from + (to - from) * i / steps);
+		if (ret)
+			return ret;
+		if (i != steps)
+			usleep_range(10000, 11500);
+	}
+	return 0;
+}
+
+/* The backlight core holds update_lock for this entire transaction.
+ * A failed transfer must never be followed by an automatic relight.
+ */
+static int bl8000_update_status(struct backlight_device *bd)
+{
+	struct bl8000_pwm *bl = bl_get_data(bd);
+	int level = bd->props.brightness;
+	int actual, ret;
+
+	if (level < 0 || level > (int)BL_MAX)
+		return -EINVAL;
+	actual = bl8000_level(bl);
+	if (actual < 0)
+		return actual;
+	if (bd->props.power != FB_BLANK_UNBLANK) {
+		ret = bl8000_fade(bl, actual, 0);
+		if (ret)
+			return ret;
+		ret = bl8000_dsi_screen(false);
+		if (!ret)
+			bl->blanked = true;
+		return ret;
+	}
+	if (bl->blanked || (!actual && level)) {
+		if (actual)
+			return -EIO;
+		ret = bl8000_dsi_screen(true);
+		if (ret)
+			return ret;
+		bl->blanked = false;
+		ret = bl8000_fade(bl, 0, level);
+		if (ret)
+			bl8000_pwm_set(bl, 0);
+		return ret;
+	}
+	return bl8000_pwm_set(bl, level);
 }
 
 /* fbcon's automatic unblank must not undo an explicit screen-off. */

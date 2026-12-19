@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * BL8000: fixed-mode KMS presentation over the live LK display path.
+ * Only private, CPU-backed GEM objects are mappable. The fbdev owner keeps
+ * the framebuffer console shadow separate from the physical scanout area.
+ */
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/vmalloc.h>
+#include <linux/soc/mediatek/bl8000-display.h>
+
+#include <drm/drmP.h>
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_crtc_helper.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_simple_kms_helper.h>
+
+#define BL_KMS_WIDTH	1080U
+#define BL_KMS_HEIGHT	2460U
+#define BL_KMS_PITCH	(BL_KMS_WIDTH * 4U)
+#define BL_KMS_SIZE	PAGE_ALIGN(BL_KMS_PITCH * BL_KMS_HEIGHT)
+
+struct bl8000_kms {
+	struct drm_simple_display_pipe pipe;
+	struct drm_connector connector;
+	struct drm_display_mode mode;
+	/* Serialize front-buffer changes, DIRTYFB and restoration of fbdev. */
+	struct mutex lock;
+	struct drm_framebuffer *front;
+};
+
+struct bl8000_buffer {
+	struct drm_gem_object gem;
+	void *pixels;
+};
+
+/* Built-in only, with the same lifetime as the sole physical fbdev. */
+static DEFINE_MUTEX(bl_register_lock);
+static struct drm_device *bl_device;
+
+static void bl_buffer_free(struct drm_gem_object *obj)
+{
+	struct bl8000_buffer *buf;
+
+	buf = container_of(obj, struct bl8000_buffer, gem);
+	drm_gem_object_release(obj);
+	vfree(buf->pixels);
+	kfree(buf);
+}
+
+/* No contiguous allocation or DMA address is needed for a CPU copy. */
+static int bl_dumb_create(struct drm_file *file, struct drm_device *dev,
+			  struct drm_mode_create_dumb *args)
+{
+	struct bl8000_buffer *buf;
+	int ret;
+
+	if (args->flags || args->bpp != 32 || args->width != BL_KMS_WIDTH ||
+	    args->height != BL_KMS_HEIGHT)
+		return -EINVAL;
+
+	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	buf->pixels = vmalloc_user(BL_KMS_SIZE);
+	if (!buf->pixels) {
+		kfree(buf);
+		return -ENOMEM;
+	}
+	drm_gem_private_object_init(dev, &buf->gem, BL_KMS_SIZE);
+	args->pitch = BL_KMS_PITCH;
+	args->size = BL_KMS_SIZE;
+	ret = drm_gem_handle_create(file, &buf->gem, &args->handle);
+	drm_gem_object_put_unlocked(&buf->gem);
+	return ret;
+}
+
+static const struct vm_operations_struct bl_vm_ops = {
+	.open = drm_gem_vm_open,
+	.close = drm_gem_vm_close,
+};
+
+static int bl_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct drm_gem_object *obj;
+	struct bl8000_buffer *buf;
+	int ret;
+
+	if (!(vma->vm_flags & VM_SHARED) || (vma->vm_flags & VM_EXEC))
+		return -EINVAL;
+	/* Exact fake offset, size and file access are checked by GEM. */
+	ret = drm_gem_mmap(file, vma);
+	if (ret)
+		return ret;
+	obj = vma->vm_private_data;
+	if (obj->import_attach || obj->size != BL_KMS_SIZE) {
+		ret = -EINVAL;
+		goto close;
+	}
+
+	buf = container_of(obj, struct bl8000_buffer, gem);
+	/* These are ordinary cached pages, never device PFNs or DMA memory. */
+	vma->vm_flags &= ~(VM_IO | VM_PFNMAP | VM_MAYEXEC);
+	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
+	vma->vm_pgoff = 0;
+	ret = remap_vmalloc_range(vma, buf->pixels, 0);
+	if (!ret)
+		return 0;
+close:
+	drm_gem_vm_close(vma);
+	return ret;
+}
+
+static const struct file_operations bl_fops = {
+	.owner = THIS_MODULE,
+	.open = drm_open,
+	.release = drm_release,
+	.unlocked_ioctl = drm_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = drm_compat_ioctl,
+#endif
+	.poll = drm_poll,
+	.read = drm_read,
+	.llseek = noop_llseek,
+	.mmap = bl_mmap,
+};
+
+static int bl_present(struct drm_framebuffer *fb)
+{
+	struct drm_gem_object *obj = drm_gem_fb_get_obj(fb, 0);
+	struct bl8000_buffer *buf;
+
+	if (!obj || obj->import_attach || obj->size != BL_KMS_SIZE)
+		return -EINVAL;
+	buf = container_of(obj, struct bl8000_buffer, gem);
+	return bl8000_display_present(buf->pixels, obj->size, fb->pitches[0]);
+}
+
+/* The 4.19 DIRTYFB ioctl checks DRM_MASTER and pins fb for this callback. */
+static int bl_dirty(struct drm_framebuffer *fb, struct drm_file *file,
+		    unsigned int flags, unsigned int color,
+		    struct drm_clip_rect *clips, unsigned int num_clips)
+{
+	struct bl8000_kms *kms = fb->dev->dev_private;
+	int ret = 0;
+
+	mutex_lock(&kms->lock);
+	if (kms->front == fb) {
+		ret = bl_present(fb);
+		if (ret) {
+			kms->front = NULL;
+			bl8000_display_restore();
+		}
+	}
+	mutex_unlock(&kms->lock);
+	if (ret)
+		drm_framebuffer_put(fb);
+	return ret;
+}
+
+static const struct drm_framebuffer_funcs bl_fb_funcs = {
+	.destroy = drm_gem_fb_destroy,
+	.create_handle = drm_gem_fb_create_handle,
+	.dirty = bl_dirty,
+};
+
+static struct drm_framebuffer *
+bl_fb_create(struct drm_device *dev, struct drm_file *file,
+	     const struct drm_mode_fb_cmd2 *cmd)
+{
+	/* Bound dimensions before the helper's 32-bit minimum-size check. */
+	if (cmd->width != BL_KMS_WIDTH || cmd->height != BL_KMS_HEIGHT ||
+	    cmd->pixel_format != DRM_FORMAT_XRGB8888 ||
+	    (cmd->flags & ~DRM_MODE_FB_MODIFIERS) ||
+	    cmd->modifier[0] != DRM_FORMAT_MOD_LINEAR || cmd->offsets[0] ||
+	    cmd->pitches[0] != BL_KMS_PITCH)
+		return ERR_PTR(-EINVAL);
+
+	return drm_gem_fb_create_with_funcs(dev, file, cmd, &bl_fb_funcs);
+}
+
+static enum drm_mode_status
+bl_mode_valid(struct drm_crtc *crtc, const struct drm_display_mode *mode)
+{
+	struct bl8000_kms *kms = crtc->dev->dev_private;
+
+	/* drm_mode_equal alone compares clocks rounded to picoseconds. */
+	if (mode->clock != kms->mode.clock || !drm_mode_equal(mode, &kms->mode))
+		return MODE_BAD;
+	return MODE_OK;
+}
+
+static int bl_plane_check(const struct drm_plane_state *plane)
+{
+	if (plane->src_x || plane->src_y || plane->crtc_x || plane->crtc_y ||
+	    plane->src_w != (BL_KMS_WIDTH << 16) ||
+	    plane->src_h != (BL_KMS_HEIGHT << 16) ||
+	    plane->crtc_w != BL_KMS_WIDTH || plane->crtc_h != BL_KMS_HEIGHT)
+		return -EINVAL;
+	return 0;
+}
+
+/* The caller holds no fbdev locks. Do not blank, unprepare or reset DSI. */
+static void bl_restore(struct bl8000_kms *kms)
+{
+	struct drm_framebuffer *old;
+
+	mutex_lock(&kms->lock);
+	old = kms->front;
+	kms->front = NULL;
+	if (old)
+		bl8000_display_restore();
+	mutex_unlock(&kms->lock);
+	if (old)
+		drm_framebuffer_put(old);
+}
+
+static void bl_disable(struct drm_simple_display_pipe *pipe)
+{
+	/* A modeset that keeps the CRTC active is followed by a new update. */
+	if (!pipe->crtc.state->active)
+		bl_restore(pipe->crtc.dev->dev_private);
+}
+
+static void bl_update(struct drm_simple_display_pipe *pipe,
+		      struct drm_plane_state *old_state)
+{
+	struct bl8000_kms *kms = pipe->crtc.dev->dev_private;
+	struct drm_framebuffer *fb = pipe->plane.state->fb;
+	struct drm_framebuffer *old;
+	int ret;
+
+	if (!pipe->crtc.state->active || !fb)
+		return;
+
+	mutex_lock(&kms->lock);
+	old = kms->front;
+	ret = bl_present(fb);
+	if (!ret) {
+		drm_framebuffer_get(fb);
+		kms->front = fb;
+	} else {
+		/* Do not leave an old handle eligible for later DIRTYFB. */
+		kms->front = NULL;
+		bl8000_display_restore();
+	}
+	mutex_unlock(&kms->lock);
+	if (old)
+		drm_framebuffer_put(old);
+	if (ret)
+		pr_err_ratelimited("bl8000-kms: present failed: %d\n", ret);
+}
+
+static const struct drm_simple_display_pipe_funcs bl_pipe_funcs = {
+	.mode_valid = bl_mode_valid,
+	.update = bl_update,
+	.disable = bl_disable,
+	.prepare_fb = drm_gem_fb_simple_display_pipe_prepare_fb,
+};
+
+static int bl_atomic_check(struct drm_device *dev,
+			   struct drm_atomic_state *state)
+{
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *cs;
+	struct drm_plane *plane;
+	struct drm_plane_state *ps;
+	int i, ret;
+
+	ret = drm_atomic_helper_check(dev, state);
+	if (ret)
+		return ret;
+
+	/* Simple KMS skips its plane check when the plane is off screen. */
+	for_each_new_plane_in_state(state, plane, ps, i)
+		if (ps->fb && bl_plane_check(ps))
+			return -EINVAL;
+
+	for_each_new_crtc_in_state(state, crtc, cs, i) {
+		/* Even a clock change lost in mode_equal() is unsupported. */
+		if (cs->enable && bl_mode_valid(crtc, &cs->mode) != MODE_OK)
+			return -EINVAL;
+		/* commit_tail delivers events after updates, without an IRQ. */
+		cs->no_vblank = true;
+	}
+	return 0;
+}
+
+static const struct drm_mode_config_funcs bl_mode_funcs = {
+	.fb_create = bl_fb_create,
+	.atomic_check = bl_atomic_check,
+	.atomic_commit = drm_atomic_helper_commit,
+};
+
+static int bl_get_modes(struct drm_connector *connector)
+{
+	struct bl8000_kms *kms = connector->dev->dev_private;
+	struct drm_display_mode *mode;
+
+	mode = drm_mode_duplicate(connector->dev, &kms->mode);
+	if (!mode)
+		return 0;
+	drm_mode_probed_add(connector, mode);
+	return 1;
+}
+
+static enum drm_connector_status
+bl_detect(struct drm_connector *connector, bool force)
+{
+	return connector_status_connected;
+}
+
+static const struct drm_connector_helper_funcs bl_connector_helpers = {
+	.get_modes = bl_get_modes,
+};
+
+static const struct drm_connector_funcs bl_connector_funcs = {
+	.reset = drm_atomic_helper_connector_reset,
+	.detect = bl_detect,
+	.fill_modes = drm_helper_probe_single_connector_modes,
+	.destroy = drm_connector_cleanup,
+	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+};
+
+static void bl_lastclose(struct drm_device *dev)
+{
+	/*
+	 * Atomic shutdown detaches connectors and planes and drops their
+	 * framebuffers. The physical display stays on.
+	 */
+	drm_atomic_helper_shutdown(dev);
+	bl_restore(dev->dev_private);
+}
+
+static struct drm_driver bl_driver = {
+	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
+	.fops = &bl_fops,
+	.lastclose = bl_lastclose,
+	.gem_free_object_unlocked = bl_buffer_free,
+	.gem_vm_ops = &bl_vm_ops,
+	.dumb_create = bl_dumb_create,
+	.dumb_map_offset = drm_gem_dumb_map_offset,
+	.dumb_destroy = drm_gem_dumb_destroy,
+	.name = "bl8000-lk",
+	.desc = "BL8000 fixed-mode LCD",
+	.date = "20261218",
+	.major = 0,
+	.minor = 4,
+};
+
+static int bl_register(struct device *parent)
+{
+	static const u32 formats[] = { DRM_FORMAT_XRGB8888 };
+	static const u64 modifiers[] = {
+		DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID,
+	};
+	struct bl8000_kms *kms;
+	struct drm_device *dev;
+	int ret;
+
+	if (!parent)
+		return -ENODEV;
+	kms = kzalloc(sizeof(*kms), GFP_KERNEL);
+	if (!kms)
+		return -ENOMEM;
+	ret = bl8000_display_mode(&kms->mode);
+	if (ret)
+		goto free;
+	if (kms->mode.hdisplay != BL_KMS_WIDTH ||
+	    kms->mode.vdisplay != BL_KMS_HEIGHT || kms->mode.clock <= 0) {
+		ret = -EINVAL;
+		goto free;
+	}
+	kms->mode.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+	drm_mode_set_name(&kms->mode);
+	mutex_init(&kms->lock);
+
+	dev = drm_dev_alloc(&bl_driver, parent);
+	if (IS_ERR(dev)) {
+		ret = PTR_ERR(dev);
+		goto free;
+	}
+	dev->dev_private = kms;
+	drm_mode_config_init(dev);
+	dev->mode_config.funcs = &bl_mode_funcs;
+	dev->mode_config.min_width = BL_KMS_WIDTH;
+	dev->mode_config.max_width = BL_KMS_WIDTH;
+	dev->mode_config.min_height = BL_KMS_HEIGHT;
+	dev->mode_config.max_height = BL_KMS_HEIGHT;
+	dev->mode_config.preferred_depth = 24;
+	dev->mode_config.allow_fb_modifiers = true;
+	drm_connector_helper_add(&kms->connector, &bl_connector_helpers);
+	ret = drm_connector_init(dev, &kms->connector, &bl_connector_funcs,
+				 DRM_MODE_CONNECTOR_DSI);
+	if (ret)
+		goto cleanup;
+	kms->connector.status = connector_status_connected;
+	kms->connector.display_info.width_mm = kms->mode.width_mm;
+	kms->connector.display_info.height_mm = kms->mode.height_mm;
+	ret = drm_simple_display_pipe_init(dev, &kms->pipe, &bl_pipe_funcs,
+					   formats, ARRAY_SIZE(formats),
+					   modifiers, &kms->connector);
+	if (ret)
+		goto cleanup;
+	drm_mode_config_reset(dev);
+	if (!kms->pipe.crtc.state || !kms->pipe.plane.state ||
+	    !kms->connector.state) {
+		ret = -ENOMEM;
+		goto cleanup;
+	}
+	ret = drm_dev_register(dev, 0);
+	if (!ret) {
+		bl_device = dev;
+		return 0;
+	}
+cleanup:
+	drm_mode_config_cleanup(dev);
+	drm_dev_put(dev);
+free:
+	kfree(kms);
+	return ret;
+}
+
+int bl8000_kms_register(struct device *parent)
+{
+	int ret;
+
+	mutex_lock(&bl_register_lock);
+	ret = bl_device ? -EALREADY : bl_register(parent);
+	mutex_unlock(&bl_register_lock);
+	return ret;
+}

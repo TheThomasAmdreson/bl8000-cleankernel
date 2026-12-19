@@ -4,12 +4,13 @@ TARGET_CC ?= aarch64-linux-gnu-gcc
 HOSTCC ?= cc
 OUT ?= out
 WARN := -Wall -Wextra -Wformat=2 -Werror
-SOURCES := phone.c keys.c supervise.c display.c
+SOURCES := phone.c keys.c supervise.c display.c kms.c
+DRM_HEADERS := $(addprefix ../../../../include/uapi/drm/,drm.h drm_mode.h drm_fourcc.h)
 
 .PHONY: all check
 all: $(OUT)/phone
 
-$(OUT)/phone: $(SOURCES) phone.h press.h pixels.h Makefile
+$(OUT)/phone: $(SOURCES) $(DRM_HEADERS) phone.h press.h pixels.h Makefile
 	mkdir -p "$(OUT)"
 	$(TARGET_CC) -std=gnu11 -Os $(WARN) $(CFLAGS) -static -s $(SOURCES) $(LDFLAGS) -o "$@"
 
@@ -24,6 +25,8 @@ check: $(OUT)/press-test
 	python3 -B tests/test_host.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_keypad.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_display.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_panel.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_kms.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_scp.py
 	python3 -B test_pack.py -v
 
