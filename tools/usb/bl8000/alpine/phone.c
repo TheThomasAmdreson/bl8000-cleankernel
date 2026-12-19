@@ -41,7 +41,7 @@ int status(void)
 	size_t i;
 
 	if (!uname(&uts))
-		printf("BL8000 Alpine 0.4.1.1   %s %s\n", uts.release, uts.machine);
+		printf("BL8000 Alpine 0.4.2   %s %s\n", uts.release, uts.machine);
 	show("Alpine", "/etc/alpine-release");
 	show("uptime", "/proc/uptime");
 	display_info();
