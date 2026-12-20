@@ -43,6 +43,17 @@ wired = [report.sample(row(120, 'cabled', 21, 0, role='device', irq_usb=10, rx=8
 assert '78 прерываний' in '\n'.join(report.describe(wired))
 wired[-1].changes += 2
 assert '78 прерываний' not in '\n'.join(report.describe(wired))
+edge = [report.sample(row(151, 'settle', 30, 350, detect=1, handoff='wait', remain_ms=8000)),
+        report.sample(row(152, 'settle', 30, 350, role='device', udc='configured',
+                          detect=1, handoff='stable', remain_ms=7000)),
+        report.sample(row(154, 'cabled', 30, 0, role='device', handoff='ready', detect=1))]
+text = '\n'.join(report.describe(edge))
+assert 'неожиданный' not in text and 'USB стабилен' in text and 'configured на 152.000' in text
+assert 'конец отсутствует' in '\n'.join(report.describe(edge[:2]))
+edge[1].remain = 8001
+edge[2].handoff = 'PRIVATE'
+text = '\n'.join(report.describe(edge))
+assert 'неожиданный' in text and 'PRIVATE' not in text
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp)/"history.txt"
     path.write_text('androidboot.serialno=PRIVATE\n' + '\r\n'.join(rows))

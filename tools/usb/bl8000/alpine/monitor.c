@@ -41,6 +41,7 @@
 struct reading {
 	struct source_state source;
 	char role[12];
+	char udc[48];
 	unsigned int transitions;
 };
 
@@ -51,6 +52,7 @@ struct history {
 
 struct observer {
 	struct idle_trial trial;
+	struct attach_window window;
 	int request_fd;
 	int issue_error;
 	unsigned int trial_transitions;
@@ -67,6 +69,11 @@ struct observer {
 
 static const char * const phases[] = {
 	"unavailable", "cabled", "observe", "guard", "armed", "first", "open", "last",
+	"settle",
+};
+
+static const char * const handoff[] = {
+	"none", "wait", "stable", "ready", "expired", "cancel",
 };
 
 static int64_t uptime_ms(void)
@@ -275,28 +282,50 @@ static void read_source(struct reading *scan, const char *link, const char *cabl
 {
 	struct source_state *s;
 	char tail;
-	int type;
 
 	*scan = (struct reading){ .role = "-", .source = {
 		.phys = -1, .clocks = -1, .error = -1, .attach = -1,
-		.online = -1, .detected = -1, .source = -1,
+		.online = -1, .detected = -1, .source = -1, .type = -1,
 	}};
 	s = &scan->source;
 	if (sscanf(link, "role=%11[a-z] phys=%d clocks=%d transitions=%u error=%d %c",
 		   scan->role, &s->phys, &s->clocks, &scan->transitions, &s->error, &tail) != 5)
 		return;
 	s->none = !strcmp(scan->role, "none");
-	if (!scan->transitions || (!s->none && strcmp(scan->role, "device") &&
+	s->device = !strcmp(scan->role, "device");
+	if (!scan->transitions || (!s->none && !s->device &&
 				   strcmp(scan->role, "host")))
 		return;
 	if (sscanf(cable, "attach=%d online=%d detected=%d type=%d %c",
-		   &s->attach, &s->online, &s->detected, &type, &tail) != 4)
+		   &s->attach, &s->online, &s->detected, &s->type, &tail) != 4)
 		return;
 	s->source = number(PSY "charger/online");
-	if (s->detected < 0 || s->source < 0 || s->error || type < 0 ||
-	    (s->none && type != 0 && !s->online))
+	if ((unsigned)s->detected > 1 || (unsigned)s->source > 1 ||
+	    (unsigned)s->phys > 1 || (unsigned)s->clocks > 1 ||
+	    (unsigned)s->attach > 1 || (unsigned)s->online > 1 ||
+	    (unsigned)s->type > 4 || s->error ||
+	    (s->none && s->type != 0 && !s->online))
 		return;
 	s->valid = true;
+}
+
+static bool read_udc(struct reading *scan)
+{
+	static const char * const states[] = {
+		"not-attached", "attached", "powered", "reconnecting",
+		"unauthenticated", "default", "addressed", "configured", "suspended",
+	};
+
+	if (read_line(UDC "state", scan->udc, sizeof(scan->udc)))
+		return false;
+	for (size_t i = 0; scan->udc[i]; i++)
+		if (scan->udc[i] == ' ')
+			scan->udc[i] = '-';
+	for (size_t i = 0; i < sizeof(states) / sizeof(*states); i++)
+		if (!strcmp(scan->udc, states[i]))
+			return true;
+	strcpy(scan->udc, "-");
+	return false;
 }
 
 static bool latency_layout(void)
@@ -541,7 +570,7 @@ static void record_sample(int fd, unsigned int seq, int64_t ms,
 	unsigned long long c[4] = {0}, time3 = 0;
 	struct activity a = {-1, -1, -1, -1, -1, -1};
 	unsigned int mask = idle_counts(c, &time3);
-	char raw[1024], udc[48], speed[48], soc[32], line[RECORD_SIZE] = {0};
+	char raw[1024], speed[48], soc[32], line[RECORD_SIZE] = {0};
 	char sodi[24], infra[24], golden[24], irq[48], rate[16], level[16], low[32];
 	char stream[48], ovl[48], hrt[16], srt[16], xfer[16];
 	unsigned int slot = seq < EARLY ? seq : EARLY + (seq - EARLY) % RING;
@@ -562,11 +591,7 @@ static void record_sample(int fd, unsigned int seq, int64_t ms,
 	token(raw, "level", level, sizeof(level));
 	token(raw, "srt100", srt, sizeof(srt));
 	token(raw, "hrt30", hrt, sizeof(hrt));
-	read_line(UDC "state", udc, sizeof(udc));
 	read_line(UDC "current_speed", speed, sizeof(speed));
-	for (size_t i = 0; udc[i]; i++)
-		if (udc[i] == ' ')
-			udc[i] = '-';
 	temperature_text(soc, sizeof(soc), "mtktscpu");
 	if (!strcmp(r->role, "device"))
 		a = activity_snapshot();
@@ -578,16 +603,18 @@ static void record_sample(int fd, unsigned int seq, int64_t ms,
 		     "time3_us=%llu soc_mc=%s pwm=%d bl=%d "
 		     "dram=%s level=%s srt100=%s hrt30=%s sodi=%s infra=%s golden=%s "
 		     "rdma_ovl=%s fifo=%s added_stream=%s added_ovl=%s retired=%s "
-		     "irq_usb=%lld irq_wdt=%lld rx=%lld tx=%lld",
+		     "irq_usb=%lld irq_wdt=%lld rx=%lld tx=%lld "
+		     "type=%d handoff=%s remain_ms=%lld",
 		     (long long)ms, phases[o->phase], r->role, r->transitions, s->phys,
 		     s->clocks, s->error, s->attach, s->online, s->detected, s->source,
-		     udc, speed, o->eligible, o->layout,
+		     r->udc, speed, o->eligible, o->layout,
 		     o->request_fd < 0 ? 0 : DISPLAY_LATENCY_US, effective_latency(),
 		     o->issue_error, o->trial.mode == COMPARE ? (long long)o->last_command : 0LL,
 		     o->abort_code, o->edge, mask, c[0], c[1], c[2], c[3], time3, soc,
 		     number(LIGHT "actual_brightness"), number(LIGHT "bl_power"),
 		     rate, level, srt, hrt, sodi, infra, golden, irq, low, stream, ovl, xfer,
-		     a.usb, a.wdt, a.rx, a.tx);
+		     a.usb, a.wdt, a.rx, a.tx, s->type, handoff[o->window.event],
+		     o->phase == SETTLE ? (long long)(o->window.deadline - ms) : 0LL);
 	if (n < 0 || (size_t)n >= sizeof(line) || flock(fd, LOCK_EX | LOCK_NB))
 		return;
 	ssize_t done = pwrite(fd, line, sizeof(line), (off_t)slot * RECORD_SIZE);
@@ -657,6 +684,7 @@ int monitor_service(void)
 	struct pollfd fds[] = {{.fd = -1, .events = POLLPRI}, {.fd = -1, .events = POLLPRI}};
 	char link[160] = "", cable[160] = "", idle[1024] = "";
 	char prev_link[160] = "", prev_cable[160] = "";
+	char prev_udc[48] = "";
 	int64_t start = uptime_ms();
 	unsigned int seq;
 	int lock, output;
@@ -675,7 +703,7 @@ int monitor_service(void)
 		struct idle_trial preview;
 		int64_t now = uptime_ms();
 		struct reading scan;
-		bool changed, sample, command;
+		bool changed, sample, command, udc_known;
 		bool had_vote = o.request_fd >= 0;
 		int rc;
 
@@ -694,8 +722,10 @@ int monitor_service(void)
 			o.settled = now + 2500;
 		}
 		read_source(&scan, link, cable);
-		if (!no_source(&scan.source))
-			set_constraint(&o, false);
+		udc_known = read_udc(&scan);
+		if (o.phase == SETTLE && strcmp(prev_udc, scan.udc))
+			changed = true;
+		strcpy(prev_udc, scan.udc);
 		/* POLLPRI can merge a quick reconnect and detach. A changed
 		 * transition counter invalidates the disconnected comparison.
 		 */
@@ -709,8 +739,8 @@ int monitor_service(void)
 		 * stale observations. Refresh before changing the trial state.
 		 */
 		preview = o.trial;
-		if (idle_decide(&preview, &scan.source, o.layout && o.eligible,
-				now / 1000) != o.phase)
+		phase = idle_decide(&preview, &scan.source, o.layout && o.eligible, now / 1000);
+		if (phase != o.phase && !(phase == CABLED && o.phase == SETTLE))
 			sample = true;
 		if (o.settled && now >= o.settled)
 			o.settled = 0;
@@ -724,6 +754,8 @@ int monitor_service(void)
 			o.trial.finished = true;
 		}
 		phase = idle_decide(&o.trial, &scan.source, o.layout && o.eligible, now / 1000);
+		phase = attach_decide(&o.window, o.phase, phase, &scan.source, scan.transitions,
+				      had_vote, udc_known, !strcmp(scan.udc, "configured"), now);
 		if (phase == FIRST)
 			o.trial_transitions = scan.transitions;
 		if (phase != o.phase)
@@ -743,9 +775,10 @@ int monitor_service(void)
 
 		if (sample) {
 			record_sample(output, seq++, now, &o, &scan, idle);
-			o.next = next_sample(now, phase == FIRST || phase == OPEN || phase == LAST);
+			o.next = phase == SETTLE ? now + 1000 :
+				next_sample(now, phase == FIRST || phase == OPEN || phase == LAST);
 		}
-		rc = poll(fds, 2, 1000);
+		rc = poll(fds, 2, phase == SETTLE ? ATTACH_POLL_MS : 1000);
 		if (rc < 0 && errno != EINTR)
 			break;
 		if (rc > 0) {

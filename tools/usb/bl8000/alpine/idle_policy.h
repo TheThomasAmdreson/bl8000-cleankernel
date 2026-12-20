@@ -14,9 +14,20 @@
 #define COMPARE_ARM_S 180
 #define COMPARE_A_S 15
 #define COMPARE_B_S 20
+#define ATTACH_LIMIT_MS 8000
+#define ATTACH_STABLE_MS 2000
+#define ATTACH_POLL_MS 250
 
 enum idle_mode { AUTO, OBSERVE, COMPARE };
-enum trace_phase { UNAVAILABLE, CABLED, BASELINE, GUARD, ARMED, FIRST, OPEN, LAST };
+enum trace_phase { UNAVAILABLE, CABLED, BASELINE, GUARD, ARMED, FIRST, OPEN, LAST, SETTLE };
+enum attach_event { QUIET, WAIT_LINK, STABILIZING, READY, EXPIRED, CANCELLED };
+
+struct attach_window {
+	int64_t deadline, release, rearm;
+	unsigned int changes;
+	enum attach_event event;
+};
+
 struct idle_trial {
 	enum idle_mode mode;
 	int64_t issued, start;
@@ -26,7 +37,8 @@ struct idle_trial {
 struct source_state {
 	bool valid;
 	bool none;
-	int phys, clocks, error, attach, online, detected, source;
+	bool device;
+	int phys, clocks, error, attach, online, detected, source, type;
 };
 
 static inline bool no_source(const struct source_state *s)
@@ -37,7 +49,64 @@ static inline bool no_source(const struct source_state *s)
 
 static inline bool wants_guard(enum trace_phase phase)
 {
-	return phase == GUARD || phase == FIRST || phase == LAST;
+	return phase == GUARD || phase == FIRST || phase == LAST || phase == SETTLE;
+}
+
+/* Preserve an existing disconnected vote across the gap between CHRDET
+ * and a configured data link. Never open a new fd for a plugged phone.
+ * MT6360 types 1 and 2 are SDP/CDP. Types 3 and 4 are power-only.
+ * A brief cable bounce must not start another eight-second interval.
+ * All timestamps here are CLOCK_BOOTTIME in ms, unlike idle_decide().
+ */
+static inline enum trace_phase attach_decide(struct attach_window *w,
+		enum trace_phase previous, enum trace_phase base,
+		const struct source_state *s, unsigned int changes,
+		bool held, bool udc_known, bool configured, int64_t ms)
+{
+	w->event = QUIET;
+	if (w->rearm && ms >= w->rearm && previous == GUARD)
+		*w = (struct attach_window){0};
+	if (base == GUARD) {
+		w->release = 0;
+		if (!w->rearm && w->deadline)
+			w->rearm = ms + ATTACH_STABLE_MS;
+		return base;
+	}
+	w->rearm = 0;
+	if (base != CABLED || !held || (previous != GUARD && previous != SETTLE) ||
+	    !s->valid || s->error || (!s->none && !s->device) || !udc_known ||
+	    s->type < 0 || s->type > 2 || (s->none && (s->phys || s->clocks)) ||
+	    !(s->detected || s->source || s->online || s->attach || s->device)) {
+		if (previous == SETTLE)
+			w->event = CANCELLED;
+		w->release = 0;
+		return base;
+	}
+	if (!w->deadline)
+		w->deadline = ms + ATTACH_LIMIT_MS;
+	if (ms >= w->deadline) {
+		w->event = EXPIRED;
+		w->release = 0;
+		return base;
+	}
+	if (changes != w->changes)
+		w->release = 0;
+	w->changes = changes;
+	if (!(s->device && s->phys && s->clocks && s->type &&
+	      s->attach && s->online && s->detected && s->source && configured)) {
+		w->release = 0;
+		w->event = WAIT_LINK;
+	} else {
+		if (!w->release)
+			w->release = ms + ATTACH_STABLE_MS;
+		if (ms >= w->release) {
+			w->event = READY;
+			w->release = 0;
+			return base;
+		}
+		w->event = STABILIZING;
+	}
+	return SETTLE;
 }
 
 /* The optional comparison runs once. Reconnection or missing evidence
