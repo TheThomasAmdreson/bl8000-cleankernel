@@ -22,6 +22,16 @@ config TOUCHSCREEN_BL8000_ILI
 	  A local administrator must explicitly request a session. No boot
 	  transactions, rear panel probing or persistent firmware updates.
 
+config TOUCHSCREEN_BL8000_ILI_IRAM
+	bool "Experimental per-device Ilitek RAM loader"
+	depends on TOUCHSCREEN_BL8000_ILI && CRC32=y
+	help
+	  Separate laboratory build only. Requires a private generated
+	  header containing the observed panel PID and pinned factory
+	  payload. No boot-time action. A mismatched or interrupted RAM
+	  download can leave the touchscreen unusable until cold restart.
+	  Leave this off for the normal BL8000 system.
+
 config TOUCHSCREEN_PROPERTIES
 	def_tristate INPUT
 	depends on INPUT

@@ -231,6 +231,7 @@ int main(int argc, char **argv)
 	puts("phone screen [on|off|toggle] | kms [bars|flip]");
 	puts("phone storage | battery | charger");
 	puts("phone touch [identify|start|test|stop]");
+	puts("phone touch load <8-hex-pid> (manual 0.5-iram build only)");
 	puts("phone sensors [identify|accel|gyro|mag|light|proximity|pressure]");
 	puts("phone-collect (one RAM report for the lab)");
 	puts("phone heat | history | idle [auto|observe|compare]");

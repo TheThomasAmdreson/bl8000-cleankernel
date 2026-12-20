@@ -11,7 +11,7 @@ stop() { echo "phone-collect: $*" >&2; exit 1; }
 [ "$(uname -m)" = aarch64 ] || stop 'Expected AArch64.'
 version=$(uname -r)
 case "$version" in
-    4.19.191-bl8000-0.4.2|4.19.191-bl8000-0.5) ;;
+    4.19.191-bl8000-0.4.2|4.19.191-bl8000-0.5|4.19.191-bl8000-0.5-iram) ;;
     *) stop 'Expected BL8000 Alpine 0.4.2 or 0.5.' ;;
 esac
 [ -x /sbin/phone ] && [ -d /run/bl8000 ] || stop 'Incomplete Alpine environment.'
@@ -36,7 +36,7 @@ section() {
     section display
     section touch
     section storage
-    if [ "$version" = 4.19.191-bl8000-0.5 ]; then
+    if [ "$version" != 4.19.191-bl8000-0.4.2 ]; then
         section battery
         section charger
         section sensors

@@ -4,11 +4,15 @@
 import argparse
 import hashlib
 from pathlib import Path
+import sys
 import stat
 import struct
 import zlib
 
 import pack
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "scripts/bl8000"))
+import ili_profile
 
 REQUIRED = """
 ARM64 MACH_MT6877 ARM64_4K_PAGES CFI_CLANG LTO_CLANG BLK_DEV_INITRD RD_GZIP
@@ -43,10 +47,16 @@ def configuration(raw):
     return config
 
 
-def check_profile(config):
+def check_profile(config, experimental=False):
     settings = set(config.decode().splitlines())
     missing = [n for n in REQUIRED if f"CONFIG_{n}=y" not in settings]
     pack.require(not missing, f"missing built-ins: {missing}")
+    loader = "CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM"
+    pack.require((loader + "=y" in settings) == experimental and loader + "=m" not in settings,
+                 "unexpected IRAM profile")
+    if experimental:
+        pack.require('CONFIG_CRC32=y' in settings and
+                     'CONFIG_LOCALVERSION="-bl8000-0.5-iram"' in settings, "wrong IRAM configuration")
     for n in ("USB_DUMMY_HCD", "INPUT_UINPUT", "DRM_MEDIATEK", "BLK_DEV_SD", "USB_XHCI_HCD",
               "DRM_FBDEV_EMULATION", "FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER",
               "SPI_MT65XX", "SPI_SPIDEV"):
@@ -60,7 +70,16 @@ def check_cmdline(header, keep_overlay):
                  "unexpected LK parameters")
 
 
-def verify(image, mode, config=None, image_raw=None, phone=None, keep_overlay=False):
+def check_iram(raw, expected):
+    if expected is None:
+        pack.require(ili_profile.MAGIC not in raw, "unrequested IRAM data")
+    else:
+        pack.require(len(expected) == ili_profile.IMAGE_SIZE and raw.count(expected) == 1,
+                     "missing, ambiguous or incorrect factory payload/PID")
+
+
+def verify(image, mode, config=None, image_raw=None, phone=None, keep_overlay=False,
+           expected_iram=None):
     header, kernel, ramdisk, dtb = pack.split_boot(image)
     check_cmdline(header, keep_overlay)
     for offset, expected in ((12, 0x40080000), (20, 0x51100000), (32, 0x47c80000)):
@@ -71,14 +90,16 @@ def verify(image, mode, config=None, image_raw=None, phone=None, keep_overlay=Fa
     raw = pack.gunzip(kernel)
     pack.require(raw[56:60] == b"ARM\x64" and
                  struct.unpack_from("<Q", raw, 8)[0] == 0x80000, "arm64 header")
-    pack.require(b"Linux version 4.19.191-bl8000-0.5 " in raw and b"r383902)" in raw,
+    version = ili_profile.KERNEL + ("-iram" if expected_iram is not None else "")
+    pack.require(f"Linux version {version} ".encode() in raw and b"r383902)" in raw,
                  "unexpected kernel build or compiler")
+    check_iram(raw, expected_iram)
     if image_raw is not None:
         pack.require(image_raw == raw, "Image does not match the build")
     embedded = configuration(raw)
     if config is not None:
         pack.require(embedded == config, "IKCONFIG does not match the build")
-    check_profile(embedded)
+    check_profile(embedded, expected_iram is not None)
 
     nodes = pack.parse_newc(pack.gunzip(ramdisk))
     pack.require(nodes["etc/bl8000/usb"].data == (mode + "\n").encode(), "USB profile")
@@ -115,12 +136,17 @@ def main():
     parser.add_argument("--config", type=Path)
     parser.add_argument("--raw", type=Path)
     parser.add_argument("--phone", type=Path)
+    parser.add_argument("--iram-report", type=Path)
+    parser.add_argument("--iram-firmware", type=Path)
     a = parser.parse_args()
     try:
+        pack.require(bool(a.iram_report) == bool(a.iram_firmware),
+                     "supply both --iram-report and --iram-firmware")
+        expected = ili_profile.profile(a.iram_report, a.iram_firmware) if a.iram_report else None
         data = pack.read(a.image, pack.SLOT_SIZE)
         result = verify(data, a.usb, a.config and a.config.read_bytes(),
                         a.raw and a.raw.read_bytes(), a.phone and a.phone.read_bytes(),
-                        keep_overlay=a.keep_overlay)
+                        keep_overlay=a.keep_overlay, expected_iram=expected)
         print(f"OK {a.usb} ({result})  {hashlib.sha256(data).hexdigest()}  {a.image.name}")
     except (OSError, KeyError, ValueError, zlib.error, struct.error) as exc:
         parser.error(str(exc))

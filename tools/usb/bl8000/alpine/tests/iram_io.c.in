@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#define CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM 1
+#ifndef __used
+#define __used __attribute__((used))
+#endif
+#ifndef __aligned
+#define __aligned(x) __attribute__((aligned(x)))
+#endif
+#define BUILD_BUG_ON(x) _Static_assert(!(x), "bad data size")
+#define swab32(x) __builtin_bswap32(x)
+#define msleep(n) assert((n)==20)
+#define vmalloc(n) malloc(n)
+#define vfree(p) free(p)
+#include "lab-profile.h"
+static int kstrtou32(const char *v, int base, u32 *out)
+{
+    char *end;
+    unsigned long n=strtoul(v,&end,base);
+    if((*end && *end!='\n')||n>0xffffffff)return -EINVAL;
+    *out=(u32)n;
+    return 0;
+}
+static void put_unaligned_le32(u32 v,u8 *dst)
+{
+    for(unsigned i=0;i<4;i++)dst[i]=(u8)(v>>(i*8));
+}
+static u32 crc32_be(u32 v,const u8 *ptr,size_t len)
+{
+    while(len--){
+        v ^= (u32)*ptr++ << 24;
+        for(int i=0;i<8;i++)v=(v<<1) ^ ((v&0x80000000U)?0x04c11db7U:0U);
+    }
+    return v;
+}
+static int bl8000_spi1_iram_tx(struct bl8000_spi1 *,const u8 *,size_t);
+/* CODE */
+
+static const u32 expect_pid=TEST_PID;
+static u32 live_pid;
+static unsigned halts, seq, readback, verify_id, poll_calls, restores, writes;
+static unsigned blocks, dma_done, resets, last_pos, cmd, cmd_ready, dma_reset;
+static unsigned injected, injected_at;
+static u8 ic[0x23000];
+static u32 crc, destination, nbytes;
+enum { SUCCESS, DUMMY_FAIL, CORRUPT_WORD, WRONG_PID, FAILED_SAVE,
+       DEADLINE, BAD_CRC, BAD_TRAILER, BAD_FW, NO_ACK, DARK,
+       INVALID_CORE, IRQ_TIMEOUT, REPLAY };
+static const u32 addresses[]={0,0x20200,0x20000};
+static const u32 lengths[]={81920,8192,512};
+static const u32 expected[]={0x2aee7bf0,0x18b40069,0x01c8a21a};
+static const unsigned originals[]={0x10000,0x80000001,0x24000,0x80000000,1024};
+static const unsigned save_regs[]={0x72104,0x72108,0x72114,0x72118,0x7211c};
+static bool fail_now(void)
+{
+    ++transfers;
+    if(transfers==fail_at){
+        injected_at=transfers;
+        return true;
+    }
+    return false;
+}
+static int bl8000_spi1_iram_tx(struct bl8000_spi1 *b,const u8 *data,size_t len)
+{
+    assert(b==&spi&&b->claimed&&avdd&&irq_live&&ice==2&&halts==2&&readback==10);
+    assert(blocks<3&&blocks==dma_done&&!seq&&!restores&&!resets);
+    assert(data[0]==0x82&&data[1]==0x25&&len==5+lengths[blocks]);
+    u32 a=data[2]|(data[3]<<8)|(data[4]<<16);
+    assert(a==addresses[blocks] && a+len-5<=sizeof ic);
+    assert(crc32_be(~0U,data+5,len-9)==expected[blocks]);
+    assert(get_unaligned_be32(data+len-4)==expected[blocks]);
+    if(fail_now())return -EIO;
+    memcpy(ic+a,data+5,len-5);
+    destination=a;nbytes=len-5;
+    blocks++;
+    if(injected==DARK)bl8000_touch_screen(false);
+    return 0;
+}
+static int reg_write(unsigned reg,unsigned val,unsigned size)
+{
+    static const unsigned regs[]={0x72104,0x72108,0x72114,0x72118,0x7211c,0x41016,
+                                  0x41017,0x41016,0x72100,0x48006,0x72100};
+    const unsigned args[]={destination,0x80000001,0x2725c,0x80000000,nbytes-4,0,3,1,
+                           0x02000000,2,0x01000000};
+    static const unsigned sizes[]={4,4,4,4,4,1,1,1,4,1,4};
+    static const unsigned post[]={0x41014,0x72100,0x48006,0x72100};
+    static const unsigned restore_vals[]={0,0x02040000,2,0x01040000};
+    ++writes;
+    if(reg==0x51024){
+        assert(halts==1&&verify_id==1&&val==0xa55a5aa5&&size==4);
+        return 0;
+    }
+    assert(halts==2&&verify_id==2);
+    if(dma_done<3){
+        bool special=(expect_pid>>8)==0x988117 || (expect_pid>>8)==0x988118;
+        if(reg==0x40040){
+            assert(special&&size==4&&seq==0&&blocks==dma_done+1);
+            assert(val==(dma_reset%2?0U:0x800000U));
+            ++dma_reset;
+            return 0;
+        }
+        assert(dma_reset==(special?2*blocks:0));
+        assert(blocks==dma_done+1&&seq<11&&reg==regs[seq]&&val==args[seq]&&size==sizes[seq]);
+        if(++seq==11){
+            if(injected==CORRUPT_WORD)ic[destination+1]^=1;
+            crc=crc32_be(~0U,ic+destination,nbytes-4);
+        }
+    }else if(restores<5){
+        assert(reg==save_regs[restores]&&val==originals[restores]&&size==4);
+        ++restores;
+    }else if(restores<9){
+        unsigned i=restores++-5;
+        assert(reg==post[i] && val==restore_vals[i] && size==(i==2?1U:4U));
+    }else{
+        assert(reg==0x40050 && resets<2&&size==4);
+        assert(val==(resets?0xa0019878:0xa0009878));
+        if(++resets==2)ice=0;
+    }
+    return 0;
+}
+static int reg_read(unsigned reg,u8 *buf,unsigned n)
+{
+    u32 val=0;
+    if(reg==0x48006){
+        assert(n==1&&seq==11&&blocks==dma_done+1);
+        poll_calls++;
+        buf[0]=injected==DEADLINE||poll_calls%3?0:2;
+        return 0;
+    }
+    assert(n==4);
+    if(reg==0x4009c){
+        val=live_pid;
+        if(ice==2){verify_id++;if(injected==WRONG_PID)val++;}
+        else pid_reads++;
+    }else if(reg==0x51024){
+        assert(writes==1&&halts==1);
+        val=injected==DUMMY_FAIL?0x5aa5a55b:0xa55a5aa5;
+    }else if(readback<10){
+        assert(halts==2&&reg==save_regs[readback%5]);
+        val=originals[readback%5];
+        if(injected==FAILED_SAVE&&readback==7)val++;
+        readback++;
+    }else if(reg==0x4101c){
+        assert(seq==11&&blocks==dma_done+1&&poll_calls%3==0);
+        val=crc+(injected==BAD_CRC);
+    }else{
+        assert(reg==destination+nbytes-4&&seq==11&&blocks==dma_done+1);
+        val=get_unaligned_le32(ic+reg)+(injected==BAD_TRAILER);
+        seq=0;dma_done++;
+    }
+    put_unaligned_le32(val,buf);return 0;
+}
+static int bl8000_spi1_xfer(struct bl8000_spi1 *b,const u8 *tx,u8 *rx,size_t len)
+{
+    static const u8 order[]={0x21,0x24,0x20,0x29,0x37};
+    assert(b==&spi&&b->claimed&&reset_ok&&avdd);
+    if(fail_now())return -EIO;
+    memset(rx,0,len);
+    if(len==5&&tx[0]==0x82&&!memcmp(tx+2,"\x62\x10\x18",3)){
+        switch(tx[1]){
+        case 0x1f:assert(!ice);ice=1;break;
+        case 0x1b:assert(!halts);ice=0;break;
+        case 0x25:assert(irq_live&&panel.iram_used&&pid_reads>=4);
+            ++halts;ice=2;break;
+        default:assert(0);
+        }
+        return 0;
+    }
+    if(ice){
+        if(tx[0]==0x82){
+            assert(len>=5&&tx[1]==0x25);
+            last_pos=tx[2]|(tx[3]<<8)|(tx[4]<<16);
+            if(len==5)return 0;
+            assert(ice==2 && (len==6||len==9));
+            return reg_write(last_pos,len==6?tx[5]:get_unaligned_le32(tx+5),len-5);
+        }
+        assert(tx[0]==0x83);
+        return reg_read(last_pos,rx+1,len-1);
+    }
+    assert(resets==2&&restores==9&&irq_live);
+    rx[1]=injected==NO_ACK?0:0xa3;
+    if(tx[0]==0x82&&len==4&&!tx[2]){
+        assert(cmd_ready==1);return 0;
+    }
+    if(tx[0]==0x82){
+        assert(cmd_ready<5&&tx[1]==0);
+        if(len==5){
+            assert(tx[2]==2&&tx[3]==0xf6&&tx[4]==order[cmd_ready]&&cmd_ready<3);
+            assert(!cmd);cmd=0xf6;
+        }else{
+            assert(len==4&&tx[2]==1&&tx[3]==order[cmd_ready]);
+            assert(cmd==(cmd_ready<3?0xf6:0));cmd=tx[3];
+            if(injected!=IRQ_TIMEOUT)assert(ili_irq(1314,&panel)==IRQ_HANDLED);
+        }
+        return 0;
+    }
+    u8 *d=rx+3;
+    assert(tx[0]==0x83);
+    switch(cmd){
+    case 0x21:assert(len==12);memcpy(d,"\x21\x04\xa0\x04\x01",5);
+        if(injected==BAD_FW)d[2]++;
+        break;
+    case 0x24:assert(len==9);memcpy(d,"\x24\x02\0\x01\0\0",6);
+        if(injected==INVALID_CORE)d[3]++;
+        break;
+    case 0x20:assert(len==17);memcpy(d,"\x20\0\0\xff\x07\xff\x07",7);break;
+    case 0x29:assert(len==9);memcpy(d,"\x29\x04\x38\x09\x9c\0",6);break;
+    case 0x37:assert(len==5);d[0]=0x37;d[1]=0xf8;break;
+    default:assert(0);
+    }
+    cmd_ready++;response=cmd_ready-1;cmd=0;
+    return 0;
+}
+static int request(const char *s)
+{
+    int ret=command_store(NULL,NULL,s,strlen(s));
+    assert(!control_lock&&!event_lock);
+    return ret>=0?0:ret;
+}
+static void setup(void)
+{
+    assert(!panel.input&&!panel.session.bus&&!gpio_power&&!gpio_irq&&!avdd&&!posted);
+    panel=(struct ili_panel){.session.step="off",.irq_pin=-1,.avdd_pin=-1};
+    command=report=fail=ice=pid_reads=fail_at=transfers=changes=response=0;
+    halts=seq=readback=verify_id=poll_calls=restores=writes=blocks=dma_done=resets=0;
+    last_pos=cmd=cmd_ready=injected=injected_at=dma_reset=0;
+    live_pid=expect_pid;
+    bl8000_touch_screen(true);
+    assert(!request("identify"));
+    assert(panel.confirmed_pid==expect_pid&&pid_reads==2&&!avdd&&!ice);
+    transfers=0;
+}
+static void stopped(void)
+{
+    assert(!panel.running&&!panel.input&&!panel.session.bus&&!gpio_power&&!gpio_irq);
+    assert(!irq_live&&!panel.power_added&&!avdd);
+}
+int main(void)
+{
+    char load[24], match[60];
+    snprintf(load,sizeof(load),"load %08x",expect_pid);
+    snprintf(match,sizeof(match),"iram=manual bound=%08x used=1",expect_pid);
+    char text[4096];
+    int count;
+    assert(ili_bound_pid()==expect_pid && !ili_check_image(expect_pid));
+    assert(ili_check_image(0x7807a5a4)==-ENODEV);
+    assert(request(load)==-EPERM);
+    setup();
+    assert(request("load 7807a5a4")==-ENODEV&&!transfers);
+    assert(request("load 7807a5a5x")==-EINVAL&&!transfers);
+    assert(request("load 7807a5A5")==-EINVAL&&!transfers);
+    assert(request("load 007")==-EINVAL&&!transfers);
+    live_pid++;
+    assert(request(load)==-ENODEV&&!panel.iram_used&&!writes&&!halts);
+    stopped();setup();
+    assert(!request(load));
+    count=transfers;
+    assert(count>100&&panel.iram_used&&panel.running&&panel.input&&cmd_ready==5);
+    assert(halts==2&&resets==2&&restores==9&&poll_calls==9&&blocks==3);
+    assert(request(load)==-EBUSY);
+    state_show(NULL,NULL,text);
+    assert(strstr(text,match));
+    assert(!request("stop")&&request(load)==-EALREADY&&request("start")==-EALREADY);
+    stopped();
+    for(int i=DUMMY_FAIL;i<=IRQ_TIMEOUT;i++){
+        setup();
+        injected=i;
+        assert(request(load)<0&&panel.iram_used);
+        assert(request(load)==-EALREADY);
+        if(i==DEADLINE)assert(poll_calls==50);
+        if(i==DUMMY_FAIL||i==WRONG_PID||i==FAILED_SAVE)assert(!blocks);
+        if(i!=BAD_FW&&i!=INVALID_CORE&&i!=NO_ACK&&i!=IRQ_TIMEOUT)
+            assert(!resets&&!restores);
+        stopped();
+    }
+    for(int i=1;i<=count;i++){
+        setup();
+        fail_at=i;
+        assert(request(load)<0&&injected_at==(unsigned)i);
+        if(i>6)assert(transfers==i);
+        if(i<=6)assert(!halts&&!writes);
+        if(i>6&&resets!=2)assert(!panel.input);
+        stopped();
+    }
+    printf("Ilitek IRAM: three stock blocks, controller CRC, profile, cleanup, %d injected transfer errors passed.\n",count);
+}

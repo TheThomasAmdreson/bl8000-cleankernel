@@ -126,6 +126,12 @@ with tempfile.TemporaryDirectory() as tmp:
             run(target, op)
             assert path.read_text() == op
     run('touch', 'test', rc=1)
+    for pid in ('ffffffff', '00000000', 'ffff', '01234xyz', '12345678\n', '123456789'):
+        run('touch', 'load', pid, rc=2)
+    run('touch', 'load', '7807a5a5', rc=2, root_user=False)
+    assert t.read_text()=='identify'
+    assert 'running=0' in run('touch', 'load', '7807a5a5')
+    assert t.read_text()=='load 7807a5a5'
     t.unlink()
     t.symlink_to(bat)
     run('touch', 'start', rc=1)

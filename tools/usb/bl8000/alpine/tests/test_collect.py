@@ -43,7 +43,7 @@ sha256sum() { [ -f "$1" ]; }
         assert bad.returncode != 0
     assert not list(root.glob("bl8000-report.*")) and not (root / "commands").exists()
     outputs = []
-    for version in ("0.4.2", "0.5"):
+    for version in ("0.4.2", "0.5", "0.5-iram"):
         result = run(version)
         assert not result.returncode, result
         file = Path(result.stdout.split("SFTP: get ")[1].split()[0])
@@ -54,8 +54,8 @@ sha256sum() { [ -f "$1" ]; }
         assert "end missing_sections=1" in text and "result=unavailable rc=33" in text
         assert text.count("t_ms=") == 1 and "uptime_s=233.77" in text
         expected = "history heat display touch storage"
-        if version == "0.5":
+        if version != "0.4.2":
             expected += " battery charger sensors"
         assert (root / "commands").read_text().split() == expected.split()
         (root / "commands").write_text("")
-    print("Collector: 0.4.2, 0.5, fixed queries, privileges, missing sections, unique files passed.")
+    print("Collector: 0.4.2, 0.5, 0.5-iram, privileges, missing sections, unique files passed.")

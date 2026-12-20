@@ -36,6 +36,7 @@ check: $(OUT)/press-test
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_touch_report.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_touch_spi.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_ili.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_iram.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_peripherals.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_display.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_preview.py

@@ -67,7 +67,7 @@ static int ili_query(struct ili_session *s, u8 cmd, u8 *out, size_t n)
 	u8 discard[sizeof(prefix)];
 	int ret;
 
-	if (cmd == 0x24 || cmd == 0x20) {
+	if (cmd == 0x24 || cmd == 0x20 || cmd == 0x21) {
 		ret = bl8000_spi1_xfer(s->bus, prefix, discard, sizeof(prefix));
 		if (ret)
 			return ret;

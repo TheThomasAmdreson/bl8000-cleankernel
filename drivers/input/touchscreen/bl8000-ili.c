@@ -28,6 +28,8 @@ struct ili_panel {
 	struct input_dev *input;
 	int irq_pin, avdd_pin, irq;
 	bool power_added, running, fault, shutting_down;
+	bool iram_used;
+	u32 confirmed_pid;
 	unsigned int active, bad, streak, frames, rate, suppressed;
 	unsigned long window;
 	int error;
@@ -303,7 +305,19 @@ static void fault_stop(struct work_struct *work)
 	mutex_unlock(&control_lock);
 }
 
-static int ili_open(struct ili_panel *p, bool identify)
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+static bool ili_iram_ready(void)
+{
+	bool powered = false;
+
+	return READ_ONCE(visible) && !bl8000_display_ready() &&
+	       !ili_lines(bl8000_touch_gpio_map(), &powered) && powered;
+}
+
+#include "bl8000-ili-iram.h"
+#endif
+
+static int ili_open(struct ili_panel *p, bool identify, u32 load_pid)
 {
 	struct ili_session *s = &p->session;
 	struct bl8000_spi1 *bus;
@@ -341,7 +355,12 @@ static int ili_open(struct ili_panel *p, bool identify)
 		return ret;
 	if (identify)
 		return ili_identify(s);
-	ret = ili_verify_profile(s);
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+	if (load_pid)
+		ret = ili_load(s, load_pid, &p->iram_used);
+	else
+#endif
+		ret = ili_verify_profile(s);
 	if (ret)
 		return ret;
 	s->step = "input";
@@ -366,15 +385,21 @@ static ssize_t state_show(struct kobject *k, struct kobj_attribute *a,
 	struct ili_panel *p = &panel;
 	struct ili_session *s = &p->session;
 	ssize_t n;
+	u32 bound = 0;
+
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+	bound = ili_bound_pid();
+#endif
 
 	mutex_lock(&control_lock);
 	mutex_lock(&event_lock);
 	n = scnprintf(buf, PAGE_SIZE,
-		      "running=%u step=%s error=%d lit=%u avdd_added=%u pid=%08x core=%08x format=%02x ack=%02x header=%02x frames=%u rejected=%u dark=%u contacts=%u\n",
+		      "running=%u step=%s error=%d lit=%u avdd_added=%u pid=%08x core=%08x format=%02x ack=%02x header=%02x frames=%u rejected=%u dark=%u contacts=%u iram=%s bound=%08x used=%u\n",
 		      p->running, s->step, p->error, visible, p->power_added,
 		      s->pid, s->core, s->format, READ_ONCE(s->ack),
 		      READ_ONCE(s->header), p->frames, p->bad, p->suppressed,
-		      hweight32(p->active));
+		      hweight32(p->active), bound ? "manual" : "off", bound,
+		      p->iram_used);
 	mutex_unlock(&event_lock);
 	mutex_unlock(&control_lock);
 	return n;
@@ -385,29 +410,50 @@ static ssize_t command_store(struct kobject *k, struct kobj_attribute *a,
 {
 	struct ili_panel *p = &panel;
 	bool identify = sysfs_streq(buf, "identify");
+	u32 load_pid = 0;
 	int ret = 0, cleanup;
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
-	if (memchr(buf, 0, count) || (!identify && !sysfs_streq(buf, "start") &&
-				     !sysfs_streq(buf, "stop")))
+	if (memchr(buf, 0, count))
+		return -EINVAL;
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+	if (count >= 5 && !memcmp(buf, "load ", 5)) {
+		if ((count != 13 && !(count == 14 && buf[13] == '\n')) ||
+		    strspn(buf + 5, "0123456789abcdef") != 8 ||
+		    kstrtou32(buf + 5, 16, &load_pid) || !load_pid)
+			return -EINVAL;
+		if (load_pid != ili_bound_pid() || !ili_family(load_pid))
+			return -ENODEV;
+	}
+#endif
+	if (!load_pid && !identify && !sysfs_streq(buf, "start") &&
+	    !sysfs_streq(buf, "stop"))
 		return -EINVAL;
 	mutex_lock(&control_lock);
 	if (p->shutting_down) {
 		ret = -ESHUTDOWN;
 	} else if (sysfs_streq(buf, "stop")) {
+		p->confirmed_pid = 0;
 		ret = ili_close(p);
 		if (!ret)
 			p->session.step = "off";
 		p->error = ret;
 	} else if (p->session.bus || p->avdd_pin >= 0) {
 		ret = -EBUSY;
+	} else if (p->iram_used) {
+		ret = -EALREADY;
+	} else if (load_pid && p->confirmed_pid != load_pid) {
+		ret = -EPERM;
 	} else {
-		ret = ili_open(p, identify);
+		p->confirmed_pid = 0;
+		ret = ili_open(p, identify, load_pid);
 		if (ret || identify) {
 			cleanup = ili_close(p);
 			if (cleanup)
 				ret = cleanup;
+			if (identify && !ret)
+				p->confirmed_pid = p->session.pid;
 			p->error = ret;
 		}
 	}

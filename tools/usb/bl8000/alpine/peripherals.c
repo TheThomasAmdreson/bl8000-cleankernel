@@ -301,8 +301,21 @@ int peripheral_cmd(int argc, char **argv)
 {
 	const char *op = argc == 3 ? argv[2] : NULL;
 
-	if (argc < 2 || argc > 3 || geteuid())
+	if (argc < 2 || argc > 4 || geteuid())
 		return 2;
+	if (argc == 4) {
+		char cmd[14];
+		int ret;
+
+		if (strcmp(argv[1], "touch") || strcmp(argv[2], "load") ||
+		    strlen(argv[3]) != 8 || strspn(argv[3], "0123456789abcdef") != 8 ||
+		    !strcmp(argv[3], "00000000") || !strcmp(argv[3], "ffffffff"))
+			return 2;
+		memcpy(cmd, "load ", 5);
+		memcpy(cmd + 5, argv[3], 9);
+		ret = issue(TOUCH "command", cmd);
+		return show_state(TOUCH "state") || ret;
+	}
 	if (!strcmp(argv[1], "touch"))
 		return touch(op);
 	if (!strcmp(argv[1], "sensors"))
