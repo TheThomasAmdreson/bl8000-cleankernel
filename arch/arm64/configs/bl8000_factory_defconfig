@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0
-# Blackview BL8000 boot subset plus the Alpine 0.4.2 lab interfaces.
+# Blackview BL8000 boot subset plus the Alpine 0.5 lab interfaces.
 
 # ARM64 early boot and ABI
 CONFIG_EMBEDDED=y
 CONFIG_EXPERT=y
 CONFIG_ARCH_MEDIATEK=y
 CONFIG_MACH_MT6877=y
-CONFIG_LOCALVERSION="-bl8000-0.4.2"
+CONFIG_LOCALVERSION="-bl8000-0.5"
 # CONFIG_LOCALVERSION_AUTO is not set
 CONFIG_ARM64_4K_PAGES=y
 CONFIG_ARM64_VA_BITS_39=y

@@ -261,7 +261,8 @@ int heat_cmd(void)
 		return 1;
 	temperature_text(soc, sizeof(soc), "mtktscpu");
 	temperature_text(pmic, sizeof(pmic), "mtktspmic");
-	printf("SoC_mC=%s MT6359P_mC=%s (USB port and battery unmeasured)\n", soc, pmic);
+	printf("SoC_mC=%s MT6359P_mC=%s (USB port unknown. Battery via phone battery.)\n",
+	       soc, pmic);
 	show_attr("charger", BC12 "chg_state");
 	show_attr("cable", BC12 "cable_state");
 	show_attr("USB type", PSY "primary_chg/usb_type");

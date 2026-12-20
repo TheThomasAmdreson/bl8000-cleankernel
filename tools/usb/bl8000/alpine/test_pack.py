@@ -42,11 +42,13 @@ class Checks(unittest.TestCase):
                   "FRAMEBUFFER_CONSOLE", "BACKLIGHT_BL8000", "FONT_SUN12x22",
                   "USB_CONFIGFS_ACM", "USB_CONFIGFS_NCM", "MEDIATEK_WATCHDOG",
                   "MTK_PMQOS", "MT6877_HELIO_DVFSRC", "MEDIATEK_DRAMC", "CPU_IDLE",
-                  "MTK_LPM_MT6877", "MTK_LVTS_MT6877", "MT6360_PMU_CHARGER_TYPE_DETECT"):
+                  "MTK_LPM_MT6877", "MTK_LVTS_MT6877", "MT6360_PMU_CHARGER_TYPE_DETECT",
+                  "BL8000_SC8541_STATUS", "TOUCHSCREEN_BL8000_ILI",
+                  "MT6359P_BL8000_BATTERY", "BL8000_NANOHUB"):
             with self.subTest(required=n), self.assertRaisesRegex(ValueError, n):
                 check_image.check_profile(config.replace(f"CONFIG_{n}=y".encode(), b""))
         for n in ("DRM_MEDIATEK", "DRM_FBDEV_EMULATION", "FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER",
-                  "BLK_DEV_SD", "USB_XHCI_HCD"):
+                  "BLK_DEV_SD", "USB_XHCI_HCD", "SPI_MT65XX", "SPI_SPIDEV"):
             with self.subTest(excluded=n), self.assertRaisesRegex(ValueError, n):
                 check_image.check_profile(config + f"CONFIG_{n}=y\n".encode())
 

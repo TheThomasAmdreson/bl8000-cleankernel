@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Read-only, offline checks for the BL8000 0.4.2 boot profiles."""
+"""Read-only, offline checks for the BL8000 0.5 boot profiles."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -13,6 +13,8 @@ import pack
 REQUIRED = """
 ARM64 MACH_MT6877 ARM64_4K_PAGES CFI_CLANG LTO_CLANG BLK_DEV_INITRD RD_GZIP
 INPUT_EVDEV KEYBOARD_MTK KEYBOARD_GPIO MFD_MT6358 WATCHDOG_SYSFS
+INPUT_TOUCHSCREEN TOUCHSCREEN_BL8000_ILI PINCTRL_MT6877 OF_GPIO
+IIO MT6359P_BL8000_BATTERY I2C_MTK BL8000_SC8541_STATUS BL8000_NANOHUB
 MEDIATEK_WATCHDOG WATCHDOG_HANDLE_BOOT_ENABLED BL8000_WDK_STATUS
 MTK_TINYSYS_SCP_RV_SUPPORT SYSCON_REBOOT_MODE UNIX98_PTYS SIGNALFD
 USB_MTU3_MT6877 USB_CONFIGFS_ACM USB_CONFIGFS_NCM USB_CONFIGFS_ECM
@@ -46,7 +48,8 @@ def check_profile(config):
     missing = [n for n in REQUIRED if f"CONFIG_{n}=y" not in settings]
     pack.require(not missing, f"missing built-ins: {missing}")
     for n in ("USB_DUMMY_HCD", "INPUT_UINPUT", "DRM_MEDIATEK", "BLK_DEV_SD", "USB_XHCI_HCD",
-              "DRM_FBDEV_EMULATION", "FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER"):
+              "DRM_FBDEV_EMULATION", "FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER",
+              "SPI_MT65XX", "SPI_SPIDEV"):
         pack.require(not {f"CONFIG_{n}=y", f"CONFIG_{n}=m"} & settings,
                      f"unexpected driver or option: {n}")
 
@@ -68,7 +71,7 @@ def verify(image, mode, config=None, image_raw=None, phone=None, keep_overlay=Fa
     raw = pack.gunzip(kernel)
     pack.require(raw[56:60] == b"ARM\x64" and
                  struct.unpack_from("<Q", raw, 8)[0] == 0x80000, "arm64 header")
-    pack.require(b"Linux version 4.19.191-bl8000-0.4.2 " in raw and b"r383902)" in raw,
+    pack.require(b"Linux version 4.19.191-bl8000-0.5 " in raw and b"r383902)" in raw,
                  "unexpected kernel build or compiler")
     if image_raw is not None:
         pack.require(image_raw == raw, "Image does not match the build")

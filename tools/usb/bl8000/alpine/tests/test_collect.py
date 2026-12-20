@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory() as tmp:
 echo "$1" >>"$MOCK/commands"
 case "$1" in
     storage) echo unavailable >&2; exit 33 ;;
-    heat|display|touch|battery|sensors) echo sample ;;
+    heat|display|touch|battery|charger|sensors) echo sample ;;
     history) echo 't_ms=54000 phase=guard' ;;
     *) exit 18 ;;
 esac
@@ -55,7 +55,7 @@ sha256sum() { [ -f "$1" ]; }
         assert text.count("t_ms=") == 1 and "uptime_s=233.77" in text
         expected = "history heat display touch storage"
         if version == "0.5":
-            expected += " battery sensors"
+            expected += " battery charger sensors"
         assert (root / "commands").read_text().split() == expected.split()
         (root / "commands").write_text("")
     print("Collector: 0.4.2, 0.5, fixed queries, privileges, missing sections, unique files passed.")

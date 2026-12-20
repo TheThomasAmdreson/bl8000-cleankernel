@@ -38,6 +38,7 @@ section() {
     section storage
     if [ "$version" = 4.19.191-bl8000-0.5 ]; then
         section battery
+        section charger
         section sensors
     fi
     printf '\nend missing_sections=%s\n' "$failed"

@@ -41,7 +41,7 @@ int status(void)
 	size_t i;
 
 	if (!uname(&uts))
-		printf("BL8000 Alpine 0.4.2   %s %s\n", uts.release, uts.machine);
+		printf("BL8000 Alpine 0.5   %s %s\n", uts.release, uts.machine);
 	show("Alpine", "/etc/alpine-release");
 	show("uptime", "/proc/uptime");
 	display_info();
@@ -197,7 +197,10 @@ int main(int argc, char **argv)
 {
 	const char *cmd = argc == 2 ? argv[1] : "";
 
-	if (!strcmp(cmd, "touch") || !strcmp(cmd, "storage"))
+	if (argc > 1 && (!strcmp(argv[1], "touch") || !strcmp(argv[1], "battery") ||
+			 !strcmp(argv[1], "charger") || !strcmp(argv[1], "sensors")))
+		return peripheral_cmd(argc, argv);
+	if (!strcmp(cmd, "storage"))
 		return devices_cmd(cmd);
 	if (!strcmp(cmd, "heat"))
 		return heat_cmd();
@@ -226,7 +229,10 @@ int main(int argc, char **argv)
 	puts("phone status | keys | power | watchdog | authorize | hostkey");
 	puts("phone display | brightness [0..255] | pattern [bars|black|white|red|green|blue]");
 	puts("phone screen [on|off|toggle] | kms [bars|flip]");
-	puts("phone storage | touch");
+	puts("phone storage | battery | charger");
+	puts("phone touch [identify|start|test|stop]");
+	puts("phone sensors [identify|accel|gyro|mag|light|proximity|pressure]");
+	puts("phone-collect (one RAM report for the lab)");
 	puts("phone heat | history | idle [auto|observe|compare]");
 	puts("phone poweroff | reboot | fastboot");
 	return argc == 1 || !strcmp(cmd, "help") ? 0 : 2;

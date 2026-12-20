@@ -54,7 +54,7 @@ export BL8000_BASE="$base" BL8000_APKS="$apks"
 make -C "$src" OUT="$out/lab" TARGET_CC="$target" all check 2>&1 | tee "$out/userspace.log"
 img=$out/linux/arch/arm64/boot/Image
 package_profile() {
-    local mode=$1 dest=$out/BL8000-0.4.2-$2.img
+    local mode=$1 dest=$out/BL8000-0.5-$2.img
     shift 2
     python3 -B "$src/pack.py" --kernel "$img.gz" --phone "$out/lab/phone" \
         --usb "$mode" --base "$base" --apks "$apks" --out "$dest" "${key[@]}" "$@"
