@@ -249,8 +249,9 @@ static struct activity activity_snapshot(void)
 	return a;
 }
 
-/* This command is the only caller that reads the MT6360 charge register.
- * Neither thermal zone measures the connector, battery or MT6360 junction.
+/* The RAM monitor does not read MT6360 registers. The explicit heat and
+ * charger commands may read 0x4a. Neither thermal zone measures the
+ * connector, battery or MT6360 junction.
  */
 int heat_cmd(void)
 {

@@ -48,7 +48,12 @@ edge = [report.sample(row(151, 'settle', 30, 350, detect=1, handoff='wait', rema
                           detect=1, handoff='stable', remain_ms=7000)),
         report.sample(row(154, 'cabled', 30, 0, role='device', handoff='ready', detect=1))]
 text = '\n'.join(report.describe(edge))
-assert 'неожиданный' not in text and 'USB стабилен' in text and 'configured на 152.000' in text
+assert 'неожиданный' not in text and 'UDC сохранял configured' in text and 'configured на 152.000' in text
+gap = [edge[0], report.sample(row(551, 'cabled', 33, 0, role='device', handoff='ready', detect=1))]
+text = '\n'.join(report.describe(gap))
+assert 'разрыв журнала' in text and 'UDC сохранял' not in text
+new_window = report.sample(row(152, 'settle', 30, 350, detect=1, handoff='wait', remain_ms=8000))
+assert 'разрыв журнала' in '\n'.join(report.describe([edge[0], new_window]))
 assert 'конец отсутствует' in '\n'.join(report.describe(edge[:2]))
 edge[1].remain = 8001
 edge[2].handoff = 'PRIVATE'

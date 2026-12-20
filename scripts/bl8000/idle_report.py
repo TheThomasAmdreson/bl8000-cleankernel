@@ -95,12 +95,23 @@ def stable(a, b):
 
 def handoffs(rows):
     """Only print controlled labels. A wrapped RAM ring may omit either edge."""
-    end = {"ready": "USB стабилен", "expired": "предел времени", "cancel": "отмена"}
+    end = {"ready": "UDC сохранял configured по опросам 2 с", "expired": "предел времени",
+           "cancel": "отмена"}
     first = configured = None
+    deadline = previous = 0
     for r in rows:
+        if first and (r.ms > deadline + 500 or not 0 <= r.ms - previous <= 2200 or
+                      (r.phase == "settle" and r.ms + r.remain != deadline)):
+            yield f"Переход USB с {first.ms/1000:.3f} с, разрыв журнала. Завершение неизвестно."
+            first = configured = None
+        previous = r.ms
         if r.phase == "settle":
+            if not 0 < r.remain <= 8000:
+                yield f"Некорректный таймер USB на {r.ms/1000:.3f} с."
+                continue
             if not first:
                 first = r
+                deadline = r.ms + r.remain
             if r.udc == "configured" and r.role == "device" and not configured:
                 configured = r
             continue
@@ -121,7 +132,7 @@ def describe(rows):
     lines = [f"Снимков {len(rows)}, время от старта {rows[0].ms / 1000:.1f}–{rows[-1].ms / 1000:.1f} с."]
     for name, group in (
             ("Телефон в роли USB-устройства", [s for s in rows if s.role == "device"]),
-            ("Нет роли USB и не обнаружено питание", [s for s in rows if s.role == "none" and s.detected == 0])):
+            ("Роль USB none и CHRDET=0", [s for s in rows if s.role == "none" and s.detected == 0])):
         temps = [r.temp for r in group if r.temp is not None]
         rates = [r.ddr for r in group if r.ddr is not None and r.ddr > 0]
         if not group:
