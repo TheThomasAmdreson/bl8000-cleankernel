@@ -23,4 +23,13 @@ struct bl8000_spi1 *bl8000_spi1_open(void);
 int bl8000_spi1_xfer(struct bl8000_spi1 *bus, const u8 *tx, u8 *rx, size_t len);
 void bl8000_spi1_close(struct bl8000_spi1 *bus);
 
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+/*
+ * One complete AP, DATA or TUNING write, including the 5-byte prefix.
+ * The owner checks the chip, image and CRC. Keep the kernel buffer
+ * immutable and accessible in hard IRQ context until this call returns.
+ */
+int bl8000_spi1_iram_tx(struct bl8000_spi1 *bus, const u8 *data, size_t len);
+#endif
+
 #endif

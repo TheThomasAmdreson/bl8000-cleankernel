@@ -61,7 +61,7 @@ enum fault {
 	DT_IRQ, DT_GATE, DT_MODE, DRIVER, IRQ_ID, RESERVATION, CLK_LOOKUP,
 	CLK_FAIL, CLK_OFF, CLK_RATE, ACTIVE, DMA, INVERTED_CS, PAD, IRQ_BUSY, RATE_LOCK,
 	EMPTY_IRQ, NO_IRQ, NO_RESUME_IRQ, FINISH_EARLY, LATE_IRQ, BAD_RESET,
-	FINISH_LAST, SPURIOUS, FAULT_COUNT
+	FINISH_LAST, SPURIOUS, BOTH_AT, FINISH_AT, DROP_AT, DEADLINE_AT, FAULT_COUNT
 };
 static enum fault fault;
 static struct device_node { struct device_node *parent; } spi, tp, pio, gic, infra;
@@ -79,8 +79,14 @@ static unsigned long rate;
 static int refs, mapped, clkref, powered, exclusive, requested, unmasked;
 static int vote, added, locked, pdevref;
 static u32 regs[64], saved[64];
-static u8 expected[64], sent[32], received[32];
+static u8 expected[81925], sent[32], received[32];
 static unsigned int len, submitted, chunk, read_bytes, written, pulses, commands;
+static unsigned int mux_reads, rx_words, tx_words, votes;
+static unsigned int fault_at, budget_ms = 20;
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+static unsigned long jiffies;
+#define time_after_eq(a,b) ((long)((a) - (b)) >= 0)
+#endif
 static int irq_status, paused, irq_callback;
 static irqreturn_t (*handler)(int, void *);
 static void *cookie;
@@ -164,6 +170,7 @@ static const char *gpiochip_is_requested(struct gpio_chip *gc, unsigned int i)
 }
 static int regmap_read(struct regmap *m, u32 addr, unsigned int *v)
 {
+	mux_reads++;
 	assert(m == &map && (addr == 0x460 || addr == 0x470));
 	*v = addr == 0x460 ? 0x110abc12 : 0xabcc0111;
 	if (fault == MUX_A && addr == 0x460) *v ^= 1U << 28;
@@ -238,7 +245,9 @@ static void pm_qos_add_request(struct pm_qos_request *q, int cls, int val)
 }
 static void pm_qos_update_request_timeout(struct pm_qos_request *q, int val, unsigned long us)
 {
-	assert(added && q->active && !vote && val == 500 && us == 20000 + len * 8 / 10);
+	assert(added && q->active && !vote && val == 500);
+	assert(us == (len <= 64 ? 20000 + len * 8 / 10 : budget_ms * 1000UL));
+	votes++;
 	vote = 1;
 }
 static void pm_qos_update_request(struct pm_qos_request *q, int val)
@@ -286,18 +295,37 @@ static void disable_irq(int id)
 }
 static unsigned long wait_for_completion_timeout(struct completion *c, unsigned long ms)
 {
-	int i, temp;
+	unsigned int i, limit = (len + 31) / 32;
+	int temp;
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+	unsigned long start = jiffies;
+#endif
 
-	assert(ms == 20 && powered && unmasked && exclusive && vote);
-	if (fault == NO_IRQ || fault == LATE_IRQ) return 0;
+	assert(ms == budget_ms && powered && unmasked && exclusive && vote);
+	if (fault == NO_IRQ || (len <= 64 && fault == LATE_IRQ)) return 0;
 	if (fault == SPURIOUS || fault == EMPTY_IRQ) {
 		temp = irq_status; irq_status = 0;
 		assert(handler(77, cookie) == IRQ_NONE);
 		if (fault == EMPTY_IRQ) return 0;
 		irq_status = temp;
 	}
-	for (i = 0; i < 2 && !c->done; i++) {
+	for (i = 0; i < limit && !c->done; i++) {
 		if (i && fault == NO_RESUME_IRQ) return 0;
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+		if (len > 64) {
+			/* Exercise deadline and wraparound without sleeping. */
+			jiffies = start + (ms - 1) * (i + 1) / limit;
+			if (commands == fault_at) {
+				if (fault == DROP_AT || fault == LATE_IRQ) {
+					jiffies = start + ms;
+					return 0;
+				}
+				if (fault == DEADLINE_AT) jiffies = start + ms;
+				if (fault == FINISH_AT) irq_status = 1;
+				if (fault == BOTH_AT) irq_status = 3;
+			}
+		}
+#endif
 		irq_callback = 1;
 		assert(handler(77, cookie) == IRQ_HANDLED);
 		irq_callback = 0;
@@ -329,6 +357,7 @@ static u32 readl(void *address)
 	}
 	if (off == 0x14) {
 		assert(irq_callback && read_bytes < chunk && read_bytes <= 28);
+		rx_words++;
 		memcpy(&v, received + read_bytes, 4);
 		read_bytes += 4;
 		return v;
@@ -345,6 +374,7 @@ static void writel(u32 value, void *address)
 	assert(vote && exclusive);
 	if (off == 0x10) {
 		assert(written <= 28);
+		tx_words++;
 		memcpy(sent + written, &value, 4);
 		written += 4;
 		return;
@@ -359,12 +389,15 @@ static void writel(u32 value, void *address)
 		return;
 	}
 	if (!(value & 3)) {
+		assert(!unmasked);
 		assert(value == 0x3000 || value == 0x33010 || value == saved[6]);
 		return;
 	}
 	assert((value & ~3U) == 0x33010);
 	assert((value & 3) == (commands ? 2 : 1));
-	assert(commands <= 1 && (!commands || (paused && read_bytes >= chunk)));
+	assert(pulses == 1 && commands < (len + 31) / 32);
+	assert((commands != 0) == (irq_callback != 0));
+	assert(!commands || (paused && read_bytes == ((chunk + 3) & ~3U)));
 	commands++;
 	div = rate / 2 <= 10000000 ? 1 : (rate + 9999999) / 10000000;
 	t = (div + 1) / 2;
@@ -388,6 +421,8 @@ after = r'''
 static void fixture(enum fault f)
 {
 	fault = f;
+	mux_reads = rx_words = tx_words = votes = fault_at = 0;
+	budget_ms = 20;
 	submitted = written = read_bytes = commands = pulses = irq_status = paused = 0;
 	memset(regs, 0, sizeof(regs));
 	regs[0] = 0xa0123456; regs[1] = 0xda123fff; regs[6] = 0x2000;
@@ -432,6 +467,119 @@ static void one(struct bl8000_spi1 *bus, enum fault f, unsigned n, bool shared, 
 	if (f == NO_RESUME_IRQ) assert(commands == 2 && pulses == 2);
 	if (f <= RATE_LOCK && err) assert(!pulses && !commands);
 }
+
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+struct iram_case {
+	unsigned int bytes, chunks, timeout_ms;
+	u8 prefix[5];
+};
+static const struct iram_case blocks[] = {
+	{ 81925, 2561, 408, { 0x82, 0x25, 0x00, 0x00, 0x00 } },
+	{  8197,  257,  59, { 0x82, 0x25, 0x00, 0x02, 0x02 } },
+	{   517,   17,  23, { 0x82, 0x25, 0x00, 0x00, 0x02 } },
+};
+
+static void invalid_iram(struct bl8000_spi1 *bus)
+{
+	unsigned i, j, k;
+	u8 buf[5] = { 0 };
+
+	fixture(GOOD);
+	assert(bl8000_spi1_iram_tx(NULL, buf, 517) == -EINVAL);
+	assert(bl8000_spi1_iram_tx(bus, NULL, 517) == -EINVAL);
+	assert(bl8000_spi1_iram_tx(bus, buf, SIZE_MAX) == -EMSGSIZE);
+	for (i = 0; i <= 81927; i++) {
+		if (i != 81925 && i != 8197 && i != 517)
+			assert(bl8000_spi1_iram_tx(bus, buf, i) == -EMSGSIZE);
+	}
+	for (i = 0; i < 3; i++) {
+		const struct iram_case *b = &blocks[i];
+
+		memcpy(buf, b->prefix, 5);
+		assert(bl8000_spi1_xfer(bus, buf, buf, b->bytes) == -EMSGSIZE);
+		for (j = 0; j < 5; j++) {
+			for (k = 1; k < 256; k++) {
+				buf[j] = b->prefix[j] ^ k;
+				assert(bl8000_spi1_iram_tx(bus, buf, b->bytes) == -EPROTO);
+			}
+			buf[j] = b->prefix[j];
+		}
+	}
+	clean(true);
+	assert(!mux_reads && !commands && !pulses && !votes && !rx_words && !tx_words);
+}
+
+static void stream(struct bl8000_spi1 *bus, const struct iram_case *b,
+		   enum fault f, unsigned at, int err)
+{
+	unsigned i;
+	u8 *p = malloc(b->bytes + 1);
+	int ret;
+
+	assert(p);
+	fixture(f);
+	len = b->bytes;
+	fault_at = at;
+	budget_ms = b->timeout_ms;
+	jiffies = ULONG_MAX - budget_ms / 2;
+	memcpy(expected, b->prefix, 5);
+	for (i = 5; i < len; i++) expected[i] = (u8)(i * 13 + (i >> 7) + (i >> 12));
+	p[0] = 0x72;
+	memcpy(p + 1, expected, len); /* A deliberately unaligned kernel-buffer model. */
+	ret = bl8000_spi1_iram_tx(bus, p + 1, len);
+	assert(ret == err);
+	assert(p[0] == 0x72 && !memcmp(p + 1, expected, len));
+	free(p);
+	clean(true);
+	assert(!bus->packet.iram_tx && !bus->packet.expires && !bus->packet.len);
+	if (f != BAD_RESET) assert(!memcmp(saved, regs, sizeof(saved)));
+	if (f <= RATE_LOCK && err) {
+		assert(!commands && !pulses && !rx_words && !tx_words);
+		return;
+	}
+	assert(votes == 1 && pulses == 2);
+	assert(commands == (at ? at : b->chunks));
+	assert(submitted == min(commands * 32, len));
+	assert(tx_words == (submitted + 3) / 4);
+	if (!err || f == BAD_RESET || f == DEADLINE_AT || f == LATE_IRQ)
+		assert(rx_words == tx_words);
+	if (!err) assert(submitted == len && chunk == 5 && read_bytes == 8);
+}
+
+static void long_commands(struct bl8000_spi1 *bus)
+{
+	unsigned int i, j;
+
+	invalid_iram(bus);
+	for (i = 0; i < 3; i++) {
+		const struct iram_case *b = &blocks[i];
+		unsigned at[] = { 1, 2, b->chunks / 2, b->chunks - 1, b->chunks };
+
+		rate = 10000000;
+		stream(bus, b, GOOD, 0, 0);
+		rate = 26000000;
+		stream(bus, b, FINISH_LAST, 0, 0);
+		rate = 109200000;
+		stream(bus, b, SPURIOUS, 0, 0);
+		stream(bus, b, MUX_B, 0, -ENOLINK);
+		stream(bus, b, DMA, 0, -EBUSY);
+		stream(bus, b, ACTIVE, 0, -EBUSY);
+		stream(bus, b, CLK_OFF, 0, -EIO);
+		stream(bus, b, RATE_LOCK, 0, -EBUSY);
+		stream(bus, b, BAD_RESET, 0, -EIO);
+		for (j = 0; j < sizeof(at) / sizeof(at[0]); j++) {
+			int protocol = at[j] == b->chunks ? 0 : -EPROTO;
+
+			stream(bus, b, DROP_AT, at[j], -ETIMEDOUT);
+			stream(bus, b, DEADLINE_AT, at[j], -ETIMEDOUT);
+			stream(bus, b, LATE_IRQ, at[j], -ETIMEDOUT);
+			stream(bus, b, FINISH_AT, at[j], protocol);
+			stream(bus, b, BOTH_AT, at[j], protocol);
+		}
+		one(bus, GOOD, 46, false, 0);
+	}
+}
+#endif
 
 int main(void)
 {
@@ -488,6 +636,11 @@ int main(void)
 	one(bus, PAD, 46, false, -ENODEV);
 	one(bus, RATE_LOCK, 46, false, -EBUSY);
 	one(bus, BAD_RESET, 46, false, -EIO);
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+	long_commands(bus);
+#else
+	assert(sizeof(bus->packet) == 128 + 3*sizeof(unsigned int) + sizeof(u32) + sizeof(int));
+#endif
 	bl8000_spi1_close(bus);
 	bl8000_spi1_close(NULL);
 	clean(false);
@@ -499,8 +652,10 @@ with tempfile.TemporaryDirectory(prefix="bl8000-spi1-") as tmp:
     exe = Path(tmp) / "spi1"
     path.write_text(before + impl + after)
     cc = shlex.split(os.environ.get("HOSTCC", "cc"))
-    subprocess.run(cc + ["-std=gnu89", "-O2", "-Wall", "-Wextra", "-Werror",
-                         "-Wno-unused-parameter", "-Wdeclaration-after-statement",
-                         str(path), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-print("BL8000 SPI1 host model passed (FIFO 1..64, pause/resume, IRQ timeout and unwind)")
+    for mode in ["-UCONFIG_TOUCHSCREEN_BL8000_ILI_IRAM",
+                 "-DCONFIG_TOUCHSCREEN_BL8000_ILI_IRAM=1"]:
+        subprocess.run(cc + ["-std=gnu89", "-O2", "-Wall", "-Wextra", "-Werror",
+                             "-Wno-unused-parameter", "-Wdeclaration-after-statement",
+                             mode, str(path), "-o", str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+print("BL8000 SPI1 host model passed (FIFO 1..64, IRAM off/on, CS, RX, IRQ timeout and unwind)")

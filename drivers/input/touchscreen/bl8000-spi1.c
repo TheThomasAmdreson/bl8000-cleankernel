@@ -52,6 +52,10 @@
 struct spi1_packet {
 	u8 tx[BL8000_SPI1_MAX_LEN];
 	u8 rx[BL8000_SPI1_MAX_LEN];
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+	const u8 *iram_tx;
+	unsigned long expires;
+#endif
 	unsigned int len, pos, count;
 	u32 cfg1;
 	int result;
@@ -136,14 +140,19 @@ static int spi1_reset(void __iomem *base)
 static void spi1_submit(struct bl8000_spi1 *bus)
 {
 	struct spi1_packet *p = &bus->packet;
+	const u8 *tx = p->tx;
 	unsigned int i;
 
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+	if (p->iram_tx)
+		tx = p->iram_tx;
+#endif
 	p->count = min(p->len - p->pos, SPI1_FIFO);
 	writel(p->cfg1 | ((p->count - 1) << 16), bus->base + SPI_CFG1);
 	for (i = 0; i < p->count; i += 4) {
 		u32 word = 0;
 
-		memcpy(&word, p->tx + p->pos + i, min(p->count - i, 4U));
+		memcpy(&word, tx + p->pos + i, min(p->count - i, 4U));
 		writel(word, bus->base + SPI_TX);
 	}
 	writel(CMD_XFER | (p->pos ? CMD_RESUME : CMD_ACT),
@@ -151,20 +160,26 @@ static void spi1_submit(struct bl8000_spi1 *bus)
 }
 
 /* Image +7f4b24..+7f4b4c and +7f4c1c..+7f4de0. STATUS0 acknowledges
- * the interrupt. Never continue a command if CS was released mid-read.
+ * the interrupt. Never continue a command if CS was released midway.
  */
 static irqreturn_t spi1_irq(int irq, void *data)
 {
 	struct bl8000_spi1 *bus = data;
 	struct spi1_packet *p = &bus->packet;
 	u32 status = readl(bus->base + SPI_STATUS0);
+	bool paused = status & ST_PAUSE;
 	unsigned int i;
 
 	if (!(status & (ST_PAUSE | ST_FINISH)))
 		return IRQ_NONE;
 	if (p->result != -EINPROGRESS)
 		return IRQ_HANDLED;
-	if (!(status & ST_PAUSE) && p->pos + p->count != p->len) {
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+	/* A simultaneous FINISH and PAUSE cannot prove CS continuity. */
+	if (p->iram_tx && (status & ST_FINISH))
+		paused = false;
+#endif
+	if (!paused && p->pos + p->count != p->len) {
 		p->result = -EPROTO;
 		goto done;
 	}
@@ -172,9 +187,21 @@ static irqreturn_t spi1_irq(int irq, void *data)
 	for (i = 0; i < p->count; i += 4) {
 		u32 word = readl(bus->base + SPI_RX);
 
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+		/* Drain every word of RX, even during long TX-only blocks. */
+		if (p->iram_tx)
+			continue;
+#endif
 		memcpy(p->rx + p->pos + i, &word, min(p->count - i, 4U));
 	}
 	p->pos += p->count;
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+	/* Do not let a stream of IRQs extend the whole-block deadline. */
+	if (p->iram_tx && time_after_eq(jiffies, p->expires)) {
+		p->result = -ETIMEDOUT;
+		goto done;
+	}
+#endif
 	if (p->pos < p->len) {
 		spi1_submit(bus);
 		return IRQ_HANDLED;
@@ -186,7 +213,7 @@ done:
 }
 
 static int spi1_run(struct bl8000_spi1 *bus, const u8 *tx, u8 *rx,
-		    unsigned int len, u32 half)
+		    unsigned int len, u32 half, unsigned long timeout)
 {
 	struct spi1_packet *p = &bus->packet;
 	void __iomem *base = bus->base;
@@ -209,7 +236,12 @@ static int spi1_run(struct bl8000_spi1 *bus, const u8 *tx, u8 *rx,
 	p->len = len;
 	p->pos = 0;
 	p->result = -EINPROGRESS;
-	memcpy(p->tx, tx, len);
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+	p->iram_tx = rx ? NULL : tx;
+	p->expires = jiffies + timeout;
+#endif
+	if (rx)
+		memcpy(p->tx, tx, len);
 	reinit_completion(&bus->done);
 
 	writel((half - 1) * 0x10001, base + SPI_CFG2);
@@ -221,7 +253,7 @@ static int spi1_run(struct bl8000_spi1 *bus, const u8 *tx, u8 *rx,
 	 * CS, or gating the clock, including on timeout.
 	 */
 	enable_irq(bus->irq);
-	left = wait_for_completion_timeout(&bus->done, msecs_to_jiffies(20));
+	left = wait_for_completion_timeout(&bus->done, timeout);
 	disable_irq(bus->irq);
 	ret = left ? p->result : -ETIMEDOUT;
 	if (spi1_reset(base)) {
@@ -234,21 +266,18 @@ static int spi1_run(struct bl8000_spi1 *bus, const u8 *tx, u8 *rx,
 		if (readl(base + SPI_CMD) != save.cmd)
 			ret = -EIO;
 	}
-	if (!ret)
+	if (!ret && rx)
 		memcpy(rx, p->rx, len);
 	memzero_explicit(p, sizeof(*p));
 	return ret;
 }
 
-int bl8000_spi1_xfer(struct bl8000_spi1 *bus, const u8 *tx, u8 *rx, size_t len)
+static int spi1_exchange(struct bl8000_spi1 *bus, const u8 *tx, u8 *rx,
+			 unsigned int len, unsigned int timeout_ms)
 {
 	u32 half;
 	int ret;
 
-	if (!bus || !tx || !rx || !len)
-		return -EINVAL;
-	if (len > BL8000_SPI1_MAX_LEN)
-		return -EMSGSIZE;
 	ret = spi1_mux(bus->gpio);
 	if (ret)
 		return ret;
@@ -261,10 +290,13 @@ int bl8000_spi1_xfer(struct bl8000_spi1 *bus, const u8 *tx, u8 *rx, size_t len)
 	ret = __clk_is_enabled(bus->clk) ?
 		spi1_timing(clk_get_rate(bus->clk), &half) : -EIO;
 	if (!ret) {
+		unsigned long qos_us = rx ? 20000 + len * 8 / 10 :
+					     timeout_ms * 1000UL;
+
 		/* +7f4494..+7f44bc. Drop the vote early after completion. */
-		pm_qos_update_request_timeout(&bus->latency, 500,
-					      20000 + len * 8 / 10);
-		ret = spi1_run(bus, tx, rx, len, half);
+		pm_qos_update_request_timeout(&bus->latency, 500, qos_us);
+		ret = spi1_run(bus, tx, rx, len, half,
+			       msecs_to_jiffies(timeout_ms));
 		pm_qos_update_request(&bus->latency, PM_QOS_DEFAULT_VALUE);
 	}
 	clk_disable_unprepare(bus->clk);
@@ -272,6 +304,56 @@ put_rate:
 	clk_rate_exclusive_put(bus->clk);
 	return ret;
 }
+
+int bl8000_spi1_xfer(struct bl8000_spi1 *bus, const u8 *tx, u8 *rx, size_t len)
+{
+	if (!bus || !tx || !rx || !len)
+		return -EINVAL;
+	if (len > BL8000_SPI1_MAX_LEN)
+		return -EMSGSIZE;
+	return spi1_exchange(bus, tx, rx, len, 20);
+}
+
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+/*
+ * Image +caa944..+caaa74. One write per full, four-byte-aligned block,
+ * including the stored CRC. No partial writes or per-FIFO CS releases.
+ * The factory host has DMA. Our IRQ-driven FIFO substitution still needs
+ * a hardware check of CS continuity and permissible inter-packet delays.
+ */
+int bl8000_spi1_iram_tx(struct bl8000_spi1 *bus, const u8 *data, size_t len)
+{
+	unsigned int us;
+	u32 dest;
+
+	if (!bus || !data)
+		return -EINVAL;
+	switch (len) {
+	case 0x14000 + 5:	/* AP */
+		dest = 0;
+		break;
+	case 0x2000 + 5:	/* DATA */
+		dest = 0x20200;
+		break;
+	case 0x200 + 5:		/* TUNING */
+		dest = 0x20000;
+		break;
+	default:
+		return -EMSGSIZE;
+	}
+	if (data[0] != 0x82 || data[1] != 0x25 ||
+	    ((u32)data[2] | (data[3] << 8) | (data[4] << 16)) != dest)
+		return -EPROTO;
+
+	/* Lab budget, not a sensor specification. spi1_timing() gives
+	 * SCK >= 5 MHz. Allow 100 us per FIFO plus a single 20 ms margin.
+	 * One deadline for the entire write: 408, 59 or 23 ms respectively.
+	 */
+	us = 20000U + DIV_ROUND_UP(len * 8U, 5U) +
+	     DIV_ROUND_UP(len, SPI1_FIFO) * 100U;
+	return spi1_exchange(bus, data, NULL, len, DIV_ROUND_UP(us, 1000U));
+}
+#endif
 
 static int spi1_pio_match(struct gpio_chip *gc, void *data)
 {
