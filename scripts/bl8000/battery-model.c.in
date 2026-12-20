@@ -1,0 +1,456 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Host model for check_battery.py. The register file is memory only. */
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+
+#ifdef NDEBUG
+#error Tests require assertions
+#endif
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define CONFIG_MT6359P_BL8000_BATTERY 1
+#define BIT(n) (1U << (n))
+#define GENMASK(h, l) ((~0U >> (31 - (h))) & (~0U << (l)))
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#define DIV(x, y) ((x) / (y))
+#define div_u64 DIV
+#define NSEC_PER_SEC 1000000000ULL
+#define NSEC_PER_MSEC 1000000ULL
+#define PAGE_SIZE 4096
+#define GFP_KERNEL 0
+#define MODULE_DESCRIPTION(s)
+#define MODULE_LICENSE(s)
+#define scnprintf snprintf
+#define container_of(p, t, f) ((t *)((char *)(p) - offsetof(t, f)))
+#define IS_ERR(p) ((intptr_t)(p) < 0)
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+#define sysfs_attr_init(p) ((void)(p))
+#define devm_kzalloc(d, n, f) calloc(1, (n))
+#define dev_err(d, ...) ((void)(d))
+
+static u64 ticks;
+static bool frozen;
+static u64 ktime_get_boot_ns(void) { return ticks; }
+static void udelay(unsigned int us)
+{
+	if (!frozen)
+		ticks += us * 1000ULL;
+}
+
+static void usleep_range(unsigned int a, unsigned int b)
+{
+	assert(a <= b);
+	udelay(a);
+}
+
+struct mutex { bool held; };
+#define mutex_init(m) ((m)->held = false)
+#define lockdep_assert_held(m) assert((m)->held)
+static bool mutex_trylock(struct mutex *m)
+{
+	if (m->held)
+		return false;
+	m->held = true;
+	return true;
+}
+
+static void mutex_lock(struct mutex *m) { assert(mutex_trylock(m)); }
+static void mutex_unlock(struct mutex *m)
+{
+	lockdep_assert_held(m);
+	m->held = false;
+}
+
+struct notifier_block;
+struct iio_chan_spec { int stub; };
+struct iio_map { int stub; };
+struct device { bool awake; };
+static void pm_stay_awake(struct device *d) { assert(!d->awake); d->awake = true; }
+static void pm_relax(struct device *d) { assert(d->awake); d->awake = false; }
+
+struct attribute { const char *name; int mode; };
+struct device_attribute {
+	struct attribute attr;
+	ssize_t (*show)(struct device *, struct device_attribute *, char *);
+};
+struct attribute_group { struct attribute **attrs; };
+static const struct attribute_group *active_group;
+static int devm_device_add_group(struct device *d, const struct attribute_group *g)
+{
+	assert(d && !active_group);
+	active_group = g;
+	return 0;
+}
+
+static void devm_device_remove_group(struct device *d, const struct attribute_group *g)
+{
+	assert(d && g == active_group);
+	active_group = NULL;
+}
+
+struct device_node { const char *compatible; };
+static struct device_node gauge = { "mediatek,mt6359_gauge" };
+static struct device_node battery = { "mediatek,bat_gm30" };
+static const char *unexpected_property;
+static int wrong_value;
+static bool of_machine_is_compatible(const char *s)
+{
+	return !strcmp(s, "mediatek,MT6877");
+}
+
+static struct device_node *of_find_node_by_path(const char *s)
+{
+	if (!strcmp(s, "/battery"))
+		return &battery;
+	if (!strcmp(s, "/mt6359_gauge"))
+		return &gauge;
+	return NULL;
+}
+
+static bool of_device_is_compatible(struct device_node *n, const char *s)
+{
+	return n && !strcmp(n->compatible, s);
+}
+
+#define of_device_is_available(n) ((n) != NULL)
+#define of_node_put(n) ((void)(n))
+static int of_property_count_u32_elems(struct device_node *n, const char *s)
+{
+	assert(n == &battery && s);
+	return 1;
+}
+
+static int of_property_read_u32(struct device_node *n, const char *s, u32 *out)
+{
+	assert(n == &battery);
+	if (!strcmp(s, "CAR_TUNE_VALUE"))
+		*out = 98 + wrong_value;
+	else if (!strcmp(s, "R_FG_VALUE"))
+		*out = 5;
+	else if (!strcmp(s, "COM_FG_METER_RESISTANCE"))
+		*out = 75;
+	else if (!strcmp(s, "COM_R_FG_VALUE"))
+		*out = 0;
+	else
+		return -EINVAL;
+	return 0;
+}
+
+static bool of_find_property(struct device_node *n, const char *s, int *len)
+{
+	assert(n == &battery && !len);
+	return unexpected_property && !strcmp(unexpected_property, s);
+}
+
+enum power_supply_property {
+	POWER_SUPPLY_PROP_TEMP, POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW
+};
+#define POWER_SUPPLY_TYPE_BATTERY 9
+union power_supply_propval { int intval; };
+struct power_supply_config { void *drv_data; };
+struct power_supply { void *drv_data; };
+struct power_supply_desc {
+	const char *name;
+	int type;
+	enum power_supply_property *properties;
+	size_t num_properties;
+	int (*get_property)(struct power_supply *, enum power_supply_property,
+			    union power_supply_propval *);
+	bool no_thermal;
+};
+static struct power_supply supply;
+#define power_supply_get_drvdata(psy) ((psy)->drv_data)
+static struct power_supply *devm_power_supply_register_no_ws(
+	struct device *dev, const struct power_supply_desc *desc,
+	const struct power_supply_config *config)
+{
+	assert(dev && !strcmp(desc->name, "mt6359p-battery"));
+	assert(desc->type == POWER_SUPPLY_TYPE_BATTERY && desc->no_thermal);
+	assert(desc->num_properties == 3 && desc->get_property);
+	supply.drv_data = config->drv_data;
+	return &supply;
+}
+
+/* Every allowed PMIC access is enumerated below. ADC reset is forbidden. */
+struct regmap {
+	unsigned int ctrl, raw, request, adc[3];
+	unsigned int fg_ops, writes, reads, requests, fg_fail, adc_fail;
+	bool never_ready, never_clear, never_adc, lost_ack;
+};
+
+static int regmap_write(struct regmap *m, unsigned int reg, unsigned int val)
+{
+	assert(reg == 0x1108 && (val == 1 || val == 8 || val == 2048));
+	m->request = val;
+	return ++m->requests == m->adc_fail ? -EIO : 0;
+}
+
+static int regmap_read(struct regmap *m, unsigned int reg, unsigned int *val)
+{
+	if (reg == 0x0d0a || reg == 0x0d8a) {
+		if (++m->fg_ops == m->fg_fail)
+			return -EIO;
+		if (reg == 0x0d8a)
+			assert((m->ctrl & 0x8009) == 0x8001);
+		*val = reg == 0x0d0a ? m->ctrl : m->raw;
+		return 0;
+	}
+	m->reads++;
+	if (reg == 0x1088 && m->request == 1)
+		*val = m->adc[0];
+	else if (reg == 0x109e && m->request == 2048)
+		*val = m->adc[1];
+	else if (reg == 0x108e && m->request == 8)
+		*val = m->adc[2];
+	else
+		abort();
+	if (!m->never_adc)
+		*val |= 0x8000;
+	return 0;
+}
+
+static int regmap_update_bits(struct regmap *m, unsigned int reg,
+			      unsigned int mask, unsigned int val)
+{
+	static const unsigned int masks[] = { 1, 8, 1, 8 };
+	static const unsigned int values[] = { 1, 8, 0, 0 };
+	bool fail = ++m->fg_ops == m->fg_fail;
+
+	assert(reg == 0x0d0a && mask == masks[m->writes % 4]);
+	assert(val == values[m->writes++ % 4]);
+	if (fail && !m->lost_ack)
+		return -EIO;
+	m->ctrl = (m->ctrl & ~mask) | val;
+	if (val == 1 && !m->never_ready)
+		m->ctrl |= 0x8000;
+	if (val == 8 && !m->never_clear)
+		m->ctrl &= ~0x8000;
+	return fail ? -EIO : 0;
+}
+
+#include "drivers/power/supply/mt6359p-battery.c"
+#include "auxadc.inc"
+
+static void check_arithmetic(void)
+{
+	static const int table[] = {
+		195652, 148171, 113347, 87559, 68237, 53650, 42506, 33892,
+		27219, 22021, 17926, 14674, 12081, 10000, 8315, 6948,
+		5834, 4917, 4161, 3535, 3014
+	};
+	int raw, ohm, i, out, high, low, want, ua, vbif, ntc, correction;
+	u64 d;
+
+	for (raw = 0; raw < 65536; raw++) {
+		d = (raw < 32768 ? raw : 65535 - raw) * 610352ULL / 100000;
+		d = (d * 980 * 0x10624dd3ULL) >> 38;
+		want = (int)d * (raw < 32768 ? 100 : -100);
+		assert(mt6359p_current_ua(raw) == want);
+	}
+	for (ohm = 3014; ohm <= 195652; ohm++) {
+		for (i = 1; table[i] > ohm; i++)
+			;
+		high = table[i - 1];
+		low = table[i];
+		want = (((5 * i - 40) * (high - ohm) +
+			 (5 * i - 45) * (ohm - low)) * 10) / (high - low);
+		assert(!mt6359p_ntc_decic(ohm, &out));
+		assert(out == want);
+	}
+	for (vbif = 2500; vbif <= 3000; vbif += 100)
+		for (ntc = 1; ntc < vbif; ntc += 7)
+			for (raw = 0; raw <= 65535; raw += 257) {
+				ua = mt6359p_current_ua(raw);
+				d = (abs(ua) / 1000) * 75ULL;
+				correction = (int)(d * 0x68db8badULL >> 44);
+				if (ua > 0)
+					correction = -correction;
+				ohm = (24000 * (ntc + correction)) /
+				      ((vbif + correction) - (ntc + correction));
+				if (ohm < 3014 || ohm > 195652 || ntc < 200 ||
+				    vbif + correction < 2500 || vbif + correction > 3000) {
+					assert(mt6359p_battery_temp(vbif, ntc,
+						ua, &out) == -ERANGE);
+				} else {
+					assert(!mt6359p_ntc_decic(ohm, &want));
+					assert(!mt6359p_battery_temp(vbif, ntc,
+						ua, &out) && out == want);
+				}
+			}
+	assert(mt6359p_battery_temp(2499, 800, 0, &out) == -ERANGE);
+	assert(mt6359p_battery_temp(3001, 800, 0, &out) == -ERANGE);
+	assert(mt6359p_battery_temp(2800, 2800, 0, &out) == -ERANGE);
+	assert(mt6359p_battery_temp(2800, 0, 0, &out) == -ERANGE);
+	assert(mt6359p_battery_temp(2800, 2801, 0, &out) == -ERANGE);
+	assert(!mt6359p_ntc_decic(10000, &out) && out == 250);
+	assert(!mt6359p_ntc_decic(195652, &out) && out == -400);
+	assert(!mt6359p_ntc_decic(3014, &out) && out == 600);
+	assert(mt6359p_ntc_decic(195653, &out) == -ERANGE);
+	assert(mt6359p_ntc_decic(3013, &out) == -ERANGE);
+}
+
+static void check_latch(void)
+{
+	struct regmap map;
+	struct mt6359p_auxadc_bus bus = { .map = &map };
+	struct mt6359p_battery bat = { .bus = &bus };
+	unsigned int i, raw, loss;
+	static const unsigned int busy[] = { 1, 8, 0x100, 0x600, 0x8000 };
+
+	mutex_lock(&bus.lock);
+	for (i = 0; i < ARRAY_SIZE(busy); i++) {
+		map = (struct regmap){ .ctrl = busy[i] };
+		assert(mt6359p_fg_read(&bat, &raw) == -EBUSY);
+		assert(map.writes == 0 && map.fg_ops == 1);
+	}
+	for (i = 1; i <= 9; i++)
+		for (loss = 0; loss < 2; loss++) {
+			map = (struct regmap){ .fg_fail = i, .lost_ack = loss,
+					       .ctrl = 0x30, .raw = 123 };
+			bat.latch_fault = false;
+			raw = 0xaaaa;
+			assert(mt6359p_fg_read(&bat, &raw) == -EIO);
+			assert(bat.latch_fault == (i >= 5));
+			assert(raw == 0xaaaa);
+			assert(map.writes == (i > 1 ? 4 : 0));
+			if (!bat.latch_fault)
+				assert(map.ctrl == 0x30);
+		}
+	bat.latch_fault = false;
+	map = (struct regmap){ .never_ready = true };
+	assert(mt6359p_fg_read(&bat, &raw) == -ETIMEDOUT);
+	assert(!map.ctrl && !bat.latch_fault && map.fg_ops < 500);
+	frozen = true;
+	map = (struct regmap){ .never_ready = true };
+	assert(mt6359p_fg_read(&bat, &raw) == -ETIMEDOUT);
+	assert(!map.ctrl && !bat.latch_fault && map.fg_ops == 1008);
+	frozen = false;
+	map = (struct regmap){ .never_clear = true };
+	assert(mt6359p_fg_read(&bat, &raw) == -ETIMEDOUT);
+	assert(map.writes == 4 && bat.latch_fault);
+	mutex_unlock(&bus.lock);
+}
+
+static void check_snapshot(void)
+{
+	struct device dev = { 0 };
+	struct regmap map = { .ctrl = 0x30, .raw = 2000, .adc = {20000, 2549, 750} };
+	struct mt6359p_auxadc_bus bus = { .map = &map, .bat_temp_mv = 1250 };
+	struct mt6359p_auxadc adc = { .dev = &dev, .bus = &bus, .timeouts = 10 };
+	struct mt6359p_battery *bat;
+	union power_supply_propval prop;
+	char line[PAGE_SIZE];
+	unsigned int raw, i, count;
+
+	adc.config[0] = (struct mt6359p_auxadc_config){ 7, 2, 128 };
+	adc.config[3] = adc.config[14] =
+		(struct mt6359p_auxadc_config){ 5, 2, 8 };
+	adc.config[14].average = 16;
+	assert(mt6359p_adc_add_battery(&adc) == -EINVAL);
+	adc.config[14].average = 8;
+	wrong_value = 1;
+	assert(mt6359p_adc_add_battery(&adc) == -ENODEV);
+	wrong_value = 0;
+	unexpected_property = "RBAT_TYPE";
+	assert(mt6359p_adc_add_battery(&adc) == -ENODEV);
+	unexpected_property = NULL;
+	assert(!mt6359p_adc_add_battery(&adc));
+	bat = supply.drv_data;
+	assert(active_group && active_group->attrs[0]->mode == 0400);
+	assert(!strcmp(active_group->attrs[0]->name, "sample"));
+	assert(!active_group->attrs[1]);
+	assert(mt6359p_battery_property(&supply, POWER_SUPPLY_PROP_TEMP,
+					&prop) == -ENODATA);
+	assert(!map.requests && !map.fg_ops);
+	mutex_lock(&bus.lock);
+	assert(sample_show(&dev, &bat->sample, line) == -EBUSY);
+	mutex_unlock(&bus.lock);
+	bus.suspended = true;
+	assert(sample_show(&dev, &bat->sample, line) == -EBUSY);
+	assert(!map.requests && !map.fg_ops);
+	bus.suspended = false;
+	assert(sample_show(&dev, &bat->sample, line) > 0);
+	assert(!strcmp(line, "voltage_uv=3845000 current_ua=1196200 "
+		       "temp_decic=253 vbif_mv=2800 ntc_mv=823 fg_raw=2000 "
+		       "voltage_err=0 current_err=0 temp_err=0\n"));
+	assert(!dev.awake && !bus.lock.held && !bat->lock.held);
+	assert(map.requests == 3 && map.fg_ops == 9 && map.ctrl == 0x30);
+	assert(adc.timeouts == 10 && bus.bat_temp_mv == 1250);
+	assert(!mt6359p_battery_property(&supply, POWER_SUPPLY_PROP_TEMP, &prop));
+	assert(prop.intval == 253);
+	assert(!mt6359p_battery_property(&supply, POWER_SUPPLY_PROP_CURRENT_NOW, &prop));
+	assert(prop.intval == 1196200);
+	assert(!mt6359p_battery_property(&supply, POWER_SUPPLY_PROP_VOLTAGE_NOW, &prop));
+	assert(prop.intval == 3845000);
+	ticks = bat->started + NSEC_PER_SEC - 1;
+	assert(sample_show(&dev, &bat->sample, line) > 0);
+	assert(map.requests == 3 && map.fg_ops == 9);
+	ticks++;
+	assert(mt6359p_battery_property(&supply, POWER_SUPPLY_PROP_TEMP,
+					&prop) == -ENODATA);
+	map.raw = 65535 - 2000;
+	assert(sample_show(&dev, &bat->sample, line) > 0);
+	assert(strstr(line, "current_ua=-1196200"));
+	assert(map.requests == 6 && map.fg_ops == 18);
+	ticks += NSEC_PER_SEC;
+	map.never_adc = true;
+	assert(sample_show(&dev, &bat->sample, line) > 0);
+	assert(strstr(line, "voltage_uv=na current_ua=na temp_decic=na"));
+	assert(map.requests == 7 && map.fg_ops == 18 && map.reads == 168);
+	assert(adc.timeouts == 10 && bus.bat_temp_mv == 1250);
+	map.never_adc = false;
+	for (i = 1; i <= 3; i++) {
+		ticks += NSEC_PER_SEC;
+		map.requests = 0;
+		map.adc_fail = i;
+		assert(sample_show(&dev, &bat->sample, line) > 0);
+		assert(map.requests == i && map.fg_ops == 18);
+		assert(strstr(line, "current_ua=na temp_decic=na"));
+		assert(!dev.awake && !bus.lock.held && !bat->lock.held);
+	}
+	map.adc_fail = 0;
+	map.adc[2] = 4095;
+	ticks += NSEC_PER_SEC;
+	assert(sample_show(&dev, &bat->sample, line) > 0);
+	assert(strstr(line, "current_ua=-1196200 temp_decic=na"));
+	assert(strstr(line, "ntc_mv=na"));
+	assert(mt6359p_battery_property(&supply, POWER_SUPPLY_PROP_TEMP,
+					&prop) == -ENODATA);
+	map.adc[2] = 750;
+	ticks += NSEC_PER_SEC;
+	map.never_clear = true;
+	assert(sample_show(&dev, &bat->sample, line) > 0);
+	assert(strstr(line, "current_ua=na temp_decic=na"));
+	assert(bat->latch_fault);
+	count = map.requests;
+	ticks += NSEC_PER_SEC;
+	assert(sample_show(&dev, &bat->sample, line) == -EIO);
+	assert(map.requests == count);
+	mutex_lock(&bus.lock);
+	assert(!mt6359p_adc_sample(&adc, 0, &raw));
+	assert(!adc.timeouts && raw == 20000);
+	mutex_unlock(&bus.lock);
+	devm_device_remove_group(&dev, &bat->group);
+	free(bat);
+}
+
+int main(void)
+{
+	check_arithmetic();
+	check_latch();
+	check_snapshot();
+	puts("PASS: 65536 currents, 192639 NTC resistances, compensated temperatures, "
+	     "FG faults, ADC lock and no reset, cache, profile and sysfs");
+	return 0;
+}

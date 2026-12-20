@@ -27,6 +27,15 @@ struct mt6359p_auxadc_bus {
 
 struct mt6359p_auxadc_bus *mt6359p_auxadc_get_bus(struct device *pmic);
 
+#ifdef CONFIG_MT6359P_BL8000_BATTERY
+struct mt6359p_auxadc;
+
+int mt6359p_battery_register(struct device *dev, struct mt6359p_auxadc *adc,
+			     struct mt6359p_auxadc_bus *bus);
+int mt6359p_battery_adc_mv(struct mt6359p_auxadc *adc, unsigned int id,
+			  int *mv);
+#endif
+
 enum mt6359p_lbat_level {
 	MT6359P_LBAT_NORMAL,
 	MT6359P_LBAT_LOW,
