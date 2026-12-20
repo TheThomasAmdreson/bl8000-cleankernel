@@ -18,7 +18,8 @@ static bool scp_can_send(struct mt6877_scp *scp)
 }
 
 /* Serialized by tx_lock. +8af97c/+8afbd4 clear the same request after polling. */
-int scp_awake_locked(struct mt6877_scp *scp, bool lock)
+static int scp_awake_request_locked(struct mt6877_scp *scp, bool lock,
+				    bool critical)
 {
 	u32 bit = lock ? BIT(0) : BIT(1);
 	u32 req = SCP_AWAKE_KEY | bit;
@@ -30,7 +31,7 @@ int scp_awake_locked(struct mt6877_scp *scp, bool lock)
 	if (lock && !scp_can_send(scp))
 		return -ESHUTDOWN;
 	writel(req, scp->infra + INFRA_IRQ_SET);
-	for (i = 0; i < 99999; i++) {
+	for (i = 0; i < (critical ? 99999U : 1000U); i++) {
 		if (!scp_can_send(scp)) {
 			ret = -ESHUTDOWN;
 			break;
@@ -47,11 +48,16 @@ int scp_awake_locked(struct mt6877_scp *scp, bool lock)
 		udelay(10);
 	}
 	writel(req, scp->infra + INFRA_IRQ_CLR);
-	if (ret && ret != -ESHUTDOWN) {
+	if (critical && ret && ret != -ESHUTDOWN) {
 		writel(BIT(16), scp->cfg + SCP_CFG_IRQ_SET);
 		scp_request_reset(scp, SCP_RESET_AWAKE);
 	}
 	return ret;
+}
+
+int scp_awake_locked(struct mt6877_scp *scp, bool lock)
+{
+	return scp_awake_request_locked(scp, lock, true);
 }
 
 static int scp_mailbox_write_locked(struct mt6877_scp *scp,
@@ -101,6 +107,43 @@ static int scp_mailbox_write_locked(struct mt6877_scp *scp,
 	}
 	return ret;
 }
+
+#ifdef CONFIG_BL8000_NANOHUB
+/* Only the fixed, zero-padded AP hello and two read requests are legal. */
+int scp_sensor_send_locked(struct mt6877_scp *scp, u8 handle, u8 action)
+{
+	const struct scp_pin *pin = &scp->tx[11];
+	u32 msg[SCP_LEGACY_TX_WORDS] = { 0 };
+	int ret, release;
+
+	lockdep_assert_held(&scp->tx_lock);
+	if (READ_ONCE(scp->state) != SCP_ONLINE)
+		return -ESHUTDOWN;
+	if (action == SCP_SENSOR_INIT && !handle) {
+		/* +8b9688..96a0, legacy channel 0, ID 4, u32 zero. */
+		msg[0] = 4;
+		msg[1] = sizeof(u32);
+	} else if ((action == SCP_SENSOR_INFO || action == SCP_SENSOR_DATA) &&
+		   handle < 8 && (0xbb & BIT(handle))) {
+		/* +8b9f9c..9fb0, +8b61a0..61c4, +8b6384..6388, +8b65b0. */
+		msg[0] = 3;
+		msg[1] = SCP_SENSOR_BYTES;
+		msg[2] = handle | (action << 8);
+		if (action == SCP_SENSOR_INFO)
+			msg[3] = SCP_SENSOR_NAME_ID;
+	} else {
+		return -EINVAL;
+	}
+
+	/* A diagnostic query cannot request a reset of the shared SCP. */
+	ret = scp_awake_request_locked(scp, true, false);
+	if (ret)
+		return ret;
+	ret = scp_mailbox_write_locked(scp, pin, msg, ARRAY_SIZE(msg), 0);
+	release = scp_awake_request_locked(scp, false, false);
+	return release ? release : ret;
+}
+#endif
 
 /* The VCORE transaction owns one wake request across all ID 4 attempts. */
 int scp_ipi_freq_locked(struct mt6877_scp *scp)

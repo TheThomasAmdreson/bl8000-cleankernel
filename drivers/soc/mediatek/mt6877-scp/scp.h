@@ -175,4 +175,17 @@ void scp_ready_ipi(struct mt6877_scp *scp, u32 size);
 void scp_request_reset(struct mt6877_scp *scp, enum scp_reset_reason reason);
 void scp_legacy_rx(struct mt6877_scp *scp, struct mt6877_scp_message *msg);
 
+#ifdef CONFIG_BL8000_NANOHUB
+#define SCP_SENSOR_DATA		2
+#define SCP_SENSOR_INFO		5
+#define SCP_SENSOR_INIT		6
+#define SCP_SENSOR_BYTES	48
+#define SCP_SENSOR_NAME_ID	12
+
+int scp_sensor_send_locked(struct mt6877_scp *scp, u8 handle, u8 action);
+void scp_sensors_restart(struct mt6877_scp *scp);
+void scp_sensors_receive(struct mt6877_scp *scp,
+			 const struct mt6877_scp_message *msg);
+#endif
+
 #endif

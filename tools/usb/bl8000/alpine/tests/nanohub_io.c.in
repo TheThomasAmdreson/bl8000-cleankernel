@@ -1,0 +1,609 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* CPU-only execution of the actual sensor client and mailbox submission.
+ * No filesystem, no real SCP, no optional kernel userspace interfaces.
+ */
+#include <assert.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/types.h>
+
+#ifndef EREMOTEIO
+#define EREMOTEIO 121
+#endif
+typedef uint8_t u8;
+typedef int8_t s8;
+typedef uint32_t u32;
+typedef int32_t s32;
+typedef uint64_t u64;
+#define CONFIG_BL8000_NANOHUB 1
+#define SZ_1M 0x100000
+#define SZ_16M 0x1000000
+#define IS_ALIGNED(x, a) (!((x) % (a)))
+#define BIT(n) (1U << (n))
+#define BIT_ULL(n) (1ULL << (n))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define READ_ONCE(v) (v)
+#define max(a,b) ((a) > (b) ? (a) : (b))
+#define NSEC_PER_SEC 1000000000U
+#define PAGE_SIZE 4096
+#define scnprintf snprintf
+#define mb() ((void)0)
+#define udelay(us) assert((us) == 10)
+#define usecs_to_jiffies(us) (us)
+#define msecs_to_jiffies(ms) (ms)
+#define SCP_RESET_AWAKE 1
+#define CAP_SYS_ADMIN 1
+#define capable(cap) (admin)
+static bool admin;
+
+static u64 now;
+static u64 ktime_get_boot_ns(void)
+{
+	return now;
+}
+
+static u32 get_unaligned_le32(const u8 *p)
+{
+	return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
+}
+
+static u64 get_unaligned_le64(const u8 *p)
+{
+	return get_unaligned_le32(p) | ((u64)get_unaligned_le32(p + 4) << 32);
+}
+
+static bool sysfs_streq(const char *a, const char *b)
+{
+	size_t n = strlen(b);
+
+	return !strncmp(a, b, n) && (!a[n] || !strcmp(a + n, "\n"));
+}
+
+#define DEFINE_MUTEX(name) int name
+#define DEFINE_SPINLOCK(name) int name
+#define DECLARE_COMPLETION(name) int name
+#define lockdep_assert_held(lock) assert(*(lock) == 1)
+#define spin_lock_irqsave(lock, f) \
+	do { assert(!*(lock)); *(lock) = 1; (f) = 0; } while (0)
+#define spin_unlock_irqrestore(lock, f) \
+	do { assert(*(lock) == 1 && (f) == 0); *(lock) = 0; } while (0)
+#define mutex_lock(lock) do { assert(!*(lock)); *(lock) = 1; } while (0)
+#define mutex_unlock(lock) do { assert(*(lock) == 1); *(lock) = 0; } while (0)
+#define reinit_completion(c) (*(c) = 0)
+#define complete(c) (++*(c))
+static bool mutex_trylock(int *lock)
+{
+	if (*lock)
+		return false;
+	*lock = 1;
+	return true;
+}
+
+struct kobject;
+struct kobj_attribute;
+struct scp_pin { u8 id, box, words, bit; bool ack; };
+struct scp_mailbox { u8 *base, *set; struct scp_pin *rx[32]; u32 rx_mask; };
+struct scp_block { u64 start; u8 *base; size_t size; };
+enum scp_state {
+	SCP_STOPPED, SCP_BOOTING, SCP_SYNCING,
+	SCP_ONLINE, SCP_RESETTING, SCP_FAILED,
+};
+struct mt6877_scp_message {
+	unsigned int channel, id;
+	const void *payload;
+	size_t size;
+};
+struct mt6877_scp {
+	void *dev;
+	u8 *infra, *cfg;
+	enum scp_state state;
+	int tx_lock, state_lock, ack, ack_id;
+	u32 legacy[6];
+	struct scp_block shared, blocks[SCP_BLOCKS];
+	struct scp_pin tx[SCP_IPIS], rx[SCP_IPIS];
+	struct scp_mailbox mbox[SCP_MBOXES];
+};
+
+enum iio_chan_type {
+	IIO_ACCEL, IIO_MAGN, IIO_ANGL_VEL, IIO_LIGHT, IIO_PROXIMITY, IIO_PRESSURE,
+};
+enum iio_modifier { IIO_MOD_X = 1, IIO_MOD_Y, IIO_MOD_Z };
+enum { IIO_CHAN_INFO_RAW = 0, IIO_VAL_INT = 1, INDIO_DIRECT_MODE = 1 };
+struct iio_chan_spec {
+	enum iio_chan_type type;
+	unsigned int address, info_mask_separate, modified;
+	enum iio_modifier channel2;
+};
+struct iio_dev;
+struct iio_info {
+	int (*read_raw)(struct iio_dev *, const struct iio_chan_spec *,
+			int *, int *, long);
+};
+struct sensor;
+struct iio_dev {
+	struct { void *parent; } dev;
+	const char *name;
+	const struct iio_info *info;
+	unsigned int modes, num_channels;
+	struct iio_chan_spec *channels;
+	struct sensor *priv;
+};
+static struct iio_dev devices[6];
+static unsigned int allocated;
+static bool no_memory, no_registration;
+#define iio_priv(dev) (&(dev)->priv)
+static struct iio_dev *iio_device_alloc(size_t size)
+{
+	assert(size == sizeof(struct sensor *) && allocated < ARRAY_SIZE(devices));
+	return no_memory ? NULL : &devices[allocated];
+}
+static int iio_device_register(struct iio_dev *dev)
+{
+	assert(dev == &devices[allocated] && dev->dev.parent && dev->name &&
+	       dev->priv && dev->modes == INDIO_DIRECT_MODE && dev->info);
+	if (no_registration)
+		return -EIO;
+	allocated++;
+	return 0;
+}
+static void iio_device_free(struct iio_dev *dev)
+{
+	assert(no_registration && dev == &devices[allocated]);
+}
+
+static unsigned long wait_for_completion_timeout(int *c, unsigned long timeout);
+static void scp_request_reset(struct mt6877_scp *scp, int reason);
+static u32 readl(u8 *p);
+static void writel(u32 value, u8 *p);
+static void writel_relaxed(u32 value, u8 *p);
+
+/* DRIVER */
+
+static struct mt6877_scp chip;
+static u8 pool[0x320000], infra[0xb20], cfg[0x100], tx[256], doorbell[4];
+static unsigned int sends, resets, forced, writes, reads;
+static u32 awake;
+static bool pending, busy, init_seen;
+static u64 stamp;
+static u8 packet[48];
+static enum {
+	OK, REJECT_PRESSURE, EMPTY_NAME, BAD_NAME, FULL_NAME, NO_NOTIFY,
+	TIMEOUT, LATE, REBOOT, WRONG_HANDLE, WRONG_ACTION, WRONG_SUB,
+	SHORT, LONG, DOUBLE, BAD_WAKE, BAD_RELEASE, ERR_DATA, KEY_ERROR,
+} behavior;
+
+static void receive(const void *payload, size_t size)
+{
+	const struct mt6877_scp_message msg = {
+		.channel = 0, .id = 3, .payload = payload, .size = size,
+	};
+
+	scp_sensors_receive(&chip, &msg);
+}
+
+static void scp_request_reset(struct mt6877_scp *scp, int reason)
+{
+	assert(scp == &chip && reason == SCP_RESET_AWAKE);
+	resets++;
+}
+
+static unsigned long wait_for_completion_timeout(int *c, unsigned long timeout)
+{
+	assert(c == &answer && timeout == 500 && !chip.tx_lock && !reply_lock);
+	if (pending) {
+		pending = false;
+		if (behavior == LATE) {
+			receive(packet, 48);
+			return 0;
+		}
+		assert(behavior == REBOOT);
+		chip.state = SCP_RESETTING;
+		scp_sensors_restart(&chip);
+		chip.state = SCP_ONLINE;
+	}
+	if (!*c)
+		return 0;
+	assert(*c == 1);
+	*c = 0;
+	return 1;
+}
+
+static u32 readl(u8 *p)
+{
+	assert(chip.tx_lock);
+	reads++;
+	if (p == doorbell)
+		return busy ? 1 : 0;
+	assert(p == infra + INFRA_IRQ_SET);
+	if (behavior == KEY_ERROR)
+		return 0;
+	if ((behavior == BAD_WAKE && awake == 0xa1) ||
+	    (behavior == BAD_RELEASE && awake == 0xa2))
+		return awake;
+	return 0xa0;
+}
+
+static void writel_relaxed(u32 value, u8 *p)
+{
+	assert(chip.tx_lock && chip.state_lock && p == tx + writes * 4);
+	assert(writes < 34);
+	memcpy(p, &value, sizeof(value));
+	writes++;
+}
+
+static void respond(void)
+{
+	unsigned int i;
+	u32 id = get_unaligned_le32(tx);
+	u32 n = get_unaligned_le32(tx + 4);
+	u8 h = tx[8], a = tx[9];
+
+	assert(writes == 34 && query_lock && !reply_lock);
+	writes = 0;
+	sends++;
+	memset(packet, 0, sizeof(packet));
+	for (i = 0; i < 128; i++) {
+		if (id == 3 && (i < 2 || (i == 4 && a == 5)))
+			continue;
+		assert(tx[8 + i] == 0);
+	}
+	if (id == 4) {
+		assert(n == 4);
+		packet[1] = 6;
+		if (behavior != NO_NOTIFY && !init_seen)
+			receive(packet, sizeof(packet));
+		return;
+	}
+	assert(id == 3 && n == 48 && (a == 5 || a == 2));
+	assert(h == 0 || h == 1 || h == 3 || h == 4 || h == 5 || h == 7);
+	assert(link_state.announced && link_state.initialized);
+	packet[0] = h;
+	packet[1] = a;
+	if (a == 5) {
+		assert(tx[12] == 12);
+		packet[4] = 12;
+		snprintf((char *)packet + 8, 16, "Sim#%u", h);
+		if (behavior == REJECT_PRESSURE && h == 5)
+			packet[2] = 0xfd;
+		if (behavior == EMPTY_NAME)
+			memset(packet + 8, 0, 16);
+		if (behavior == BAD_NAME)
+			packet[9] = '\n';
+		if (behavior == FULL_NAME)
+			memset(packet + 8, 'A', 16);
+	} else {
+		const s32 xyz[] = { -100, 200, -2147483647 };
+
+		memcpy(packet + 8, &stamp, 8);
+		memcpy(packet + 16, xyz, 12);
+		if (behavior == ERR_DATA)
+			packet[2] = 2;
+	}
+	switch (behavior) {
+	case TIMEOUT: return;
+	case REBOOT:
+	case LATE: pending = true; return;
+	case WRONG_HANDLE: packet[0] = 9; break;
+	case WRONG_ACTION: packet[1] = 8; break;
+	case WRONG_SUB: packet[4] = 4; break;
+	case SHORT: receive(packet, 47); return;
+	case LONG: receive(packet, 49); return;
+	case DOUBLE: receive(packet, 48); break;
+	default: break;
+	}
+	receive(packet, sizeof(packet));
+}
+
+static void writel(u32 value, u8 *p)
+{
+	assert(chip.tx_lock);
+	if (p == infra + INFRA_IRQ_SET) {
+		assert(!awake && (value == 0xa1 || value == 0xa2));
+		awake = value;
+	} else if (p == infra + INFRA_IRQ_CLR) {
+		assert(awake == value);
+		awake = 0;
+	} else if (p == cfg + SCP_CFG_IRQ_SET) {
+		assert(value == BIT(16));
+		forced++;
+	} else {
+		assert(p == doorbell && value == 1 && chip.state_lock);
+		respond();
+	}
+}
+
+static void reboot(void)
+{
+	const u32 sizes[] = { 0, 0x4e300, 0x100000, 0x180000, 0x19000,
+			      0, 0, 0x19000, 0, 0, 0, 0, 0 };
+	size_t pos = 0;
+	unsigned int i;
+
+	memset(&chip, 0, sizeof(chip));
+	chip.dev = &chip;
+	chip.infra = infra;
+	chip.cfg = cfg;
+	chip.shared = (struct scp_block){ 0x60000000, pool, sizeof(pool) };
+	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
+		chip.blocks[i].start = 0x60000000 + pos;
+		chip.blocks[i].base = pool + pos;
+		chip.blocks[i].size = sizes[i];
+		pos += sizes[i];
+	}
+	chip.legacy[0] = 11;
+	chip.legacy[2] = 12;
+	chip.tx[11] = (struct scp_pin){ 11, 2, 34, 0, false };
+	chip.rx[12] = (struct scp_pin){ 12, 2, 30, 17, false };
+	chip.mbox[2].rx[17] = &chip.rx[12];
+	chip.mbox[2].rx_mask = BIT(17);
+	chip.mbox[2].base = tx;
+	chip.mbox[2].set = doorbell;
+	scp_sensors_restart(&chip);
+	chip.state = SCP_ONLINE;
+	sends = reads = 0;
+	behavior = OK;
+	now = 1000000000ULL;
+	stamp = 0x1122334455667788ULL;
+	admin = board_ok = true;
+	pending = busy = init_seen = false;
+}
+
+static ssize_t query(const char *cmd)
+{
+	ssize_t ret = query_store(NULL, NULL, cmd, strlen(cmd));
+
+	assert(!reply_lock && !chip.state_lock && !query_lock &&
+	       !chip.tx_lock && !awake && !resets && !forced && !writes);
+	return ret;
+}
+
+static void passive(char *buf)
+{
+	unsigned int n = reads, m = sends;
+
+	assert(status_show(NULL, NULL, buf) > 0);
+	assert(reads == n && sends == m);
+}
+
+static void test_guard(void)
+{
+	char buf[PAGE_SIZE];
+	struct mt6877_scp_message unrelated = {
+		.channel = 1, .id = 3, .payload = packet, .size = 48,
+	};
+
+	passive(buf);
+	assert(strstr(buf, "scp=missing"));
+	admin = board_ok = true;
+	assert(query("identify") == -ENODEV);
+	reboot();
+	admin = false;
+	assert(query("accel") == -EPERM);
+	admin = true;
+	board_ok = false;
+	assert(query("mag") == -ENODEV);
+	board_ok = true;
+	assert(query("start") == -EINVAL);
+	assert(query("") == -EINVAL);
+	assert(query("accel\n\n") == -EINVAL);
+	assert(query_store(NULL, NULL, "gyro\0!", 6) == -EINVAL);
+	assert(query("01234567890") == -EINVAL);
+	chip.state = SCP_SYNCING;
+	assert(query("identify") == -ESHUTDOWN);
+	chip.state = SCP_ONLINE;
+	chip.blocks[3].size++;
+	passive(buf);
+	assert(strstr(buf, "layout=mismatch"));
+	assert(query("identify") == -EINVAL);
+	chip.blocks[3].size--;
+	chip.blocks[2].base++;
+	assert(query("accel") == -EINVAL);
+	chip.blocks[2].base--;
+	chip.shared.start = ~0ULL;
+	assert(query("mag") == -EINVAL);
+	chip.shared.start = 0x60000000;
+	chip.rx[12].bit = 18;
+	passive(buf);
+	assert(strstr(buf, "ipi=mismatch"));
+	assert(query("mag") == -EINVAL);
+	chip.rx[12].bit = 17;
+	chip.mbox[2].rx_mask |= 1;
+	assert(query("mag") == -EINVAL);
+	chip.mbox[2].rx_mask &= ~1U;
+	chip.tx_lock = 1;
+	assert(query_store(NULL, NULL, "mag", 3) == -EBUSY);
+	assert(scp_sensor_send_locked(&chip, 9, 2) == -EINVAL);
+	assert(scp_sensor_send_locked(&chip, 2, 5) == -EINVAL);
+	assert(scp_sensor_send_locked(&chip, 3, 4) == -EINVAL);
+	assert(scp_sensor_send_locked(&chip, 1, 6) == -EINVAL);
+	chip.tx_lock = 0;
+	query_lock = 1;
+	assert(query_store(NULL, NULL, "mag", 3) == -EBUSY);
+	query_lock = 0;
+	scp_sensors_receive(&chip, &unrelated);
+	unrelated.channel = 0;
+	unrelated.id = 1;
+	scp_sensors_receive(&chip, &unrelated);
+	assert(!link_state.blocked && !reads && !sends);
+	busy = true;
+	assert(query("identify") == -EBUSY && !sends && !link_state.blocked);
+}
+
+static void test_samples(void)
+{
+	const u8 handles[] = { 0, 1, 3, 4, 7, 5 };
+	const char *const labels[] = {
+		"accel", "mag", "gyro", "light", "proximity", "pressure",
+	};
+	const char *const names[] = {
+		"bl8000-scp-accel", "bl8000-scp-mag", "bl8000-scp-gyro",
+		"bl8000-scp-light", "bl8000-scp-proximity", "bl8000-scp-pressure",
+	};
+	const s32 xyz[] = { -100, 200, -2147483647 };
+	unsigned int i, j;
+	char buf[PAGE_SIZE];
+	int value;
+
+	reboot();
+	chip.state = SCP_BOOTING;
+	receive((const u8[]){ 0, 6, 0 }, 3);
+	chip.state = SCP_ONLINE;
+	init_seen = true;
+	assert(query("identify\n") == 9 && sends == 6 && !allocated);
+	assert(query("identify") == 8 && sends == 6);
+	assert(results_show(NULL, NULL, buf) > 0);
+	assert(strstr(buf, "gyro id=3 model=Sim_3 info=ok iio=0 sample=none"));
+	for (i = 0; i < ARRAY_SIZE(labels); i++) {
+		struct iio_dev *dev = &devices[i];
+		unsigned int n;
+
+		assert(sensors[i].handle == handles[i]);
+		assert(query(labels[i]) == (ssize_t)strlen(labels[i]));
+		n = sends;
+		assert(n == i + 7 + (i == 5) && allocated == i + 1);
+		assert(!strcmp(dev->name, names[i]));
+		assert(dev->num_channels == (i < 3 ? 3 : 1));
+		for (j = 0; j < dev->num_channels; j++) {
+			struct iio_chan_spec *chan = &dev->channels[j];
+
+			assert((unsigned int)chan->type == i);
+			assert(chan->modified == (i < 3));
+			if (chan->modified)
+				assert((int)chan->channel2 == IIO_MOD_X + (int)j);
+			assert(dev->info->read_raw(dev, chan, &value, NULL, 0)
+			       == IIO_VAL_INT);
+			assert(value == xyz[j]);
+			assert(dev->info->read_raw(dev, chan, &value, NULL, 9)
+			       == -EINVAL);
+		}
+		assert(sends == n);
+	}
+	passive(buf);
+	assert(strstr(buf, "scp=online board=ok ipi=ok layout=ok"));
+	assert(strstr(buf, "sent=13 replies=12 signals=1 rejected=0 last=0"));
+	assert(results_show(NULL, NULL, buf) > 0);
+	assert(strstr(buf, "accel id=0 model=Sim_0 info=ok iio=1 sample=ok"));
+	assert(strstr(buf, "stamp=1234605616436508552 raw=-100,200,-2147483647"));
+	assert(strstr(buf, "pressure id=5 model=Sim_5 info=ok iio=1 sample=ok"));
+	assert(strstr(buf, "raw=-100 prox_event=200\n"));
+	assert(strstr(buf, "sample=ok hf_div=1000000 err=0"));
+	assert(strstr(buf, "raw=-100\n"));
+	assert(query("accel") == -EAGAIN);
+	assert(sensor_read_raw(&devices[0], &devices[0].channels[0],
+			       &value, NULL, 0) == -ENODATA);
+	stamp++;
+	assert(query("accel") == 5 && allocated == 6);
+	now += 5ULL * NSEC_PER_SEC + 1;
+	assert(sensor_read_raw(&devices[0], &devices[0].channels[0],
+			       &value, NULL, 0) == -ENODATA);
+	assert(results_show(NULL, NULL, buf) > 0 && !strstr(buf, " raw="));
+	stamp = 0;
+	assert(query("accel") == -ENODATA);
+	stamp = BIT_ULL(63);
+	assert(query("accel") == -ENODATA);
+	reboot();
+	assert(results_show(NULL, NULL, buf) > 0 && !strstr(buf, "Sim_"));
+	assert(sensor_read_raw(&devices[0], &devices[0].channels[0],
+			       &value, NULL, 0) == -ENODATA);
+	assert(!sends && !reads);
+}
+
+static void test_identity(void)
+{
+	char buf[PAGE_SIZE];
+
+	reboot();
+	behavior = EMPTY_NAME;
+	assert(query("identify") == -ENODATA && sends == 6 && !allocated);
+	behavior = BAD_NAME;
+	assert(query("gyro") == -EBADMSG && sends == 7);
+	behavior = FULL_NAME;
+	no_memory = true;
+	assert(query("gyro") == 4 && !allocated);
+	assert(results_show(NULL, NULL, buf) > 0);
+	assert(strstr(buf, "model=AAAAAAAAAAAAAAAA info=ok iio=0 sample=ok"));
+	assert(strstr(buf, "iio_err=-12"));
+	no_memory = false;
+	no_registration = true;
+	stamp++;
+	assert(query("gyro") == 4 && !allocated && sensors[2].sample.iio_error == -EIO);
+	no_registration = false;
+	behavior = ERR_DATA;
+	assert(query("gyro") == -EREMOTEIO && !allocated);
+	assert(results_show(NULL, NULL, buf) > 0 && strstr(buf, "remote=2"));
+	reboot();
+	behavior = REJECT_PRESSURE;
+	assert(query("identify") == 8 && sends == 6);
+	assert(results_show(NULL, NULL, buf) > 0);
+	assert(strstr(buf, "pressure id=5 model=- info=none"));
+	assert(query("pressure") == -EREMOTEIO && sends == 7);
+	assert(results_show(NULL, NULL, buf) > 0);
+	assert(strstr(buf, "pressure id=5 model=- info=failed"));
+	assert(strstr(buf, "remote=-3") && !strstr(buf, " raw="));
+}
+
+static void test_replies(void)
+{
+	const struct { int kind, error; } faults[] = {
+		{ NO_NOTIFY, -ETIMEDOUT }, { TIMEOUT, -ETIMEDOUT },
+		{ LATE, -ETIMEDOUT }, { WRONG_HANDLE, -EPROTO },
+		{ WRONG_ACTION, -EPROTO }, { WRONG_SUB, -EPROTO },
+		{ SHORT, -EPROTO }, { LONG, -EPROTO }, { DOUBLE, -EPROTO },
+		{ BAD_WAKE, -ETIMEDOUT }, { BAD_RELEASE, -ETIMEDOUT },
+		{ KEY_ERROR, -EIO },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(faults); i++) {
+		unsigned int count;
+
+		reboot();
+		behavior = faults[i].kind;
+		assert(query("light") == faults[i].error);
+		assert(link_state.blocked == faults[i].error);
+		count = sends;
+		behavior = OK;
+		receive((const u8[]){ 0, 6, 0 }, 3);
+		receive(packet, 48);
+		assert(query("light") == faults[i].error && sends == count);
+	}
+	reboot();
+	behavior = REBOOT;
+	assert(query("gyro") == -ESHUTDOWN);
+	assert(!link_state.blocked && !link_state.initialized);
+	reboot();
+	receive((const u8[]){ 0, 6, 4 }, 3);
+	assert(query("proximity") == -EPROTO && !sends && !reads);
+	reboot();
+	receive(NULL, 48);
+	assert(query("identify") == -EPROTO && !sends && !reads);
+	reboot();
+	for (i = 0; i < 48; i++) {
+		reboot();
+		receive(packet, i);
+		assert(query("identify") == -EPROTO && !sends);
+	}
+	/* The original recovery path is still used by critical SCP clients. */
+	reboot();
+	behavior = KEY_ERROR;
+	chip.tx_lock = 1;
+	assert(scp_awake_locked(&chip, true) == -EIO);
+	assert(resets == 1 && forced == 1);
+}
+
+int main(void)
+{
+	memset(pool, 0x5a, sizeof(pool));
+	test_guard();
+	test_identity();
+	test_samples();
+	test_replies();
+	for (size_t i = 0; i < sizeof(pool); i++)
+		assert(pool[i] == 0x5a);
+	puts("BL8000 NanoHub: mailbox, handshake, six raw snapshots, errors, stale ACK and reset checks passed");
+	return 0;
+}
