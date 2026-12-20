@@ -7,6 +7,7 @@ power_supply-$(CONFIG_LEDS_TRIGGERS)	+= power_supply_leds.o
 
 obj-$(CONFIG_POWER_SUPPLY)	+= power_supply.o
 obj-$(CONFIG_MT6359P_BL8000_BATTERY) += mt6359p-battery.o
+obj-$(CONFIG_BL8000_SC8541_STATUS) += bl8000-sc8541.o
 obj-$(CONFIG_MFD_MT6360_PMU)	+= mt6360_pmu.o
 obj-$(CONFIG_MT6360_PMU_CHARGER_TYPE_DETECT) += mt6360_bc12.o
 obj-$(CONFIG_GENERIC_ADC_BATTERY)	+= generic-adc-battery.o
