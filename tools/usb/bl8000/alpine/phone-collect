@@ -1,0 +1,49 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Run once from trusted local ACM. Use the existing RAM history, not a cable test.
+set -eu
+umask 077
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+unset LD_LIBRARY_PATH LD_PRELOAD
+stop() { echo "phone-collect: $*" >&2; exit 1; }
+[ "$#" -eq 0 ] || stop 'No arguments expected.'
+[ "$(id -u)" = 0 ] || stop 'Use the local root ACM session.'
+[ "$(uname -m)" = aarch64 ] || stop 'Expected AArch64.'
+version=$(uname -r)
+case "$version" in
+    4.19.191-bl8000-0.4.2|4.19.191-bl8000-0.5) ;;
+    *) stop 'Expected BL8000 Alpine 0.4.2 or 0.5.' ;;
+esac
+[ -x /sbin/phone ] && [ -d /run/bl8000 ] || stop 'Incomplete Alpine environment.'
+[ "$(stat -c '%u:%a' /run)" = 0:755 ] || stop 'Unexpected ownership or permissions of /run.'
+dest=$(mktemp /run/bl8000-report.XXXXXX) || stop 'Cannot create report.'
+failed=0
+section() {
+    printf '\n--- phone %s ---\n' "$1"
+    if /sbin/phone "$1" </dev/null; then
+        printf 'result=ok\n'
+    else
+        printf 'result=unavailable rc=%s\n' "$?"
+        failed=$((failed+1))
+    fi
+}
+{
+    printf 'BL8000 snapshot v1\nkernel=%s\n' "$version"
+    read -r up rest </proc/uptime
+    printf 'uptime_s=%s\n' "$up"
+    section history
+    section heat
+    section display
+    section touch
+    section storage
+    if [ "$version" = 4.19.191-bl8000-0.5 ]; then
+        section battery
+        section sensors
+    fi
+    printf '\nend missing_sections=%s\n' "$failed"
+} >"$dest" 2>&1
+# Root retains ownership, lab gets read-only SFTP access on this boot.
+chgrp 2200 "$dest" && chmod 0640 "$dest" || stop "Private report left at $dest"
+printf 'RAM report %s (missing sections: %s)\n' "$dest" "$failed"
+sha256sum "$dest"
+printf 'SFTP: get %s bl8000-report.txt\n' "$dest"

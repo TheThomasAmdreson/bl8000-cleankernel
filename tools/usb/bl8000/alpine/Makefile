@@ -17,6 +17,8 @@ $(OUT)/phone: $(SOURCES) $(DRM_HEADERS) phone.h press.h pixels.h idle_policy.h M
 check: $(OUT)/press-test
 	"$(OUT)/press-test"
 	sh -n init
+	sh -n phone-collect
+	python3 -B tests/test_collect.py
 	sh -n usb.sh
 	sh -n ssh.sh
 	bash -n arch-link.sh

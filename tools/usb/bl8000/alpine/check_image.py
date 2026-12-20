@@ -83,11 +83,11 @@ def verify(image, mode, config=None, image_raw=None, phone=None, keep_overlay=Fa
     pack.check_phone(nodes["sbin/phone"].data)
     if phone is not None:
         pack.require(nodes["sbin/phone"].data == phone, "phone binary mismatch")
-    for path in ("init", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "etc/mdev.conf",
+    for path in ("init", "sbin/phone-collect", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "etc/mdev.conf",
                  "etc/ssh/sshd_config"):
         target = pack.ASSETS / Path(path).name
         pack.require(nodes[path].data == target.read_bytes(), f"wrong content: {path}")
-    for path in ("init", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "sbin/phone",
+    for path in ("init", "sbin/phone-collect", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "sbin/phone",
                  "usr/bin/ssh-keygen", "usr/sbin/sshd", "usr/lib/ssh/sshd-auth",
                  "usr/lib/ssh/sshd-session"):
         n = nodes[path]

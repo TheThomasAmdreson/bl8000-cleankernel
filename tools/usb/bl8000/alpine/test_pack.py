@@ -151,7 +151,7 @@ class PinnedArchive(unittest.TestCase):
         self.assertEqual(len(before), 516)
         with tempfile.TemporaryDirectory() as tmp:
             assets = Path(tmp)
-            for name in ("init", "usb.sh", "ssh.sh", "sshd_config", "mdev.conf"):
+            for name in ("init", "phone-collect", "usb.sh", "ssh.sh", "sshd_config", "mdev.conf"):
                 (assets / name).write_bytes(b"# " + name.encode() + b"\n")
             for mode, key in (("ncm", None), ("ecm", KEY), ("acm", None)):
                 with self.subTest(mode=mode):
@@ -184,7 +184,8 @@ class PinnedArchive(unittest.TestCase):
                     self.assertEqual(nodes["etc/ssh/sshd_config"].mode, 0o100600)
                     self.assertEqual(nodes["etc/mdev.conf"].mode, 0o100644)
                     self.assertEqual(nodes["var/empty"].mode, 0o40755)
-                    for name in ("init", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "sbin/phone"):
+                    for name in ("init", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "sbin/phone",
+                                 "sbin/phone-collect"):
                         self.assertEqual(nodes[name].mode, 0o100755)
                     for path, data in pack.ssh_programs(apks):
                         self.assertEqual(nodes[path].mode, 0o100755)

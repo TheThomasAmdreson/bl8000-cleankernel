@@ -261,6 +261,7 @@ def populate(nodes, phone, usb, key, apks, assets):
         nodes[path] = replace(base, data=base.data + record)
     add("home/lab", mode=0o700, kind=stat.S_IFDIR, owner=2200)
     add("sbin/phone", phone)
+    add("sbin/phone-collect", read(assets / "phone-collect", 65536))
     add("etc/mdev.conf", read(assets / "mdev.conf", 65536), 0o644)
     for script in ("usb.sh", "ssh.sh"):
         add("lib/bl8000/" + script, read(assets / script, 65536))
