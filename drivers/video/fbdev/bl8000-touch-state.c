@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Passive BL8000 board inspection. No SPI, GPIO, IRQ or pinctrl requests. */
+#include <linux/bl8000-spi1.h>
 #include <linux/cache.h>
 #include <linux/err.h>
 #include <linux/init.h>
@@ -17,6 +18,11 @@
 
 static struct regmap *touch_gpio __ro_after_init;
 static const char *touch_stage __ro_after_init = "board";
+
+struct regmap *bl8000_touch_gpio_map(void)
+{
+	return touch_gpio;
+}
 
 static bool __init exact_cell(struct device_node *np, const char *key, u32 want)
 {

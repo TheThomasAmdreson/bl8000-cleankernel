@@ -11,6 +11,17 @@ menuconfig INPUT_TOUCHSCREEN
 
 if INPUT_TOUCHSCREEN
 
+config TOUCHSCREEN_BL8000_ILI
+	bool "Blackview BL8000 main Ilitek touchscreen (explicit start)"
+	depends on INPUT=y && BACKLIGHT_BL8000 && PINCTRL_MT6877
+	depends on GPIOLIB && OF_GPIO && HAS_IOMEM && !CPU_BIG_ENDIAN
+	depends on SPI_MT65XX=n
+	help
+	  Adopt a running Ilitek controller only after matching the BL8000
+	  SPI1 wiring, querying its live format and checking the main panel.
+	  A local administrator must explicitly request a session. No boot
+	  transactions, rear panel probing or persistent firmware updates.
+
 config TOUCHSCREEN_PROPERTIES
 	def_tristate INPUT
 	depends on INPUT

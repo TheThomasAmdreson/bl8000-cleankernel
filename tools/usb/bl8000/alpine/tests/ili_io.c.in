@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <assert.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <limits.h>
+#include <string.h>
+#include <sys/types.h>
+#include "bl8000-ili-report.h"
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef int atomic_t;
+typedef int irqreturn_t;
+struct completion { bool ready; };
+struct kobject { int n; };
+struct kobj_attribute { int n; };
+struct work_struct { void (*fn)(struct work_struct *); bool pending; };
+struct regmap { int n; };
+struct device_node { int n; };
+struct bl8000_spi1 { bool claimed; };
+#define BL8000_SPI1_MAX_LEN 64
+#define CAP_SYS_ADMIN 21
+#define PAGE_SIZE 4096
+#define U32_MAX UINT32_MAX
+#define WRITE_ONCE(a,b) ((a)=(b))
+#define READ_ONCE(a) (a)
+#define smp_load_acquire(p) (*(p))
+#define smp_store_release(p,x) (*(p)=(x))
+#define atomic_set(p,v) (*(p)=(v))
+#define init_completion(p) ((p)->ready=false)
+#define reinit_completion(p) init_completion(p)
+#define complete(p) ((p)->ready=true)
+#define msecs_to_jiffies(t) (t)
+#define usleep_range(lo,hi) assert((lo)==1000||(lo)==5000||(lo)==10000)
+#define DECLARE_WORK(n,f) struct work_struct n={f,false}
+#define schedule_work(w) ((w)->pending=true)
+#define DEFINE_MUTEX(n) int n
+#define mutex_lock(p) assert(++*(p)==1)
+#define mutex_unlock(p) assert(--*(p)==0)
+#define HZ 250U
+#define time_after_eq(a,b) ((a)>=(b))
+#define BIT(x) (1U<<(x))
+#define GENMASK(a,b) ((~0U>>(31-(a)))&(~0U<<(b)))
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define IS_ERR(p) ((uintptr_t)(p)>=(uintptr_t)-4095)
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+#define scnprintf snprintf
+#define hweight32 __builtin_popcount
+#define sysfs_streq(a,b) (!strcmp((a),(b)))
+#define capable(x) admin
+#define IRQF_TRIGGER_FALLING 2
+#define IRQF_ONESHOT 0x2000
+#define IRQ_HANDLED 1
+#define IRQ_WAKE_THREAD 2
+#define BUS_SPI 0x1c
+#define ABS_MT_POSITION_X 53
+#define ABS_MT_POSITION_Y 54
+#define INPUT_MT_DIRECT 2
+#define INPUT_MT_DROP_UNUSED 4
+#define MT_TOOL_FINGER 0
+#define GPIOF_IN 1
+#define gpio_is_valid(g) ((g)>=0)
+#define gpio_to_irq(g) ((g)+1000)
+#define bl8000_display_ready() display_error
+
+static struct regmap map;
+static struct device_node node;
+static struct bl8000_spi1 spi;
+static bool admin=true, root_ok=true, avdd, reset_ok=true, irq_live, enabled;
+static int display_error, gpio_irq, gpio_power, posted, changes, transfers, fail_at;
+static unsigned long jiffies;
+static unsigned command, report, pid_reads, ice, response;
+static int fail;
+enum { NORMAL, TIMEOUT, ACK, CORE, AXES, PANEL, PIXELS, FORMAT, HEADER,
+       PID_CHANGED, IRQ_CLAIM, REGISTRATION, INPUT_ALLOC, SPI_BUSY, SHIFT, BAD_CSUM,
+       AVDD_LOW, RELEASE_FAIL, DIRECTION };
+static int atomic_cmpxchg(atomic_t *v,int old,int now)
+{
+    int got=*v;
+    if(got==old)*v=now;
+    return got;
+}
+static u32 get_unaligned_be32(const u8 *x)
+{
+    return ((u32)x[0]<<24)|(x[1]<<16)|(x[2]<<8)|x[3];
+}
+static u32 get_unaligned_le32(const u8 *x)
+{
+    return ((u32)x[3]<<24)|(x[2]<<16)|(x[1]<<8)|x[0];
+}
+static u16 get_unaligned_be16(const u8 *x){return (x[0]<<8)|x[1];}
+static u16 get_unaligned_le16(const u8 *x){return (x[1]<<8)|x[0];}
+static bool wait_for_completion_timeout(struct completion *c,unsigned long ms)
+{
+    assert(ms==600);
+    return c->ready;
+}
+static struct regmap *bl8000_touch_gpio_map(void){return root_ok ? &map : NULL;}
+static int regmap_read(struct regmap *m,unsigned int reg,u32 *v)
+{
+    assert(m==&map);
+    switch(reg) {
+    case 0x310:case 0x330:case 0x3d0:*v=0;break;
+    case 0:*v=BIT(25);break;
+    case 0x100:*v=reset_ok?BIT(25):0;break;
+    case 0x030:*v=BIT(14);break;
+    case 0x130:*v=avdd?BIT(14):0;break;
+    default:assert(0);
+    }
+    return 0;
+}
+static struct device_node *of_find_node_by_path(const char *n)
+{assert(!strcmp(n,"/spi1@11010000/ilitek@0"));return &node;}
+static int of_get_named_gpio(struct device_node *n,const char *name,int id)
+{
+    assert(n==&node&&!id);
+    if(!strcmp(name,"touch,irq-gpio")) return 314;
+    assert(!strcmp(name,"touch,avdd-gpio"));return 410;
+}
+static void of_node_put(struct device_node *n){assert(n==&node);}
+static int gpio_request(int n,const char *name){assert(n==410&&!gpio_power++);return 0;}
+static int gpio_request_one(int n,int mode,const char *name)
+{assert(n==314&&mode==GPIOF_IN&&!gpio_irq++);return 0;}
+static void gpio_free(int n)
+{
+    if(n==314)assert(gpio_irq--==1);
+    else assert(n==410&&gpio_power--==1);
+}
+static int gpio_direction_output(int n,int v)
+{
+    assert(n==410&&v==1&&gpio_power);
+    if(fail==DIRECTION)return -EIO;
+    if(fail!=AVDD_LOW)avdd=true;
+    changes++;return 0;
+}
+static void gpio_set_value(int n,int v)
+{
+    assert(n==410&&gpio_power);
+    if(fail!=AVDD_LOW&&(v||fail!=RELEASE_FAIL))avdd=v;
+    changes++;
+}
+static void disable_irq_nosync(int i){assert(i==1314&&irq_live);enabled=false;}
+static void free_irq(int i,void *d){assert(i==1314&&irq_live);enabled=irq_live=false;}
+static int request_threaded_irq(int i,int (*top)(int,void *),int (*thread)(int,void *),
+                                int flags,const char *name,void *d)
+{
+    assert(i==1314&&flags==(2|0x2000)&&!irq_live);
+    if(fail==IRQ_CLAIM)return -EBUSY;
+    irq_live=enabled=true;
+    return 0;
+}
+struct input_dev {
+    const char *name,*phys;
+    struct { int bustype; } id;
+    unsigned slot,mask;
+    bool registered;
+};
+static struct input_dev *input_allocate_device(void)
+{return fail==INPUT_ALLOC?NULL:calloc(1,sizeof(struct input_dev));}
+static int input_mt_init_slots(struct input_dev *d,unsigned n,int flags)
+{assert(n==10&&flags==6);return 0;}
+static void input_set_abs_params(struct input_dev *d,int code,int lo,int hi,int f,int z)
+{assert(!lo&&!f&&!z);assert((code==53&&hi==1079)||(code==54&&hi==2459));}
+static int input_register_device(struct input_dev *d)
+{
+    assert(!d->registered&&d->id.bustype==BUS_SPI&&response==4);
+    if(fail==REGISTRATION)return -EINVAL;
+    d->registered=true;return 0;
+}
+static void input_free_device(struct input_dev *d){assert(!d->registered);free(d);}
+static void input_unregister_device(struct input_dev *d)
+{assert(d->registered&&!d->mask&&!posted);free(d);}
+static void input_mt_slot(struct input_dev *d,unsigned i){assert(i<10);d->slot=i;}
+static void input_mt_report_slot_state(struct input_dev *d,int tool,bool on)
+{assert(on&&d->registered&&tool==0);d->mask|=BIT(d->slot);}
+static void input_report_abs(struct input_dev *d,int code,int value)
+{assert(value>=0&&value<=(code==53?1079:2459));}
+static void input_mt_sync_frame(struct input_dev *d){assert(d->registered);}
+static void input_sync(struct input_dev *d){posted=d->mask;d->mask=0;}
+static struct bl8000_spi1 *bl8000_spi1_open(void)
+{
+    assert(!spi.claimed);
+    if(fail==SPI_BUSY)return (void *)(intptr_t)-EBUSY;
+    spi.claimed=true;return &spi;
+}
+static void bl8000_spi1_close(struct bl8000_spi1 *b)
+{assert(b==&spi&&spi.claimed&&!irq_live);b->claimed=false;}
+static int bl8000_spi1_xfer(struct bl8000_spi1 *,const u8 *,u8 *,size_t);
+
+/* PROTOCOL */
+/* DRIVER */
+
+static int bl8000_spi1_xfer(struct bl8000_spi1 *b,const u8 *tx,u8 *rx,size_t n)
+{
+    static const u8 order[]={0x24,0x20,0x29,0x37};
+    assert(b==&spi&&spi.claimed&&avdd&&reset_ok&&n<=64&&n);
+    memset(rx,0,n);
+    transfers++;
+    if(tx[0]==0x82&&n==5&&tx[1]==0x1b) {
+        assert(!memcmp(tx,"\x82\x1b\x62\x10\x18",5));
+        ice=0;return transfers==fail_at?-EIO:0;
+    }
+    if(transfers==fail_at)return -EIO;
+    if(!irq_live) {
+        assert(n==5);
+        if(tx[0]==0x82&&tx[1]==0x1f){
+            assert(!ice&&!memcmp(tx,"\x82\x1f\x62\x10\x18",5));
+            ice=1;
+        }else if(tx[0]==0x82){
+            assert(ice==1&&!memcmp(tx,"\x82\x25\x9c\x00\x04",5));
+            ice=2;
+        }else{
+            assert(ice==2&&!memcmp(tx,"\x83\0\0\0\0",5));
+            ice=1;
+            memcpy(rx+1,"\x01\x10\x07\x78",4);
+            if(++pid_reads==2&&fail==PID_CHANGED)rx[1]++;
+        }
+        return 0;
+    }
+    rx[1]=fail==ACK?0:0xa3;
+    if(tx[0]==0x82&&n==4&&tx[2]==0) {
+        assert(!memcmp(tx,"\x82\0\0\0",4));
+        return 0;
+    }
+    if(tx[0]==0x82) {
+        assert(response<4&&tx[1]==0);
+        if(n==5){
+            assert(tx[2]==2&&tx[3]==0xf6&&tx[4]==order[response]&&response<2);
+            assert(!command);command=0xf6;
+        }else{
+            assert(n==4&&tx[2]==1&&tx[3]==order[response]);
+            assert(command==(response<2?0xf6:0));command=tx[3];
+            if(fail!=TIMEOUT)assert(ili_irq(1314,&panel)==IRQ_HANDLED);
+        }
+        return 0;
+    }
+    assert(tx[0]==0x83);
+    for(size_t i=1;i<n;i++)assert(tx[i]==0);
+    u8 *d=rx+3;
+    switch(command) {
+    case 0x24:assert(n==9);memcpy(d,"\x24\x02\0\x01\0\0",6);if(fail==CORE)d[1]=0;break;
+    case 0x20:assert(n==17);memcpy(d,"\x20\0\0\xff\x07\xff\x07",7);if(fail==AXES)d[3]=0;break;
+    case 0x29:assert(n==9);memcpy(d,"\x29\x04\x38\x09\x9c\0",6);
+        if(fail==PANEL)d[1]=5;
+        if(fail==PIXELS)d[5]=1;
+        break;
+    case 0x37:assert(n==5);d[0]=0x37;d[1]=fail==FORMAT?0x38:0xf8;break;
+    default:
+        assert(!command&&panel.running&&n==46);
+        memset(d,0xff,42);d[0]=fail==SHIFT?0x5b:0x5a;
+        for(unsigned i=0;i<10;i++)if(report&BIT(i)){
+            d[1+4*i]=0x77;d[2+4*i]=0xff;d[3+4*i]=0xff;
+        }
+        for(unsigned i=0;i<42;i++)d[42]-=d[i];
+        if(fail==BAD_CSUM)d[42]++;
+        return 0;
+    }
+    if(fail==HEADER)d[0]=0x5a;
+    command=0;response++;return 0;
+}
+
+static int request(const char *s)
+{
+    int ret=command_store(NULL,NULL,s,strlen(s));
+    assert(!control_lock&&!event_lock);
+    return ret>=0?0:ret;
+}
+static void clean(void)
+{
+    assert(!spi.claimed&&!irq_live&&!panel.input&&!gpio_power&&!gpio_irq&&!posted);
+    assert(!ice&&!panel.power_added&&!panel.running);
+    transfers=fail_at=fail=command=response=pid_reads=changes=0;
+}
+static void sample(unsigned mask)
+{
+    assert(enabled&&ili_irq(1314,&panel)==IRQ_WAKE_THREAD);
+    report=mask;
+    assert(ili_thread(1314,&panel)==IRQ_HANDLED);
+}
+int main(void)
+{
+    char status[4096];
+    assert(request("arbitrary")==-EINVAL&&!transfers);
+    assert(command_store(NULL,NULL,"start\0ignored",13)==-EINVAL);
+    admin=false;assert(request("start")==-EPERM);admin=true;
+    assert(request("start")==-ENOLINK);bl8000_touch_screen(true);
+    root_ok=false;assert(request("start")==-ENODEV);root_ok=true;
+    reset_ok=false;assert(request("start")==-ENOLINK);reset_ok=true;
+    assert(!transfers&&!changes);clean();
+    for(int e=TIMEOUT;e<=DIRECTION;e++){
+        if(e==PID_CHANGED||e==RELEASE_FAIL||e==BAD_CSUM||e==SHIFT)continue;
+        fail=e;assert(request("start")<0);assert(!avdd);clean();
+    }
+    for(int n=1;n<=11;n++){fail_at=n;assert(request("start")<0);clean();}
+    for(int n=1;n<=6;n++){fail_at=n;assert(request("identify")<0);clean();}
+    fail=PID_CHANGED;assert(request("identify")<0);clean();
+    assert(!request("identify")&&panel.session.pid==0x78071001&&transfers==6);clean();
+    avdd=true;
+    assert(!request("start")&&panel.running&&transfers==11&&!changes);
+    assert(request("start")==-EBUSY&&request("identify")==-EBUSY);
+    sample(0x201);assert(posted==0x201);
+    sample(0x200);assert(posted==0x200);
+    bl8000_touch_screen(false);assert(!posted);
+    sample(2);assert(!posted&&panel.suppressed==1);
+    bl8000_touch_screen(true);sample(4);assert(posted==4);
+    fail=BAD_CSUM;sample(3);assert(!posted&&panel.running);
+    fail=NORMAL;sample(5);assert(posted==5);
+    sample(0);assert(!posted);
+    state_show(NULL,NULL,status);assert(strstr(status,"running=1")&&strstr(status,"rejected=1"));
+    fail=SHIFT;
+    for(int i=0;i<3;i++) sample(1);
+    assert(stop_work.pending&&!enabled&&!panel.running);
+    stop_work.pending=false;stop_work.fn(&stop_work);
+    assert(!changes&&avdd);clean();avdd=false;
+    assert(!request("start")&&panel.power_added);
+    fail=RELEASE_FAIL;
+    assert(request("stop")==-EIO&&panel.power_added&&gpio_power==1);
+    assert(request("start")==-EBUSY);fail=NORMAL;assert(!request("stop"));clean();
+    assert(!request("start"));
+    for(int i=0;i<513;i++)sample(0);
+    assert(panel.fault&&stop_work.pending);
+    assert(!request("stop"));clean();
+    assert(!request("start"));
+    stop_work.fn(&stop_work);
+    assert(panel.running&&panel.input);
+    fail_at=transfers+1;sample(0);assert(!panel.running);
+    stop_work.fn(&stop_work);clean();
+    assert(!request("stop"));
+    puts("Ilitek: all 11 profile and 6 PID transfer faults, slots, blank, storm, unwind passed.");
+}

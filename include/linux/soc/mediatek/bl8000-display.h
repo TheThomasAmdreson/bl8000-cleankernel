@@ -10,6 +10,9 @@ struct device;
 /* Only the verified, powered main DSI path can have a backlight owner. */
 int bl8000_display_ready(void);
 int bl8000_backlight_register(void);
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI
+void bl8000_touch_screen(bool lit);
+#endif
 int bl8000_display_clocked(void);
 int bl8000_dsi_screen(bool on);
 int bl8000_display_mode(struct drm_display_mode *mode);

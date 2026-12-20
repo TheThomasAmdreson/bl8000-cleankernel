@@ -232,7 +232,7 @@ static int bl8000_fade(struct bl8000_pwm *bl, int from, int to)
 /* The backlight core holds update_lock for this entire transaction.
  * A failed transfer must never be followed by an automatic relight.
  */
-static int bl8000_update_status(struct backlight_device *bd)
+static int bl8000_apply_level(struct backlight_device *bd)
 {
 	struct bl8000_pwm *bl = bl_get_data(bd);
 	int level = bd->props.brightness;
@@ -265,6 +265,22 @@ static int bl8000_update_status(struct backlight_device *bd)
 		return ret;
 	}
 	return bl8000_pwm_set(bl, level);
+}
+
+static int bl8000_update_status(struct backlight_device *bd)
+{
+	int ret;
+
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI
+	if (bd->props.power != FB_BLANK_UNBLANK || !bd->props.brightness)
+		bl8000_touch_screen(false);
+#endif
+	ret = bl8000_apply_level(bd);
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI
+	bl8000_touch_screen(!ret && bd->props.power == FB_BLANK_UNBLANK &&
+			    bd->props.brightness > 0);
+#endif
+	return ret;
 }
 
 /* fbcon's automatic unblank must not undo an explicit screen-off. */
@@ -362,6 +378,9 @@ static int bl8000_probe(struct platform_device *pdev)
 					    &bl8000_ops, &props);
 	if (IS_ERR(bd))
 		return PTR_ERR(bd);
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI
+	bl8000_touch_screen(props.brightness > 0);
+#endif
 	dev_info(dev, "LK PWM %s %lu Hz, divisor %u, level %d/255\n",
 		 __clk_get_name(bl->parent), bl->rate, bl->divider + 1,
 		 props.brightness);
