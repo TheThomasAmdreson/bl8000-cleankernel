@@ -10,7 +10,7 @@ script = (here / 'start.sh').read_text()
 assert 'phone kms flip || stop' in script
 assert '/usr/bin/timeout -k 8 30 /bin/sh ./show.sh' in script
 assert not any(x in (here / 'show.sh').read_text() for x in ('mount ', 'sudo ', 'apk ', 'reboot'))
-for name in ('show.sh', 'start.sh'):
+for name in ('show.sh', 'start.sh', 'touch-seat.sh'):
     subprocess.run(['/bin/sh', '-n', here / name], check=True)
 
 # The wrapper and all of its status checks are real. Replace only system
@@ -56,7 +56,7 @@ env() {
     mv "$MOCK/temp" "$MOCK/state"
 }''', 1)
     called = root / 'called'
-    for mode in ('ok', 'wrong', 'card', 'blank', 'busy', 'other', 'checksum', 'user',
+    for mode in ('ok', 'iram', 'wrong', 'card', 'blank', 'busy', 'other', 'checksum', 'user',
                  'usb', 'flip', 'seat', 'count', 'hold', 'fail'):
         called.unlink(missing_ok=True)
         s = base.replace('preview=0', 'preview=1') if mode == 'busy' else base
@@ -67,13 +67,14 @@ env() {
             (root / 'seatd.sock').unlink(missing_ok=True)
         values = dict(MOCK=str(root), CARD='bad' if mode == 'card' else 'ok',
                       EUID_VALUE='2200' if mode == 'user' else '0',
-                      VERSION='6.1' if mode == 'wrong' else '4.19.191-bl8000-0.4.2',
+                      VERSION='6.1' if mode == 'wrong' else '4.19.191-bl8000-0.5' +
+                      ('-iram' if mode == 'iram' else ''),
                       UDC='absent' if mode == 'usb' else 'configured',
                       PWM='0' if mode == 'blank' else '96',
                       FLIP='bad' if mode == 'flip' else 'ok',
                       SUM='bad' if mode == 'checksum' else 'ok', RESULT=mode)
         proc = subprocess.run(['/bin/sh', '-s'], input=source, cwd=test, text=True,
                               capture_output=True, env=values)
-        assert (proc.returncode == 0) == (mode == 'ok'), (mode, proc.stderr)
-        assert called.exists() == (mode in ('ok', 'count', 'hold', 'fail')), mode
+        assert (proc.returncode == 0) == (mode in ('ok', 'iram')), (mode, proc.stderr)
+        assert called.exists() == (mode in ('ok', 'iram', 'count', 'hold', 'fail')), mode
 print("Weston preflight: matching build, privileges, busy outputs, time limit and return checks passed.")

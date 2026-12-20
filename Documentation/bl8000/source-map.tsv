@@ -18,6 +18,8 @@ drivers/gpu/drm/bl8000-kms.c	kms.rst	новая реализация KMS над 
 drivers/i2c/busses/i2c-mt6877.c	i2c.rst	0x00cd7610 mt_i2c_probe · 0x01bfc698 mt_i2c_init
 drivers/iio/adc/mt6359p-auxadc.c	pmic-sensors.rst	0x00e337f0 mt635x_auxadc_probe · 0x00859200 pmic_auxadc_suspend · 0x008592d8 pmic_auxadc_resume
 drivers/input/keyboard/mt6877-kpd.c	keypad.rst	0x00c87cf4 kpd_pdrv_probe · 0x00c88314 kpd_irq_handler · 0x00c88370 kpd_keymap_handler
+drivers/input/touchscreen/bl8000-ili.c	ilitek.rst	0x00c8c74c ilitek_spi_probe · 0x00c8cb88 ili_spi_wrapper · 0x00c8d39c ili_input_register · 0x00c8b300 ili_report_handler · 0x00caa6e4 ili_fw_upgrade
+drivers/input/touchscreen/bl8000-spi1.c	ilitek.rst	0x007f38f0 mtk_spi_probe · 0x007f4450 mtk_spi_transfer_one · 0x007f4afc mtk_spi_interrupt
 drivers/irqchip/irq-gic-v3.c	cpu.rst	0x01ba350c gic_dist_init+0xa0 · 0x0003b144 gic_set_affinity+0x1b0
 drivers/irqchip/irq-mtk-mt6877.c	cpu.rst	0x00b67acc irq_sw_mode_init · 0x00b679a4 add_cpu_to_prefer_schedule_domain
 drivers/memory/mediatek/mt6877-dramc.c	dramc.rst	0x007f729c dramc_probe
@@ -33,7 +35,9 @@ drivers/phy/mediatek/phy-mtk-tphy.c	usb.rst	0x00605780 mtk_tphy_probe · 0x00606
 drivers/phy/mediatek/phy-mtk-ufs.c	ufs.rst	0x0003c00c ufs_mtk_phy_probe
 drivers/pinctrl/mediatek/mtk-eint.c	pins.rst	0x0060de48 mtk_eint_do_init · 0x0060dc3c mtk_eint_mask · 0x0060dc9c mtk_eint_unmask · 0x0060de24 mtk_eint_find_irq
 drivers/pinctrl/mediatek/pinctrl-mt6877.c	pins.rst	0x0003c6e0 mt6877_pinctrl_probe · 0x006106dc mtk_paris_pinctrl_probe
-drivers/power/supply/mt6360_bc12.c	mt6360.rst	0x0086ccc4 mt6360_pmu_chg_probe · 0x0086c99c is_usb_rdy · 0x0086e114 __mt6360_enable_usbchgen+0x1a8
+drivers/power/supply/bl8000-sc8541.c	charger-state.rst	0x00d722cc sc8541_charger_probe · 0x00d736c8 mtk_sc8541_is_chg_enabled · 0x00d73ca8 mtk_sc8541_is_vbuslowerr · 0x01aa4990 sc8541_reg_fields
+drivers/power/supply/mt6359p-battery.c	battery.rst	0x00851ce4 fgauge_read_current · 0x00d38834 force_get_tbat_internal · 0x00d38750 BattVoltToTemp · 0x01e77394 Fg_Temperature_Table
+drivers/power/supply/mt6360_bc12.c	mt6360.rst	0x0086ccc4 mt6360_pmu_chg_probe · 0x0086c99c is_usb_rdy · 0x0086e114 __mt6360_enable_usbchgen+0x1a8 · 0x008700a8 mt6360_dump_registers · 0x0087138c mt6360_pmu_chg_treg_evt_handler
 drivers/power/supply/mt6360_pmu.c	mt6360.rst	0x00869048 mt6360_pmu_i2c_probe · 0x0005a9fc mt6360_pmu_core_probe
 drivers/power/supply/mtk-charger-detect.c	usb-routing.rst	0x00d65a44 mt_charger_probe · 0x00d65f04 mt_charger_set_property · 0x00d6632c chgdet_task_threadfn · 0x00d66624 pd_tcp_notifier_call
 drivers/regulator/mt6315-regulator.c	pmic.rst	0x000426ac mt6315_regulator_probe
@@ -67,6 +71,7 @@ drivers/soc/mediatek/mt6877-scp/core.c	scp.rst	0x008a9fcc scp_device_probe · 0x
 drivers/soc/mediatek/mt6877-scp/dvfs.c	scp.rst	0x01be54e0 scp_dvfs_init · 0x008b0690 scp_request_freq_vcore · 0x008b051c scp_vcore_request+0x198
 drivers/soc/mediatek/mt6877-scp/ipi.c	scp.rst	0x008ad9e4 scp_ipi_send · 0x008adb50 scp_legacy_ipi_init
 drivers/soc/mediatek/mt6877-scp/memory.c	scp.rst	0x008a8bc8 scp_reserve_mem_of_init · 0x008a997c scp_region_info_init
+drivers/soc/mediatek/mt6877-scp/sensors.c	nanohub.rst	0x008b616c mtk_nanohub_get_data_from_hub · 0x008b6360 mtk_nanohub_set_cmd_to_hub · 0x008b7eec mtk_nanohub_probe · 0x008b915c mtk_nanohub_ipi_handler · 0x008b95e4 mtk_nanohub_ready_event
 drivers/soc/mediatek/mt6877-sspm/sspm.c	pmic.rst	0x01beafe4 sspm_init · 0x01beb0e0 sspm_module_init · 0x006675c4 mtk_mbox_polling · 0x0066796c mtk_mbox_isr
 drivers/soc/mediatek/mt6877-timesync.c	mcupm.rst	0x00873a48 timesync_sync_base · 0x00873bd8 timesync_sync_base · 0x01be1480 mcupm_timesync_init · 0x01beb5c0 sspm_timesync_init
 drivers/soc/mediatek/mtk-pmic-wrap-mt6877.c	pmic.rst	0x01bdb778 pwrap_soc_init · 0x00657ed0 pwrap_probe
@@ -108,7 +113,8 @@ tools/usb/bl8000/alpine/devices.c	release-0.4.2.rst	снимок sysfs конт�
 tools/usb/bl8000/alpine/display.c	release-0.4.1.rst	команды Alpine для диагностики, временного рисунка и управления экраном
 tools/usb/bl8000/alpine/keys.c	release-0.4.rst	обработка событий evdev, короткого нажатия и удержания Power
 tools/usb/bl8000/alpine/kms.c	kms.rst	новая проверка интерфейса DRM через UAPI 4.19
-tools/usb/bl8000/alpine/monitor.c	release-0.4.2.rst	обратимая заявка PM QoS и журнал в RAM
+tools/usb/bl8000/alpine/monitor.c	release-0.5.rst	ограничение PM QoS при работе дисплея и переходе USB, журнал в RAM
+tools/usb/bl8000/alpine/peripherals.c	release-0.5.rst	локальные команды для чтения батареи, состояния зарядки, сенсора, evdev и SCP
 tools/usb/bl8000/alpine/phone.c	release-0.2.rst	новые служебные команды для Alpine
 tools/usb/bl8000/alpine/supervise.c	release-0.4.rst	управление Alpine, службами USB, питанием и экраном
 tools/usb/bl8000/alpine/test_press.c	release-0.4.rst	программные проверки Power, границы 3 с, переподключения и потери событий

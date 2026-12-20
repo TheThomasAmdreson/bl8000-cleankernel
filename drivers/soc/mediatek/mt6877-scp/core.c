@@ -56,6 +56,11 @@ int mt6877_scp_unregister_notifier(struct notifier_block *nb)
 
 void scp_legacy_rx(struct mt6877_scp *scp, struct mt6877_scp_message *msg)
 {
+#ifdef CONFIG_BL8000_NANOHUB
+	/* INIT_DONE can precede completion of AP clock synchronization. */
+	if (!msg->channel && msg->id == 3)
+		scp_sensors_receive(scp, msg);
+#endif
 	if (READ_ONCE(scp->state) == SCP_ONLINE)
 		atomic_notifier_call_chain(&scp_notifiers, MT6877_SCP_LEGACY, msg);
 }
@@ -70,6 +75,10 @@ int mt6877_scp_send_legacy(unsigned int channel, unsigned int id,
 		return -ENODEV;
 	if (channel > 1 || id < 1 || id > 4 || !payload)
 		return -EINVAL;
+	/* Neither sensor endpoint carries a request sequence number. */
+	if (IS_ENABLED(CONFIG_BL8000_NANOHUB) && !channel &&
+	    (id == 3 || id == 4))
+		return -EBUSY;
 	if (size > sizeof(msg) - 2 * sizeof(u32))
 		return -EMSGSIZE;
 	msg[0] = id;
@@ -116,6 +125,9 @@ static void scp_start(struct mt6877_scp *scp)
 	void __iomem *core = scp->core[0];
 	unsigned long flags;
 
+#ifdef CONFIG_BL8000_NANOHUB
+	scp_sensors_restart(scp);
+#endif
 	spin_lock_irqsave(&scp->state_lock, flags);
 	scp->logger_requested = false;
 	scp->log_attempts = 0;

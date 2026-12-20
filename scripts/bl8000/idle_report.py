@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Краткая сводка BL8000 0.4.2 по сохранённому выводу phone history."""
+"""Краткая сводка BL8000 0.4.2 и 0.5 по сохранённому выводу phone history."""
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
 import re
 import sys
 
-PHASES = {"unavailable", "cabled", "observe", "guard", "armed", "first", "open", "last"}
+PHASES = {"unavailable", "cabled", "observe", "guard", "armed", "first", "open", "last", "settle"}
 
 
 @dataclass
@@ -35,6 +35,9 @@ class Sample:
     usb_irq: int | None
     rx: int | None
     tx: int | None
+    handoff: str
+    remain: int
+    udc: str
 
 
 def integer(raw, base=10):
@@ -73,19 +76,54 @@ def sample(line):
                       choice("golden", {"lk60", "image120", "mixed", "unavailable"}),
                       choice("sodi", {"match", "different", "unknown"}),
                       choice("infra", {"match", "different", "unavailable"}),
-                      counter("irq_usb"), counter("rx"), counter("tx"))
+                      counter("irq_usb"), counter("rx"), counter("tx"),
+                      d.get("handoff", "none"), integer(d.get("remain_ms", "0")),
+                      d.get("udc", "-"))
     except (ValueError, KeyError, IndexError):
         return None
 
 
 def stable(a, b):
     # A constraint change itself wakes CPUs. Ignore both sides of any edge.
-    if (a.edge or b.edge or a.abort or b.abort or a.guard_error or b.guard_error or
+    if (a.phase == "settle" or a.edge or b.edge or a.abort or b.abort or a.guard_error or b.guard_error or
             not a.cpus or a.usage > b.usage or a.time > b.time or
             not 0 < b.ms - a.ms <= 21000):
         return False
     return (a.phase, a.role, a.changes, a.trial, a.cpus, a.held, a.detected) == (
             b.phase, b.role, b.changes, b.trial, b.cpus, b.held, b.detected)
+
+
+def handoffs(rows):
+    """Only print controlled labels. A wrapped RAM ring may omit either edge."""
+    end = {"ready": "UDC сохранял configured по опросам 2 с", "expired": "предел времени",
+           "cancel": "отмена"}
+    first = configured = None
+    deadline = previous = 0
+    for r in rows:
+        if first and (r.ms > deadline + 500 or not 0 <= r.ms - previous <= 2200 or
+                      (r.phase == "settle" and r.ms + r.remain != deadline)):
+            yield f"Переход USB с {first.ms/1000:.3f} с, разрыв журнала. Завершение неизвестно."
+            first = configured = None
+        previous = r.ms
+        if r.phase == "settle":
+            if not 0 < r.remain <= 8000:
+                yield f"Некорректный таймер USB на {r.ms/1000:.3f} с."
+                continue
+            if not first:
+                first = r
+                deadline = r.ms + r.remain
+            if r.udc == "configured" and r.role == "device" and not configured:
+                configured = r
+            continue
+        if first:
+            stamp = "нет отметки configured" if not configured else (
+                f"первое configured на {configured.ms/1000:.3f} с")
+            yield (f"Переход USB от {first.ms/1000:.3f} до {r.ms/1000:.3f} с, "
+                   f"{stamp}, {end.get(r.handoff, 'смена режима или пропуск')}, "
+                   f"запрос после перехода {r.held} мкс.")
+            first = configured = None
+    if first:
+        yield f"Переход USB с {first.ms/1000:.3f} с, конец отсутствует в журнале."
 
 
 def describe(rows):
@@ -94,7 +132,7 @@ def describe(rows):
     lines = [f"Снимков {len(rows)}, время от старта {rows[0].ms / 1000:.1f}–{rows[-1].ms / 1000:.1f} с."]
     for name, group in (
             ("Телефон в роли USB-устройства", [s for s in rows if s.role == "device"]),
-            ("Нет роли USB и не обнаружено питание", [s for s in rows if s.role == "none" and s.detected == 0])):
+            ("Роль USB none и CHRDET=0", [s for s in rows if s.role == "none" and s.detected == 0])):
         temps = [r.temp for r in group if r.temp is not None]
         rates = [r.ddr for r in group if r.ddr is not None and r.ddr > 0]
         if not group:
@@ -105,7 +143,10 @@ def describe(rows):
         lines.append(f"{name} — {len(group)} снимков, SoC {temp}, DRAM {ddr}.")
     if any(s.guard_error or s.abort for s in rows):
         lines.append("Есть ошибки запроса или прерванные сравнения. Такие интервалы исключены.")
-    if any(s.held and (s.role != "none" or s.detected != 0) for s in rows):
+    lines.extend(handoffs(rows))
+    if any(s.held and (s.role != "none" or s.detected != 0)
+           and not (s.phase == "settle" and s.held == 350 and s.role in ("device", "none")
+                    and s.handoff in ("wait", "stable") and 0 < s.remain <= 8000) for s in rows):
         lines.append("Обнаружен неожиданный запрос при подключении. Проверьте смену роли USB.")
     for title, key in [("Пороги RDMA", "golden"), ("MMSYS", "sodi"), ("INFRA", "infra")]:
         values = sorted({getattr(s, key) for s in rows} - {"-"})

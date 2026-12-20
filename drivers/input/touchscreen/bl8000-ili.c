@@ -1,262 +1,519 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Main BL8000 Ilitek panel, volatile AP43 firmware. */
-#include <asm/unaligned.h>
-#include <linux/crc32.h>
-#include <linux/delay.h>
-#include <linux/firmware.h>
-#include <linux/of_gpio.h>
+/* Main BL8000 Ilitek TDDI, factory AP mode only. No activity at boot. */
+#include <linux/atomic.h>
+#include <linux/capability.h>
+#include <linux/gpio.h>
+#include <linux/init.h>
 #include <linux/input/mt.h>
 #include <linux/interrupt.h>
-#include <linux/module.h>
-#include <linux/of.h>
-#include <linux/spi/spi.h>
-#include "bl8000-ili-report.h"
+#include <linux/kernel.h>
+#include <linux/kobject.h>
+#include <linux/mutex.h>
+#include <linux/of_gpio.h>
+#include <linux/reboot.h>
+#include <linux/regmap.h>
+#include <linux/soc/mediatek/bl8000-display.h>
+#include <linux/sysfs.h>
+#include <linux/workqueue.h>
 
-#define ILI_HEADER 3
-#define ILI_LEN (ILI_HEADER + BL8000_ILI_AP43_SIZE)
+#include "bl8000-ili-proto.h"
+
+#define ILI_NAME	"BL8000 Ilitek main"
+#define ILI_NODE	"/spi1@11010000/ilitek@0"
+#define ILI_BAD_LIMIT	3
+#define ILI_RATE_LIMIT	512
 
 struct ili_panel {
-	struct spi_device *spi;
+	struct ili_session session;
 	struct input_dev *input;
-	unsigned int active;
-	int reset, avdd;
-	u8 *tx;
-	u8 *rx;
+	int irq_pin, avdd_pin, irq;
+	bool power_added, running, fault, shutting_down;
+	bool iram_used;
+	u32 confirmed_pid;
+	unsigned int active, bad, streak, frames, rate, suppressed;
+	unsigned long window;
+	int error;
 };
 
-static irqreturn_t ili_interrupt(int irq, void *arg)
-{
-	struct ili_panel *p = arg;
-	struct bl8000_ili_frame frame;
-	struct spi_transfer xfer = {
-		.tx_buf = p->tx,
-		.rx_buf = p->rx,
-		.len = ILI_LEN,
-	};
-	unsigned int i;
-	int ret;
+static struct ili_panel panel = {
+	.session.step = "off", .irq_pin = -1, .avdd_pin = -1,
+};
+static DEFINE_MUTEX(control_lock);
+static DEFINE_MUTEX(event_lock);
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+static DEFINE_MUTEX(iram_lock);
+#endif
+static bool visible;
+static void fault_stop(struct work_struct *work);
+static DECLARE_WORK(stop_work, fault_stop);
 
-	ret = spi_sync_transfer(p->spi, &xfer, 1);
-	if (!ret && p->rx[1] != 0xa3)
-		ret = -EPROTO;
-	if (!ret)
-		ret = bl8000_ili_decode_ap43(p->rx + ILI_HEADER,
-					    BL8000_ILI_AP43_SIZE,
-					    p->active, &frame);
-	if (ret) {
-		dev_warn_ratelimited(&p->spi->dev, "AP43 read failed: %d, header %6ph\n", ret, p->rx);
-		return IRQ_HANDLED;
-	}
+static void ili_emit(struct ili_panel *p, const struct bl8000_ili_frame *f)
+{
+	struct input_dev *dev = p->input;
+	unsigned int i;
 
 	for (i = 0; i < BL8000_ILI_SLOTS; i++) {
-		bool down = frame.active & BIT(i);
-
-		if (!down && !(frame.released & BIT(i)))
+		if (!(f->active & BIT(i)))
 			continue;
-		input_mt_slot(p->input, i);
-		input_mt_report_slot_state(p->input, MT_TOOL_FINGER, down);
-		if (down) {
-			input_report_abs(p->input, ABS_MT_POSITION_X, frame.slot[i].x);
-			input_report_abs(p->input, ABS_MT_POSITION_Y, frame.slot[i].y);
-		}
+		input_mt_slot(dev, i);
+		input_mt_report_slot_state(dev, MT_TOOL_FINGER, true);
+		input_report_abs(dev, ABS_MT_POSITION_X, f->slot[i].x);
+		input_report_abs(dev, ABS_MT_POSITION_Y, f->slot[i].y);
 	}
-	p->active = frame.active;
-	input_mt_sync_frame(p->input);
-	input_sync(p->input);
+	/* DROP_UNUSED releases holes and the last lift by slot number. */
+	input_mt_sync_frame(dev);
+	input_sync(dev);
+	p->active = f->active;
+}
+
+static void ili_release(struct ili_panel *p)
+{
+	const struct bl8000_ili_frame empty = { 0 };
+
+	if (p->active && p->input)
+		ili_emit(p, &empty);
+}
+
+/* The backlight calls here before fading to black. In the IRAM profile
+ * serialize blanking with the complete transaction, before touching PWM.
+ * The loader never calls the backlight or takes its locks.
+ */
+void bl8000_touch_screen(bool lit)
+{
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+	mutex_lock(&iram_lock);
+#endif
+	mutex_lock(&event_lock);
+	WRITE_ONCE(visible, lit);
+	if (!lit)
+		ili_release(&panel);
+	mutex_unlock(&event_lock);
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+	mutex_unlock(&iram_lock);
+#endif
+}
+
+static irqreturn_t ili_irq(int irq, void *data)
+{
+	struct ili_panel *p = data;
+
+	if (ili_command_irq(&p->session))
+		return IRQ_HANDLED;
+	/* Pair with publication of the input device in ili_open(). */
+	return smp_load_acquire(&p->running) ? IRQ_WAKE_THREAD : IRQ_HANDLED;
+}
+
+static irqreturn_t ili_thread(int irq, void *data)
+{
+	struct ili_panel *p = data;
+	struct bl8000_ili_frame frame;
+	unsigned long now = jiffies;
+	int ret;
+
+	/* Only the ONESHOT thread reads reports. Stop drains this IRQ before
+	 * closing the bus. The input core tracks lifetimes via DROP_UNUSED.
+	 * Decode absolute slot positions independent of screen blanking.
+	 */
+	if (time_after_eq(now, p->window + HZ)) {
+		p->window = now;
+		p->rate = 0;
+	}
+	ret = ++p->rate > ILI_RATE_LIMIT ? -EOVERFLOW :
+		ili_frame(&p->session, 0, &frame);
+	mutex_lock(&event_lock);
+	if (!p->running)
+		goto out;
+	if (ret) {
+		ili_release(p);
+		p->bad++;
+		p->error = ret;
+		if (++p->streak >= ILI_BAD_LIMIT ||
+		    (ret != -EBADMSG && ret != -ERANGE && ret != -EOPNOTSUPP)) {
+			p->fault = true;
+			WRITE_ONCE(p->running, false);
+			disable_irq_nosync(irq);
+			schedule_work(&stop_work);
+		}
+	} else {
+		p->frames++;
+		p->streak = 0;
+		p->error = 0;
+		if (visible)
+			ili_emit(p, &frame);
+		else
+			p->suppressed++;
+	}
+out:
+	mutex_unlock(&event_lock);
 	return IRQ_HANDLED;
 }
 
-/* ICE addressing is little endian. Only the three volatile boot blocks
- * from the BL8000 factory image are supported.
- */
-#define ILI_CHUNK 256
-
-static int ili_ice(struct ili_panel *p, u32 addr, const u8 *data, size_t n)
+static int ili_register(struct ili_panel *p)
 {
-	p->tx[0] = 0x82;
-	p->tx[1] = 0x25;
-	p->tx[2] = addr;
-	p->tx[3] = addr >> 8;
-	p->tx[4] = addr >> 16;
-	if (n)
-		memcpy(p->tx + 5, data, n);
-	return spi_write(p->spi, p->tx, 5 + n);
-}
-
-static int ili_read(struct ili_panel *p, u32 addr, size_t n)
-{
-	struct spi_transfer x = {
-		.tx_buf = p->tx, .rx_buf = p->rx, .len = n + 1,
-	};
-	int ret = ili_ice(p, addr, NULL, 0);
-
-	if (ret)
-		return ret;
-	memset(p->tx, 0, n + 1);
-	p->tx[0] = 0x83;
-	return spi_sync_transfer(p->spi, &x, 1);
-}
-
-static int ili_boot(struct ili_panel *p, const struct firmware *fw)
-{
-	static const struct {
-		u32 addr, offset, size, crc;
-	} blocks[] = {
-		{ 0, 0, 0x14000, 0x2aee7bf0 },
-		{ 0x20200, 0x14000, 0x2000, 0x18b40069 },
-		{ 0x20000, 0x16000, 0x200, 0x01c8a21a },
-	};
-	unsigned int i, j;
+	struct input_dev *dev;
 	int ret;
 
-	if (fw->size != 0x16200)
-		return -EINVAL;
-	for (i = 0; i < ARRAY_SIZE(blocks); i++) {
-		const u8 *src = fw->data + blocks[i].offset;
-		u32 len = blocks[i].size - 4;
-
-		if (get_unaligned_be32(src + len) != blocks[i].crc ||
-		    crc32_be(~0U, src, len) != blocks[i].crc)
-			return -EBADMSG;
-	}
-	gpio_set_value_cansleep(p->avdd, 1);
-	msleep(10);
-	gpio_set_value_cansleep(p->reset, 1);
-	msleep(10);
-	gpio_set_value_cansleep(p->reset, 0);
-	msleep(5);
-	gpio_set_value_cansleep(p->reset, 1);
-	msleep(10);
-	ret = ili_ice(p, 0x181062, NULL, 0);
+	dev = input_allocate_device();
+	if (!dev)
+		return -ENOMEM;
+	dev->name = ILI_NAME;
+	dev->phys = "bl8000-spi1/input0";
+	dev->id.bustype = BUS_SPI;
+	input_set_abs_params(dev, ABS_MT_POSITION_X, 0, 1079, 0, 0);
+	input_set_abs_params(dev, ABS_MT_POSITION_Y, 0, 2459, 0, 0);
+	ret = input_mt_init_slots(dev, BL8000_ILI_SLOTS,
+				  INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
+	if (!ret)
+		ret = input_register_device(dev);
 	if (ret)
-		return ret;
-	ret = ili_read(p, 0x4009c, 4);
-	if (ret)
-		return ret;
-	dev_info(&p->spi->dev, "Ilitek PID %08x\n", get_unaligned_le32(p->rx + 1));
-	if (get_unaligned_le16(p->rx + 3) != 0x7807)
-		return -ENODEV;
-
-	for (i = 0; i < ARRAY_SIZE(blocks); i++) {
-		for (j = 0; j < blocks[i].size; j += ILI_CHUNK) {
-			u32 addr = blocks[i].addr + j;
-			const u8 *src = fw->data + blocks[i].offset + j;
-
-			ret = ili_ice(p, addr, src, ILI_CHUNK);
-			if (ret)
-				return ret;
-			ret = ili_read(p, addr, ILI_CHUNK);
-			if (ret)
-				return ret;
-			if (memcmp(p->rx + 1, src, ILI_CHUNK)) {
-				dev_err(&p->spi->dev, "IRAM mismatch at %#x\n", addr);
-				return -EIO;
-			}
-		}
-	}
-	ret = ili_ice(p, 0x40050, (const u8[]){ 0x78, 0x98, 0, 0xa0 }, 4);
-	if (ret)
-		return ret;
-	ret = ili_ice(p, 0x40050, (const u8[]){ 0x78, 0x98, 1, 0xa0 }, 4);
-	msleep(50);
-	memset(p->tx, 0, ILI_LEN);
-	p->tx[0] = 0x83;
+		input_free_device(dev);
+	else
+		p->input = dev;
 	return ret;
 }
 
-static void ili_off(void *arg)
+/* Validate GPIO numbering by the OF phandle in bl8000-touch-state.c.
+ * Read the output latches as well as mux and direction. GPIO25 belongs
+ * to the panel, so do not even request that descriptor.
+ */
+static int ili_lines(struct regmap *map, bool *powered)
 {
-	struct ili_panel *p = arg;
+	static const u16 regs[] = {
+		0x310, 0x330, 0x3d0, 0x000, 0x100, 0x030, 0x130,
+	};
+	u32 r[ARRAY_SIZE(regs)];
+	unsigned int i;
+	int ret;
 
-	gpio_set_value_cansleep(p->reset, 0);
-	gpio_set_value_cansleep(p->avdd, 0);
-}
-
-static int ili_probe(struct spi_device *spi)
-{
-	struct device *dev = &spi->dev;
-	struct ili_panel *p;
-	struct input_dev *in;
-	const struct firmware *fw;
-	struct device_node *np = dev->of_node;
-	int ret, irq_gpio, irq;
-
-	if (!of_machine_is_compatible("mediatek,MT6877") || !np ||
-	    !of_device_is_compatible(np->parent, "mediatek,mt6765-spi") ||
-	    spi->chip_select || spi->max_speed_hz != 10000000 || spi->mode)
+	if (!map)
 		return -ENODEV;
-
-	p = devm_kzalloc(dev, sizeof(*p), GFP_KERNEL);
-	if (!p)
-		return -ENOMEM;
-	p->spi = spi;
-	p->tx = devm_kzalloc(dev, ILI_CHUNK + 5, GFP_KERNEL);
-	p->rx = devm_kzalloc(dev, ILI_CHUNK + 5, GFP_KERNEL);
-	in = devm_input_allocate_device(dev);
-	if (!p->tx || !p->rx || !in)
-		return -ENOMEM;
-	p->input = in;
-	p->avdd = of_get_named_gpio(np, "touch,avdd-gpio", 0);
-	p->reset = of_get_named_gpio(np, "touch,reset-gpio", 0);
-	irq_gpio = of_get_named_gpio(np, "touch,irq-gpio", 0);
-	if (p->avdd < 0)
-		return p->avdd;
-	if (p->reset < 0)
-		return p->reset;
-	if (irq_gpio < 0)
-		return irq_gpio;
-	ret = devm_gpio_request_one(dev, irq_gpio, GPIOF_IN, "ili-irq");
-	if (ret)
-		return ret;
-	irq = gpio_to_irq(irq_gpio);
-	if (irq < 0)
-		return irq;
-	ret = devm_gpio_request_one(dev, p->reset, GPIOF_OUT_INIT_LOW, "ili-reset");
-	if (ret)
-		return ret;
-	ret = devm_gpio_request_one(dev, p->avdd, GPIOF_OUT_INIT_LOW, "ili-avdd");
-	if (ret)
-		return ret;
-	ret = devm_add_action_or_reset(dev, ili_off, p);
-	if (ret)
-		return ret;
-	ret = request_firmware_direct(&fw, "bl8000-ili.bin", dev);
-	if (ret)
-		return ret;
-	ret = ili_boot(p, fw);
-	release_firmware(fw);
-	if (ret) {
-		dev_err(dev, "Ilitek boot failed: %d\n", ret);
-		return ret;
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = regmap_read(map, regs[i], &r[i]);
+		if (ret)
+			return ret;
 	}
-	dev_info(dev, "Ilitek IRAM verified, IRQ %d\n", irq);
-	in->name = "BL8000 Ilitek";
-	in->id.bustype = BUS_SPI;
-	input_set_abs_params(in, ABS_MT_POSITION_X, 0, 1079, 0, 0);
-	input_set_abs_params(in, ABS_MT_POSITION_Y, 0, 2459, 0, 0);
-	ret = input_mt_init_slots(in, BL8000_ILI_SLOTS, INPUT_MT_DIRECT);
-	if (ret)
-		return ret;
-	ret = input_register_device(in);
-	if (ret)
-		return ret;
-	return devm_request_threaded_irq(dev, irq, NULL, ili_interrupt,
-					 IRQF_ONESHOT | IRQF_TRIGGER_FALLING, dev_name(dev), p);
+	if ((r[0] & GENMASK(27, 24)) || (r[1] & GENMASK(7, 4)) ||
+	    (r[2] & GENMASK(27, 24)) || (r[3] & BIT(14)) ||
+	    !(r[3] & r[4] & BIT(25)) || !(r[5] & BIT(14)))
+		return -ENOLINK;
+	*powered = !!(r[6] & BIT(14));
+	return 0;
 }
 
-static const struct of_device_id ili_match[] = {
-	{ .compatible = "tchip,ilitek" },
-	{}
-};
-MODULE_DEVICE_TABLE(of, ili_match);
+static int ili_claim(struct ili_panel *p, bool identify)
+{
+	struct device_node *np;
+	int avdd, line, irq, ret;
 
-static struct spi_driver ili_driver = {
-	.driver = {
-		.name = "bl8000-ili",
-		.of_match_table = ili_match,
-	},
-	.probe = ili_probe,
-};
-module_spi_driver(ili_driver);
+	np = of_find_node_by_path(ILI_NODE);
+	if (!np)
+		return -ENODEV;
+	line = of_get_named_gpio(np, "touch,irq-gpio", 0);
+	avdd = of_get_named_gpio(np, "touch,avdd-gpio", 0);
+	of_node_put(np);
+	if (!gpio_is_valid(line) || !gpio_is_valid(avdd) || line == avdd)
+		return -ENODEV;
+	ret = gpio_request(avdd, "bl8000-ili-avdd");
+	if (ret)
+		return ret;
+	p->avdd_pin = avdd;
+	if (identify)
+		return 0;
+	ret = gpio_request_one(line, GPIOF_IN, "bl8000-ili-irq");
+	if (ret)
+		return ret;
+	p->irq_pin = line;
+	irq = gpio_to_irq(line);
+	if (irq <= 0)
+		return irq ?: -ENXIO;
+	ret = request_threaded_irq(irq, ili_irq, ili_thread,
+				   IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+				   "bl8000-ili", p);
+	if (!ret)
+		p->irq = irq;
+	return ret;
+}
 
-MODULE_LICENSE("GPL");
+static int ili_power(struct ili_panel *p)
+{
+	struct regmap *map = bl8000_touch_gpio_map();
+	bool powered;
+	int ret;
+
+	ret = ili_lines(map, &powered);
+	if (ret)
+		return ret;
+	if (!powered) {
+		/* +c8d318..38c. Restore only the output we raised. */
+		p->power_added = true;
+		ret = gpio_direction_output(p->avdd_pin, 1);
+		if (ret)
+			return ret;
+		usleep_range(5000, 5500);
+		gpio_set_value(p->avdd_pin, 1);
+	}
+	usleep_range(10000, 11000);
+	ret = ili_lines(map, &powered);
+	return ret ?: (powered ? 0 : -EIO);
+}
+
+/* All start/stop paths take control_lock. Never hold event_lock across
+ * free_irq() or input_unregister_device(). A queued fault is rechecked.
+ */
+static int ili_close(struct ili_panel *p)
+{
+	unsigned int val;
+	int ret = 0;
+
+	mutex_lock(&event_lock);
+	WRITE_ONCE(p->running, false);
+	ili_release(p);
+	mutex_unlock(&event_lock);
+	if (p->irq) {
+		free_irq(p->irq, p);
+		p->irq = 0;
+	}
+	if (p->input) {
+		input_unregister_device(p->input);
+		p->input = NULL;
+	}
+	if (p->irq_pin >= 0) {
+		gpio_free(p->irq_pin);
+		p->irq_pin = -1;
+	}
+	if (p->session.bus) {
+		bl8000_spi1_close(p->session.bus);
+		p->session.bus = NULL;
+	}
+	if (p->power_added) {
+		gpio_set_value(p->avdd_pin, 0);
+		ret = regmap_read(bl8000_touch_gpio_map(), 0x130, &val);
+		if (ret || (val & BIT(14))) {
+			p->session.step = "power-release";
+			return ret ?: -EIO;
+		}
+		p->power_added = false;
+	}
+	if (p->avdd_pin >= 0) {
+		gpio_free(p->avdd_pin);
+		p->avdd_pin = -1;
+	}
+	return ret;
+}
+
+static void fault_stop(struct work_struct *work)
+{
+	int ret;
+
+	mutex_lock(&control_lock);
+	if (panel.fault && panel.session.bus) {
+		panel.session.step = "report";
+		ret = ili_close(&panel);
+		if (ret)
+			panel.error = ret;
+	}
+	mutex_unlock(&control_lock);
+}
+
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+static bool ili_iram_ready(void)
+{
+	bool powered = false;
+
+	return READ_ONCE(visible) && !bl8000_display_ready() &&
+	       !ili_lines(bl8000_touch_gpio_map(), &powered) && powered;
+}
+
+#include "bl8000-ili-iram.h"
+#endif
+
+static int ili_open(struct ili_panel *p, bool identify, u32 load_pid)
+{
+	struct ili_session *s = &p->session;
+	struct bl8000_spi1 *bus;
+	bool powered;
+	int ret;
+
+	if (p->session.bus || p->avdd_pin >= 0)
+		return -EBUSY;
+	p->frames = p->bad = p->streak = p->suppressed = 0;
+	p->rate = 0;
+	p->fault = false;
+	s->step = "display";
+	s->core = s->pid = 0;
+	s->header = s->ack = s->format = 0;
+	if (!READ_ONCE(visible) || bl8000_display_ready())
+		return -ENOLINK;
+	s->step = "lines";
+	ret = ili_lines(bl8000_touch_gpio_map(), &powered);
+	if (ret)
+		return ret;
+	s->step = "spi1";
+	bus = bl8000_spi1_open();
+	if (IS_ERR(bus))
+		return PTR_ERR(bus);
+	s->bus = bus;
+	init_completion(&s->ready);
+	atomic_set(&s->pending, 0);
+	s->step = "gpio-irq";
+	ret = ili_claim(p, identify);
+	if (ret)
+		return ret;
+	s->step = "avdd";
+	ret = ili_power(p);
+	if (ret)
+		return ret;
+	if (identify)
+		return ili_identify(s);
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+	if (load_pid) {
+		mutex_lock(&iram_lock);
+		ret = ili_iram_ready() ? ili_load(s, load_pid, &p->iram_used) :
+					-ENOLINK;
+		mutex_unlock(&iram_lock);
+	} else
+#endif
+		ret = ili_verify_profile(s);
+	if (ret)
+		return ret;
+	s->step = "input";
+	if (!READ_ONCE(visible))
+		return -ENOLINK;
+	ret = ili_register(p);
+	if (ret)
+		return ret;
+	mutex_lock(&event_lock);
+	s->step = "running";
+	p->window = jiffies;
+	p->error = 0;
+	/* Publish all session fields before allowing report IRQs. */
+	smp_store_release(&p->running, true);
+	mutex_unlock(&event_lock);
+	return 0;
+}
+
+static ssize_t state_show(struct kobject *k, struct kobj_attribute *a,
+			  char *buf)
+{
+	struct ili_panel *p = &panel;
+	struct ili_session *s = &p->session;
+	ssize_t n;
+	u32 bound = 0;
+
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+	bound = ili_bound_pid();
+#endif
+
+	mutex_lock(&control_lock);
+	mutex_lock(&event_lock);
+	n = scnprintf(buf, PAGE_SIZE,
+		      "running=%u step=%s error=%d lit=%u avdd_added=%u pid=%08x core=%08x format=%02x ack=%02x header=%02x frames=%u rejected=%u dark=%u contacts=%u iram=%s bound=%08x used=%u blocked=%u\n",
+		      p->running, s->step, p->error, visible, p->power_added,
+		      s->pid, s->core, s->format, READ_ONCE(s->ack),
+		      READ_ONCE(s->header), p->frames, p->bad, p->suppressed,
+		      hweight32(p->active), bound ? "manual" : "off", bound,
+		      p->iram_used, s->uncertain);
+	mutex_unlock(&event_lock);
+	mutex_unlock(&control_lock);
+	return n;
+}
+
+static ssize_t command_store(struct kobject *k, struct kobj_attribute *a,
+			     const char *buf, size_t count)
+{
+	struct ili_panel *p = &panel;
+	bool identify = sysfs_streq(buf, "identify");
+	u32 load_pid = 0;
+	int ret = 0, cleanup;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (memchr(buf, 0, count))
+		return -EINVAL;
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+	if (count >= 5 && !memcmp(buf, "load ", 5)) {
+		if ((count != 13 && !(count == 14 && buf[13] == '\n')) ||
+		    strspn(buf + 5, "0123456789abcdef") != 8 ||
+		    kstrtou32(buf + 5, 16, &load_pid) || !load_pid)
+			return -EINVAL;
+		if (load_pid != ili_bound_pid() || !ili_family(load_pid))
+			return -ENODEV;
+	}
+#endif
+	if (!load_pid && !identify && !sysfs_streq(buf, "start") &&
+	    !sysfs_streq(buf, "stop"))
+		return -EINVAL;
+	mutex_lock(&control_lock);
+	if (p->shutting_down) {
+		ret = -ESHUTDOWN;
+	} else if (sysfs_streq(buf, "stop")) {
+		p->confirmed_pid = 0;
+		ret = ili_close(p);
+		if (!ret && !p->session.uncertain)
+			p->session.step = "off";
+		if (ret || !p->session.uncertain)
+			p->error = ret;
+	} else if (p->session.bus || p->avdd_pin >= 0) {
+		ret = -EBUSY;
+	} else if (p->iram_used) {
+		ret = -EALREADY;
+	} else if (p->session.uncertain) {
+		ret = -EIO;
+	} else if (load_pid && p->confirmed_pid != load_pid) {
+		ret = -EPERM;
+	} else {
+		p->confirmed_pid = 0;
+		ret = ili_open(p, identify, load_pid);
+		if (ret || identify) {
+			cleanup = ili_close(p);
+			if (cleanup)
+				ret = cleanup;
+			if (identify && !ret)
+				p->confirmed_pid = p->session.pid;
+			p->error = ret;
+		}
+	}
+	mutex_unlock(&control_lock);
+	return ret ? ret : (ssize_t)count;
+}
+
+static struct kobj_attribute state_attr = __ATTR(state, 0400, state_show, NULL);
+static struct kobj_attribute command_attr =
+	__ATTR(command, 0200, NULL, command_store);
+
+static struct attribute *ili_attrs[] = {
+	&state_attr.attr, &command_attr.attr, NULL,
+};
+
+static struct attribute_group ili_group = {
+	.name = "bl8000_touch",
+	.attrs = ili_attrs,
+};
+
+static int ili_shutdown(struct notifier_block *nb, unsigned long mode,
+			void *arg)
+{
+	mutex_lock(&control_lock);
+	panel.shutting_down = true;
+	ili_close(&panel);
+	mutex_unlock(&control_lock);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block ili_reboot = {
+	.notifier_call = ili_shutdown,
+};
+
+static int __init bl8000_ili_init(void)
+{
+	int ret;
+
+	ret = register_reboot_notifier(&ili_reboot);
+	if (ret)
+		return ret;
+	ret = sysfs_create_group(kernel_kobj, &ili_group);
+	if (ret)
+		unregister_reboot_notifier(&ili_reboot);
+	return ret;
+}
+late_initcall(bl8000_ili_init);

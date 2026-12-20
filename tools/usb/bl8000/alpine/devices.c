@@ -103,7 +103,7 @@ static int touch_status(int root)
 	if (valid_sample(buf)) {
 		puts(buf);
 		puts("Control fields: mux/dir/output/input. SPI1 mux: CLK/CS/MI/MO.");
-		puts("Board description and GPIO sample only. Touch IC not queried.");
+		puts("Board description and GPIO sample. No new touch command sent.");
 		return 0;
 	}
 	if (consume(&p, "dt=reject sample=none stage=")) {

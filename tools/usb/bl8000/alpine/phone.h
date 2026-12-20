@@ -23,6 +23,7 @@ int regulators(void);
 int authorize(void);
 int hostkey(void);
 int devices_cmd(const char *cmd);
+int peripheral_cmd(int argc, char **argv);
 int monitor_service(void);
 int heat_cmd(void);
 int history_cmd(int argc, char **argv);

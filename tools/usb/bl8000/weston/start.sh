@@ -9,9 +9,18 @@ dir=/run/bl8000-west
 state=/sys/kernel/bl8000_display/status
 stop() { echo "Weston: $*" >&2; exit 1; }
 
+mode=display
+if [ "$#" -gt 0 ]; then
+    [ "$#" = 1 ] && [ "$1" = touch ] || stop 'Use start.sh [touch].'
+    mode=touch
+fi
+
 [ "$(id -u)" = 0 ] || stop 'Use the trusted local ACM console.'
 [ "$(uname -m)" = aarch64 ] || stop 'Expected ARM64.'
-[ "$(uname -r)" = 4.19.191-bl8000-0.4.2 ] || stop 'Use the matching BL8000 0.4.2 build.'
+case "$(uname -r)" in
+    4.19.191-bl8000-0.5|4.19.191-bl8000-0.5-iram) ;;
+    *) stop 'Use the matching BL8000 0.5 build.' ;;
+esac
 [ -d "$dir" ] && [ ! -L "$dir" ] || stop 'No private runtime directory.'
 cd "$dir"
 [ "$(stat -c '%u:%a' .)" = "0:700" ] || stop 'The runtime must be owned privately by root.'
@@ -38,10 +47,20 @@ copies() {
     return 1
 }
 before=$(copies) || stop 'No frame counter.'
+if [ "$mode" = touch ]; then
+    . ./touch-seat.sh
+    trap 'touch_release' EXIT
+    trap 'exit 130' INT TERM HUP
+    touch_prepare || stop 'Main touch input unavailable or udev already present.'
+fi
 echo "Starting Weston in RAM. $before"
 rc=0
-env -i PATH="$PATH" HOME=/root TERM=vt100 /usr/bin/timeout -k 8 30 /bin/sh ./show.sh \
+env -i PATH="$PATH" HOME=/root TERM=vt100 /usr/bin/timeout -k 8 30 /bin/sh ./show.sh "$mode" \
     </dev/null >session.log 2>&1 || rc=$?
+if [ "$mode" = touch ]; then
+    touch_release || stop 'Could not remove our temporary metadata.'
+    trap - EXIT INT TERM HUP
+fi
 tail -n 12 session.log
 echo "Weston exit status $rc"
 after=$(copies) || stop 'No frame counter after the session.'

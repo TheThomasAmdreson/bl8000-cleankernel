@@ -4,7 +4,7 @@ TARGET_CC ?= aarch64-linux-gnu-gcc
 HOSTCC ?= cc
 OUT ?= out
 WARN := -Wall -Wextra -Wformat=2 -Werror
-SOURCES := phone.c keys.c supervise.c display.c kms.c devices.c monitor.c
+SOURCES := phone.c keys.c supervise.c display.c kms.c devices.c monitor.c peripherals.c
 DRM_HEADERS := $(addprefix ../../../../include/uapi/drm/,drm.h drm_mode.h drm_fourcc.h)
 
 .PHONY: all check
@@ -17,6 +17,8 @@ $(OUT)/phone: $(SOURCES) $(DRM_HEADERS) phone.h press.h pixels.h idle_policy.h M
 check: $(OUT)/press-test
 	"$(OUT)/press-test"
 	sh -n init
+	sh -n phone-collect
+	python3 -B tests/test_collect.py
 	sh -n usb.sh
 	sh -n ssh.sh
 	bash -n arch-link.sh
@@ -32,12 +34,20 @@ check: $(OUT)/press-test
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_idle_registers.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_devices.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_touch_report.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_touch_spi.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_ili.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_iram.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_peripherals.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_display.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_preview.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_panel.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_scanout.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_kms.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_scp.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_nanohub.py
+	HOSTCC="$(HOSTCC)" python3 -B ../../../../scripts/bl8000/check_battery.py
+	HOSTCC="$(HOSTCC)" python3 -B ../../../../scripts/bl8000/check_charger.py
+	HOSTCC="$(HOSTCC)" python3 -B ../../../../scripts/bl8000/check_divider.py
 	python3 -B test_pack.py -v
 
 $(OUT)/press-test: test_press.c press.h Makefile

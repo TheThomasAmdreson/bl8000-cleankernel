@@ -19,14 +19,16 @@
 #endif
 
 static long tick = 2;
+static int frac;
 static int vote_fd = -1;
+static int vote_count;
 static bool char_dev, fail_qos;
 static struct stat qos;
 static int fake_time(clockid_t clockid, struct timespec *t)
 {
 	assert(clockid == CLOCK_BOOTTIME);
 	t->tv_sec = tick;
-	t->tv_nsec = 0;
+	t->tv_nsec = frac * 1000000;
 	return 0;
 }
 
@@ -50,6 +52,7 @@ static ssize_t fake_write(int fd, const void *buf, size_t n)
 			return -1;
 		}
 		vote_fd = fd;
+		++vote_count;
 		return 4;
 	}
 	return write(fd, buf, n);
@@ -137,15 +140,41 @@ static void check_record(long sec, const char *phase, int abort_code, bool edge)
 
 static int mock_poll(struct pollfd *p, nfds_t n, int ms)
 {
-	assert(n == 2 && ms == 1000 && p[0].events == POLLPRI && p[1].events == POLLPRI);
+	assert(n == 2 && (ms == 1000 || ms == ATTACH_POLL_MS) &&
+	       p[0].events == POLLPRI && p[1].events == POLLPRI);
 	assert(p[0].fd >= 0 && p[1].fd >= 0);
 	p[0].revents = p[1].revents = 0;
+	if (ms == ATTACH_POLL_MS) {
+		assert(vote_fd >= 0);
+		assert((tick >= 30 && tick < 37) || (tick >= 130 && tick < 138) ||
+		       (tick >= 155 && tick < 157) || (tick >= 210 && tick < 212) ||
+		       tick == 270);
+		if (!frac)
+			check_record(tick, "settle", tick == 155 || tick == 156,
+				     tick == 30 || tick == 31 || tick == 32 || tick == 33 ||
+				     tick == 34 || tick == 35 || tick == 130 || tick == 155 ||
+				     tick == 210 || tick == 270);
+		if ((frac += ms) < 1000)
+			return 0;
+		frac = 0;
+	}
 	if (tick == 20) {
 		assert(vote_fd >= 0 && effective_latency() == 2);
 		check_record(tick, "guard", 0, true);
 	}
-	if (tick == 35 || tick == 130 || tick > 210)
+	if (tick == 37 || tick == 138 || tick == 157 ||
+	    (tick >= 212 && tick < 238) || (tick >= 250 && tick < 260) || tick >= 271)
 		assert(vote_fd == -1);
+	if ((tick >= 238 && tick < 250) || (tick >= 260 && tick <= 270))
+		assert(vote_fd >= 0);
+	if (tick == 250 || tick == 271)
+		check_record(tick, "cabled", 0, true);
+	if (tick == 37 || tick == 138)
+		check_record(tick, "cabled", 0, true);
+	if ((tick >= 30 && tick < 37) || (tick >= 130 && tick < 138))
+		assert(vote_fd >= 0 && ms == ATTACH_POLL_MS);
+	if (tick >= 20 && tick <= 37)
+		assert(vote_count == 1);
 	if (tick == 75 || tick == 110 || tick == 125)
 		assert(vote_fd >= 0 && effective_latency() == 350);
 	if (tick == 75)
@@ -176,11 +205,11 @@ static int mock_poll(struct pollfd *p, nfds_t n, int ms)
 		errno = EIO;
 		return -1;
 	}
-	if (tick == 68 || tick == 135 || tick == 160)
+	if (tick == 68 || tick == 139 || tick == 160)
 		assert(!request_policy("compare"));
-	if (tick == 190)
+	if (tick == 190 || tick == 250 || tick == 271)
 		assert(!request_policy("observe"));
-	if (tick == 194)
+	if (tick == 194 || tick == 255)
 		assert(!request_policy("auto"));
 	if (tick == 200)
 		put(DISPLAY "idle", "eligible=0 sample=none err=-67\n");
@@ -192,10 +221,20 @@ static int mock_poll(struct pollfd *p, nfds_t n, int ms)
 		fail_qos = true;
 	if (tick == 175)
 		fail_qos = false;
-	if (tick == 20 || tick == 75 || tick == 140 || tick == 170) {
+	if (tick == 20 || tick == 75 || tick == 140 || tick == 170 || tick == 238 || tick == 260) {
 		connect_source(false);
-	} else if (tick == 35 || tick == 130 || tick == 155 || tick == 210) {
+	} else if (tick == 30) {
+		put(BC12 "cable_state", "attach=0 online=0 detected=1 type=0\n");
+	} else if (tick == 31) {
+		put(BC12 "cable_state", "attach=1 online=0 detected=1 type=0\n");
+	} else if (tick == 32 || tick == 130 || tick == 155 || tick == 210 ||
+		   tick == 250 || tick == 270) {
 		connect_source(true);
+		if (tick == 32 || tick == 130)
+			put(UDC "state", "powered\n");
+	} else if (tick == 33 || tick == 34 || tick == 35) {
+		put(UDC "state", tick == 34 ? "suspended\n" : "configured\n");
+		return 0;
 	} else if (tick == 144) {
 		/* Two transitions became one notification. */
 		connect_source(true);
@@ -207,6 +246,42 @@ static int mock_poll(struct pollfd *p, nfds_t n, int ms)
 	return 2;
 }
 
+static void check_handoff(void)
+{
+	struct attach_window w = {0};
+	struct source_state s = {.valid = true, .none = true, .detected = 1};
+#define STEP(prev, ms) attach_decide(&w, prev, CABLED, &s, 4, true, true, false, ms)
+	assert(STEP(CABLED, 1) == CABLED && !w.deadline);
+	assert(STEP(OPEN, 2) == CABLED && !w.deadline);
+	assert(STEP(FIRST, 3) == CABLED && !w.deadline);
+	assert(STEP(GUARD, 1000) == SETTLE && w.deadline == 9000);
+	assert(STEP(SETTLE, 6999) == SETTLE && w.deadline == 9000);
+	assert(attach_decide(&w, SETTLE, GUARD, &s, 5, true, true, false, 7000) == GUARD);
+	assert(STEP(GUARD, 8999) == SETTLE && w.deadline == 9000);
+	assert(STEP(SETTLE, 9000) == CABLED && w.event == EXPIRED);
+	assert(attach_decide(&w, CABLED, GUARD, &s, 6, false, true, false, 9010) == GUARD);
+	assert(STEP(GUARD, 11010) == SETTLE && w.deadline == 19010);
+	assert(attach_decide(&w, SETTLE, UNAVAILABLE, &s, 6, true, true, false, 11020)
+		== UNAVAILABLE && w.event == CANCELLED);
+	assert(attach_decide(&w, GUARD, CABLED, &s, 6, false, true, false, 11030) == CABLED);
+	assert(attach_decide(&w, GUARD, CABLED, &s, 6, true, false, false, 11040) == CABLED);
+	s.type = 3;
+	assert(STEP(GUARD, 11050) == CABLED);
+	s.type = 4;
+	assert(STEP(GUARD, 11060) == CABLED);
+	s.type = 1;
+	s.none = false;
+	assert(STEP(GUARD, 11070) == CABLED);
+	s.device = true;
+	s.phys = s.clocks = s.attach = s.online = s.source = 1;
+	assert(attach_decide(&w, GUARD, CABLED, &s, 7, true, true, true, 12000) == SETTLE);
+	assert(attach_decide(&w, SETTLE, CABLED, &s, 8, true, true, true, 13999) == SETTLE);
+	assert(attach_decide(&w, SETTLE, CABLED, &s, 8, true, true, true, 14000) == SETTLE);
+	assert(attach_decide(&w, SETTLE, CABLED, &s, 8, true, true, true, 15999) == CABLED);
+	assert(w.event == READY);
+#undef STEP
+}
+
 int main(void)
 {
 	struct observer o = {.request_fd = -1};
@@ -215,6 +290,7 @@ int main(void)
 	struct reading r;
 
 	assert(!stat(DMA_LAT, &qos));
+	check_handoff();
 	assert(set_constraint(&o, true) == -ENODEV && vote_fd < 0);
 	char_dev = true;
 	assert(idle_decide(&a, &s, true, 183) == GUARD && a.finished);
@@ -223,6 +299,12 @@ int main(void)
 		    "attach=0 online=0 detected=-5 type=0");
 	assert(!r.source.valid && !no_source(&r.source));
 	read_source(&r, "role=none phys=0 clocks=0 transitions=2 error=0", "unknown");
+	assert(!r.source.valid);
+	read_source(&r, "role=none phys=0 clocks=0 transitions=2 error=0",
+		    "attach=1 online=0 detected=2 type=0");
+	assert(!r.source.valid);
+	read_source(&r, "role=none phys=0 clocks=0 transitions=2 error=0",
+		    "attach=1 online=0 detected=1 type=5");
 	assert(!r.source.valid);
 	s.phys = 1;
 	assert(!no_source(&s));

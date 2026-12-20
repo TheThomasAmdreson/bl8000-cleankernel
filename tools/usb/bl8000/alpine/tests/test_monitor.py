@@ -73,7 +73,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert rows[-1]['phase'] == 'cabled'
     assert all(r['irq_usb'] == '350' and r['rx'] == '5000000000' for r in rows if r['role'] == 'device')
     assert all(r['irq_usb'] == '-1' for r in rows if r['role'] == 'none')
-    assert all(r['held_us'] == '0' for r in rows if r['role'] == 'device')
+    assert all(r['held_us'] == '0' for r in rows if r['role'] == 'device' and
+               r['phase'] != 'settle')
+    assert all(r['held_us'] == '350' and 0 < int(r['remain_ms']) <= 8000 and
+               r['handoff'] in ('wait', 'stable') for r in rows if r['phase'] == 'settle')
+    assert any(r['phase'] == 'settle' and r['role'] == 'none' for r in rows)
+    assert any(r['handoff'] == 'ready' and r['held_us'] == '0' for r in rows)
     assert all(r['cpus'] == 'c3' and r['time3_us'] == '4012' for r in rows)
     assert all(r['uses'] == '400,404,408,412' and r['soc_mc'] == '37000' for r in rows)
     assert (root / 'run/bl8000/display.history').stat().st_size == 112 * 1024

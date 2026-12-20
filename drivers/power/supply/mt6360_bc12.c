@@ -116,6 +116,116 @@ static const struct attribute_group mt6360_diag_group = {
 	.attrs = mt6360_diag_attrs,
 };
 
+/*
+ * Factory readback only. Keep the explicit register list independent of
+ * the watchdog service register, event banks and PMU ADC programming.
+ * See Documentation/bl8000/charger-state.rst for the Image offsets.
+ */
+enum mt6360_power_item {
+	PWR_CHARGE, PWR_AICR, PWR_CV, PWR_MIVR, PWR_ICHG, PWR_IEOC,
+	PWR_TIMER, PWR_STATUS, PWR_STAT1, PWR_STAT2, PWR_STAT4,
+};
+
+static const u8 mt6360_power_regs[] = {
+	[PWR_CHARGE] = 0x12,
+	[PWR_AICR]   = 0x13,
+	[PWR_CV]     = 0x14,
+	[PWR_MIVR]   = 0x16,
+	[PWR_ICHG]   = 0x17,
+	[PWR_IEOC]   = 0x19,
+	[PWR_TIMER]  = 0x1c,
+	[PWR_STATUS] = MT6360_CHG_STATUS,
+	[PWR_STAT1]  = 0xe0,
+	[PWR_STAT2]  = 0xe1,
+	[PWR_STAT4]  = 0xe3,
+};
+
+/* Reject selectors outside the factory encoding instead of extrapolating. */
+static const char *mt6360_setting(char *s, unsigned int code, unsigned int max,
+				   unsigned int base, unsigned int step)
+{
+	if (code > max)
+		return "na";
+	scnprintf(s, 12, "%u", base + code * step);
+	return s;
+}
+
+static ssize_t power_state_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	static const char * const states[] = {
+		"ready", "progress", "done", "fault",
+	};
+	struct mt6360_bc12 *bc = dev_get_drvdata(dev);
+	u8 v[ARRAY_SIZE(mt6360_power_regs)];
+	unsigned int i, code;
+	char ichg[12], mivr[12], cv[12];
+	int before, ret;
+
+	if (!bc)
+		return -ENODEV;
+	if (!mutex_trylock(&bc->lock))
+		return -EBUSY;
+	if (bc->removing) {
+		ret = -ENODEV;
+		goto out;
+	}
+	before = READ_ONCE(bc->detected);
+	for (i = 0; i < ARRAY_SIZE(mt6360_power_regs); i++) {
+		ret = mt6360_pmu_reg_read(bc->pmu, mt6360_power_regs[i]);
+		if (ret < 0)
+			goto out;
+		v[i] = ret;
+		if (READ_ONCE(bc->detected) != before) {
+			ret = -EAGAIN;
+			goto out;
+		}
+	}
+	mutex_unlock(&bc->lock);
+
+	code = v[PWR_STATUS] >> 6;
+	ret = scnprintf(buf, PAGE_SIZE,
+			"state=%s code=%u charge_enable=%d",
+			states[code], code, v[PWR_CHARGE] & 1);
+	ret += scnprintf(buf + ret, PAGE_SIZE - ret,
+			 " termination_enable=%d safety_timer_enable=%d",
+			 !!(v[PWR_CHARGE] & BIT(4)), !!(v[PWR_TIMER] & BIT(1)));
+	ret += scnprintf(buf + ret, PAGE_SIZE - ret,
+			 " thermal_regulation=%d mivr_active=%d",
+			 !!(v[PWR_STAT1] & BIT(4)), !!(v[PWR_STAT1] & BIT(6)));
+	ret += scnprintf(buf + ret, PAGE_SIZE - ret,
+			 " vbus_overvoltage=%d timer_flag=%d",
+			 !!(v[PWR_STAT2] & BIT(7)), !!(v[PWR_STAT4] & BIT(3)));
+	ret += scnprintf(buf + ret, PAGE_SIZE - ret,
+			 " ichg_set_ua=%s aicr_set_ua=%d",
+			 mt6360_setting(ichg, v[PWR_ICHG] >> 2, 49,
+					100000, 100000),
+			 100000 + (v[PWR_AICR] >> 2) * 50000);
+	ret += scnprintf(buf + ret, PAGE_SIZE - ret,
+			 " mivr_set_uv=%s cv_set_uv=%s ieoc_set_ua=%d\n",
+			 mt6360_setting(mivr, v[PWR_MIVR] >> 1, 95,
+					3900000, 100000),
+			 mt6360_setting(cv, v[PWR_CV] >> 1, 81,
+					3900000, 10000),
+			 100000 + (v[PWR_IEOC] >> 4) * 50000);
+	return ret;
+out:
+	mutex_unlock(&bc->lock);
+	return ret;
+}
+
+static struct device_attribute dev_attr_power_state =
+	__ATTR_RO_MODE(power_state, 0400);
+
+static struct attribute *mt6360_power_attrs[] = {
+	&dev_attr_power_state.attr,
+	NULL,
+};
+
+static const struct attribute_group mt6360_power_group = {
+	.attrs = mt6360_power_attrs,
+};
+
 static enum power_supply_property mt6360_bc12_props[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_USB_TYPE,
@@ -549,6 +659,10 @@ static int mt6360_pmu_chg_probe(struct platform_device *pdev)
 	ret = devm_device_add_group(dev, &mt6360_diag_group);
 	if (ret)
 		dev_warn(dev, "charger diagnostics unavailable (%d)\n", ret);
+	/* Failure of this optional file must not remove cable_state. */
+	ret = devm_device_add_group(dev, &mt6360_power_group);
+	if (ret)
+		dev_warn(dev, "charger readback unavailable (%d)\n", ret);
 	return 0;
 }
 

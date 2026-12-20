@@ -42,11 +42,13 @@ class Checks(unittest.TestCase):
                   "FRAMEBUFFER_CONSOLE", "BACKLIGHT_BL8000", "FONT_SUN12x22",
                   "USB_CONFIGFS_ACM", "USB_CONFIGFS_NCM", "MEDIATEK_WATCHDOG",
                   "MTK_PMQOS", "MT6877_HELIO_DVFSRC", "MEDIATEK_DRAMC", "CPU_IDLE",
-                  "MTK_LPM_MT6877", "MTK_LVTS_MT6877", "MT6360_PMU_CHARGER_TYPE_DETECT"):
+                  "MTK_LPM_MT6877", "MTK_LVTS_MT6877", "MT6360_PMU_CHARGER_TYPE_DETECT",
+                  "BL8000_SC8541_STATUS", "TOUCHSCREEN_BL8000_ILI",
+                  "MT6359P_BL8000_BATTERY", "BL8000_NANOHUB"):
             with self.subTest(required=n), self.assertRaisesRegex(ValueError, n):
                 check_image.check_profile(config.replace(f"CONFIG_{n}=y".encode(), b""))
         for n in ("DRM_MEDIATEK", "DRM_FBDEV_EMULATION", "FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER",
-                  "BLK_DEV_SD", "USB_XHCI_HCD"):
+                  "BLK_DEV_SD", "USB_XHCI_HCD", "SPI_MT65XX", "SPI_SPIDEV"):
             with self.subTest(excluded=n), self.assertRaisesRegex(ValueError, n):
                 check_image.check_profile(config + f"CONFIG_{n}=y\n".encode())
 
@@ -151,7 +153,7 @@ class PinnedArchive(unittest.TestCase):
         self.assertEqual(len(before), 516)
         with tempfile.TemporaryDirectory() as tmp:
             assets = Path(tmp)
-            for name in ("init", "usb.sh", "ssh.sh", "sshd_config", "mdev.conf"):
+            for name in ("init", "phone-collect", "usb.sh", "ssh.sh", "sshd_config", "mdev.conf"):
                 (assets / name).write_bytes(b"# " + name.encode() + b"\n")
             for mode, key in (("ncm", None), ("ecm", KEY), ("acm", None)):
                 with self.subTest(mode=mode):
@@ -184,7 +186,8 @@ class PinnedArchive(unittest.TestCase):
                     self.assertEqual(nodes["etc/ssh/sshd_config"].mode, 0o100600)
                     self.assertEqual(nodes["etc/mdev.conf"].mode, 0o100644)
                     self.assertEqual(nodes["var/empty"].mode, 0o40755)
-                    for name in ("init", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "sbin/phone"):
+                    for name in ("init", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "sbin/phone",
+                                 "sbin/phone-collect"):
                         self.assertEqual(nodes[name].mode, 0o100755)
                     for path, data in pack.ssh_programs(apks):
                         self.assertEqual(nodes[path].mode, 0o100755)

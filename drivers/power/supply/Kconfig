@@ -14,6 +14,24 @@ config POWER_SUPPLY_DEBUG
 	  Say Y here to enable debugging messages for power supply class
 	  and drivers.
 
+config BL8000_SC8541_STATUS
+	bool "Blackview BL8000 SC8541 manual status"
+	depends on I2C_MTK && SYSFS
+	help
+	  Read the chip identity and two factory charge pump status bits
+	  from the already enumerated BL8000 I2C6 client. No automatic
+	  requests, current limits, interrupt setup or charger writes.
+
+config MT6359P_BL8000_BATTERY
+	bool "Blackview BL8000 on-demand MT6359P battery measurements"
+	depends on MT635X_AUXADC && SYSFS
+	help
+	  Sample BATADC, the fuel-gauge current latch and the battery NTC
+	  on explicit request. Expose a short-lived read-only battery
+	  supply snapshot. No charging policy, polling or state of charge.
+	  The optional diagnostic leaves the main PMIC IIO driver active
+	  even when the board profile fails validation.
+
 config MFD_MT6360_PMU
 	bool "MediaTek MT6360 PMU interrupt controller for MT6877"
 	depends on MACH_MT6877 && I2C=y && OF_GPIO && IRQ_DOMAIN

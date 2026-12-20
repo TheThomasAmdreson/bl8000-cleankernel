@@ -11,6 +11,37 @@ menuconfig INPUT_TOUCHSCREEN
 
 if INPUT_TOUCHSCREEN
 
+config TOUCHSCREEN_BL8000_ILI
+	bool "Blackview BL8000 main Ilitek touchscreen (explicit start)"
+	depends on INPUT=y && BACKLIGHT_BL8000 && PINCTRL_MT6877
+	depends on GPIOLIB && OF_GPIO && HAS_IOMEM && !CPU_BIG_ENDIAN
+	depends on SPI_MT65XX=n
+	help
+	  Adopt a running Ilitek controller only after matching the BL8000
+	  SPI1 wiring, querying its live format and checking the main panel.
+	  A local administrator must explicitly request a session. No boot
+	  transactions, rear panel probing or persistent firmware updates.
+
+config TOUCHSCREEN_BL8000_ILI_IRAM
+	bool "Experimental per-device Ilitek RAM loader"
+	depends on TOUCHSCREEN_BL8000_ILI && CRC32=y
+	help
+	  Separate laboratory build only. Requires a private generated
+	  header containing the observed panel PID and pinned factory
+	  payload. No boot-time action. A mismatched or interrupted RAM
+	  download can leave the touchscreen unusable until cold restart.
+	  Leave this off for the normal BL8000 system.
+
+config TOUCHSCREEN_BL8000_ILI_LEGACY
+	tristate "Blackview BL8000 Ilitek AP43 firmware loader (0.4.2)"
+	depends on SPI_MASTER && OF_GPIO
+	select CRC32
+	select FW_LOADER
+	help
+	  Use the 0.4.2 driver that loads the factory AP43 firmware into the
+	  ILI7807 at probe and reports multitouch input. Keep this disabled
+	  when the experimental explicit-start 0.5 driver is enabled.
+
 config TOUCHSCREEN_PROPERTIES
 	def_tristate INPUT
 	depends on INPUT
