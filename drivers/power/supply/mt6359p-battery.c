@@ -153,7 +153,7 @@ static int mt6359p_fg_wait(struct regmap *map, bool ready)
 static int mt6359p_fg_read(struct mt6359p_battery *bat, unsigned int *raw)
 {
 	struct regmap *map = bat->bus->map;
-	unsigned int ctrl, value;
+	unsigned int ctrl, value = ~0U;
 	int ret, cleanup, err;
 
 	lockdep_assert_held(&bat->bus->lock);
@@ -190,6 +190,8 @@ static int mt6359p_fg_read(struct mt6359p_battery *bat, unsigned int *raw)
 	}
 	if (ret)
 		return ret;
+	if (value > 0xffff)
+		return -EIO;
 	*raw = value;
 	return 0;
 }

@@ -309,6 +309,10 @@ static void check_latch(void)
 	static const unsigned int busy[] = { 1, 8, 0x100, 0x600, 0x8000 };
 
 	mutex_lock(&bus.lock);
+	map = (struct regmap){ .raw = 0x10000 };
+	raw = 0xaaaa;
+	assert(mt6359p_fg_read(&bat, &raw) == -EIO);
+	assert(!map.ctrl && !bat.latch_fault && raw == 0xaaaa);
 	for (i = 0; i < ARRAY_SIZE(busy); i++) {
 		map = (struct regmap){ .ctrl = busy[i] };
 		assert(mt6359p_fg_read(&bat, &raw) == -EBUSY);
