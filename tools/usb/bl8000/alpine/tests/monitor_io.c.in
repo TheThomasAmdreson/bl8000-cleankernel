@@ -147,12 +147,13 @@ static int mock_poll(struct pollfd *p, nfds_t n, int ms)
 	if (ms == ATTACH_POLL_MS) {
 		assert(vote_fd >= 0);
 		assert((tick >= 30 && tick < 37) || (tick >= 130 && tick < 138) ||
-		       (tick >= 155 && tick < 157) || (tick >= 210 && tick < 212));
+		       (tick >= 155 && tick < 157) || (tick >= 210 && tick < 212) ||
+		       tick == 270);
 		if (!frac)
 			check_record(tick, "settle", tick == 155 || tick == 156,
 				     tick == 30 || tick == 31 || tick == 32 || tick == 33 ||
 				     tick == 34 || tick == 35 || tick == 130 || tick == 155 ||
-				     tick == 210);
+				     tick == 210 || tick == 270);
 		if ((frac += ms) < 1000)
 			return 0;
 		frac = 0;
@@ -161,8 +162,13 @@ static int mock_poll(struct pollfd *p, nfds_t n, int ms)
 		assert(vote_fd >= 0 && effective_latency() == 2);
 		check_record(tick, "guard", 0, true);
 	}
-	if (tick == 37 || tick == 138 || tick == 157 || tick >= 212)
+	if (tick == 37 || tick == 138 || tick == 157 ||
+	    (tick >= 212 && tick < 238) || (tick >= 250 && tick < 260) || tick >= 271)
 		assert(vote_fd == -1);
+	if ((tick >= 238 && tick < 250) || (tick >= 260 && tick <= 270))
+		assert(vote_fd >= 0);
+	if (tick == 250 || tick == 271)
+		check_record(tick, "cabled", 0, true);
 	if (tick == 37 || tick == 138)
 		check_record(tick, "cabled", 0, true);
 	if ((tick >= 30 && tick < 37) || (tick >= 130 && tick < 138))
@@ -201,9 +207,9 @@ static int mock_poll(struct pollfd *p, nfds_t n, int ms)
 	}
 	if (tick == 68 || tick == 139 || tick == 160)
 		assert(!request_policy("compare"));
-	if (tick == 190)
+	if (tick == 190 || tick == 250 || tick == 271)
 		assert(!request_policy("observe"));
-	if (tick == 194)
+	if (tick == 194 || tick == 255)
 		assert(!request_policy("auto"));
 	if (tick == 200)
 		put(DISPLAY "idle", "eligible=0 sample=none err=-67\n");
@@ -215,13 +221,14 @@ static int mock_poll(struct pollfd *p, nfds_t n, int ms)
 		fail_qos = true;
 	if (tick == 175)
 		fail_qos = false;
-	if (tick == 20 || tick == 75 || tick == 140 || tick == 170) {
+	if (tick == 20 || tick == 75 || tick == 140 || tick == 170 || tick == 238 || tick == 260) {
 		connect_source(false);
 	} else if (tick == 30) {
 		put(BC12 "cable_state", "attach=0 online=0 detected=1 type=0\n");
 	} else if (tick == 31) {
 		put(BC12 "cable_state", "attach=1 online=0 detected=1 type=0\n");
-	} else if (tick == 32 || tick == 130 || tick == 155 || tick == 210) {
+	} else if (tick == 32 || tick == 130 || tick == 155 || tick == 210 ||
+		   tick == 250 || tick == 270) {
 		connect_source(true);
 		if (tick == 32 || tick == 130)
 			put(UDC "state", "powered\n");

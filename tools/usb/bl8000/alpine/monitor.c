@@ -755,8 +755,12 @@ int monitor_service(void)
 			o.trial.finished = true;
 		}
 		phase = idle_decide(&o.trial, &scan.source, o.layout && o.eligible, now / 1000);
+		/* Observe cancels our request even if it races cable detection
+		 * or arrives in the middle of USB enumeration.
+		 */
 		phase = attach_decide(&o.window, o.phase, phase, &scan.source, scan.transitions,
-				      had_vote, udc_known, !strcmp(scan.udc, "configured"), now);
+				      had_vote && o.trial.mode != OBSERVE, udc_known,
+				      !strcmp(scan.udc, "configured"), now);
 		if (phase == FIRST)
 			o.trial_transitions = scan.transitions;
 		if (phase != o.phase)
