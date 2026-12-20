@@ -412,7 +412,7 @@ static ssize_t command_store(struct kobject *k, struct kobj_attribute *a,
 		}
 	}
 	mutex_unlock(&control_lock);
-	return ret ? ret : count;
+	return ret ? ret : (ssize_t)count;
 }
 
 static struct kobj_attribute state_attr = __ATTR(state, 0400, state_show, NULL);
