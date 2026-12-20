@@ -26,20 +26,36 @@ def bounded(path, limit):
 def panel_id(report):
     """Use one unmodified phone-collect report from the non-loader profile."""
     rows = report.decode("ascii").splitlines()
-    stock.need(rows[:2] == ["BL8000 snapshot v1", "kernel=" + KERNEL],
+    stock.need(len(rows) >= 4 and rows[:2] == ["BL8000 snapshot v1", "kernel=" + KERNEL]
+               and re.fullmatch(r"uptime_s=\d+(?:\.\d+)?", rows[2]),
                "collect on the standard 0.5 build")
-    stock.need(sum(x.startswith("kernel=") for x in rows) == 1 and
-               rows.count("--- phone touch ---") == 1 and
-               re.fullmatch(r"end missing_sections=\d+", rows[-1]), "expected one complete report")
-    pos = rows.index("--- phone touch ---")
-    section = rows[pos + 1:]
-    section = section[:next((i for i, x in enumerate(section) if x.startswith("--- ")), len(section))]
-    lines = [x for x in section if x.startswith("running=")]
-    stock.need(len(lines) == 1 and "result=ok" in section, "missing successful phone touch")
+    names = ("history", "heat", "display", "touch", "storage", "battery", "charger", "sensors")
+    indices = [i for i, line in enumerate(rows) if line.startswith("---")]
+    stock.need([rows[i] for i in indices] == [f"--- phone {x} ---" for x in names] and
+               rows[3:indices[0]] == [""] and not any(
+                   x.startswith(("kernel=", "uptime_s=", "BL8000 snapshot", "end "))
+                   for x in rows[3:-1]), "expected one complete report")
+    missing = 0
+    lines = []
+    for name, pos, end in zip(names, indices, indices[1:] + [len(rows)-1]):
+        section = rows[pos + 1:end]
+        results = [x for x in section if x.startswith("result=")]
+        stock.need(len(results) == 1 and section[-2:] == [results[0], ""],
+                   f"inconsistent {name} result")
+        if results[0] != "result=ok":
+            stock.need(name != "touch" and re.fullmatch(r"result=unavailable rc=[1-9]\d{0,2}", results[0]),
+                       f"no valid {name} section")
+            missing += 1
+        if name == "touch":
+            lines = [x for x in section if x.startswith("running=")]
+            stock.need(len(lines) == 1 and section[-3] == lines[0] and
+                       section[0].startswith("dt=ok bus=spi1 cs=0 max_hz=10000000 sample=gpio "),
+                       "missing successful phone touch")
+    stock.need(rows[-1] == f"end missing_sections={missing}", "incorrect report summary")
     matches = re.fullmatch(
         r"running=0 step=identified error=0 lit=1 avdd_added=0 pid=([a-f0-9]{8}) "
         r"core=00000000 format=00 ack=00 header=00 frames=0 rejected=0 dark=0 contacts=0"
-        r"(?: iram=off bound=00000000 used=0)?", lines[0])
+        r" iram=off bound=00000000 used=0 blocked=0", lines[0])
     stock.need(matches, "run phone touch identify, then phone-collect on standard 0.5")
     pid = int(matches[1], 16)
     # These are family hints in MP, NOT a binding of a PID to DEF.

@@ -76,7 +76,7 @@ static unsigned command, report, pid_reads, ice, response;
 static int fail;
 enum { NORMAL, TIMEOUT, ACK, CORE, AXES, PANEL, PIXELS, FORMAT, HEADER,
        PID_CHANGED, IRQ_CLAIM, REGISTRATION, INPUT_ALLOC, SPI_BUSY, SHIFT, BAD_CSUM,
-       AVDD_LOW, RELEASE_FAIL, DIRECTION };
+       AVDD_LOW, RELEASE_FAIL, DIRECTION, STUCK, OTHER_FAMILY };
 static int atomic_cmpxchg(atomic_t *v,int old,int now)
 {
     int got=*v;
@@ -201,7 +201,8 @@ static int bl8000_spi1_xfer(struct bl8000_spi1 *b,const u8 *tx,u8 *rx,size_t n)
     transfers++;
     if(tx[0]==0x82&&n==5&&tx[1]==0x1b) {
         assert(!memcmp(tx,"\x82\x1b\x62\x10\x18",5));
-        ice=0;return transfers==fail_at?-EIO:0;
+        if(transfers==fail_at)return -EIO;
+        ice=0;return 0;
     }
     if(transfers==fail_at)return -EIO;
     if(!irq_live) {
@@ -216,6 +217,8 @@ static int bl8000_spi1_xfer(struct bl8000_spi1 *b,const u8 *tx,u8 *rx,size_t n)
             assert(ice==2&&!memcmp(tx,"\x83\0\0\0\0",5));
             ice=1;
             memcpy(rx+1,"\x01\x10\x07\x78",4);
+            if(fail==STUCK)memset(rx+1,0x55,4);
+            if(fail==OTHER_FAMILY)memcpy(rx+1,"\x01\x10\x82\x98",4);
             if(++pid_reads==2&&fail==PID_CHANGED)rx[1]++;
         }
         return 0;
@@ -295,7 +298,18 @@ int main(void)
         fail=e;assert(request("start")<0);assert(!avdd);clean();
     }
     for(int n=1;n<=11;n++){fail_at=n;assert(request("start")<0);clean();}
-    for(int n=1;n<=6;n++){fail_at=n;assert(request("identify")<0);clean();}
+    for(int n=1;n<=5;n++){fail_at=n;assert(request("identify")<0);clean();}
+    avdd=true;fail_at=6;
+    assert(request("identify")==-EIO&&ice&&panel.session.uncertain);
+    assert(!request("stop")&&ice&&avdd&&!changes);
+    state_show(NULL,NULL,status);
+    assert(strstr(status,"step=id-exit")&&strstr(status,"blocked=1"));
+    assert(request("start")==-EIO&&request("identify")==-EIO&&transfers==6);
+    /* Simulate a new cold boot, there is no clear command on the device. */
+    panel=(struct ili_panel){.session.step="off",.irq_pin=-1,.avdd_pin=-1};
+    avdd=false;ice=0;clean();
+    fail=STUCK;assert(request("identify")==-EPROTO&&!panel.session.pid);clean();
+    fail=OTHER_FAMILY;assert(request("identify")==-EOPNOTSUPP&&!panel.confirmed_pid);clean();
     fail=PID_CHANGED;assert(request("identify")<0);clean();
     assert(!request("identify")&&panel.session.pid==0x78071001&&transfers==6);clean();
     avdd=true;

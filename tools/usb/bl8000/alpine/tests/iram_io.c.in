@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #define CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM 1
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#undef DEFINE_MUTEX
+#undef mutex_lock
+#undef mutex_unlock
+#define DEFINE_MUTEX(n) pthread_mutex_t n=PTHREAD_MUTEX_INITIALIZER
+#define mutex_lock(m) assert(!pthread_mutex_lock(m))
+#define mutex_unlock(m) assert(!pthread_mutex_unlock(m))
 #ifndef __used
 #define __used __attribute__((used))
 #endif
@@ -44,7 +53,23 @@ static u8 ic[0x23000];
 static u32 crc, destination, nbytes;
 enum { SUCCESS, DUMMY_FAIL, CORRUPT_WORD, WRONG_PID, FAILED_SAVE,
        DEADLINE, BAD_CRC, BAD_TRAILER, BAD_FW, NO_ACK, DARK,
-       INVALID_CORE, IRQ_TIMEOUT, REPLAY };
+       INVALID_CORE, IRQ_TIMEOUT, DARK_AT_RESTORE, BLANK_ON_TX, BLANK_ON_RESTORE };
+static pthread_t dimmer;
+static atomic_bool waiting, finished;
+static void *power_off(void *unused)
+{
+    assert(pthread_mutex_trylock(&iram_lock)==EBUSY);
+    atomic_store(&waiting,true);
+    bl8000_touch_screen(false);
+    atomic_store(&finished,true);
+    return NULL;
+}
+static void concurrent_blank(void)
+{
+    assert(!pthread_create(&dimmer,NULL,power_off,NULL));
+    while(!atomic_load(&waiting))sched_yield();
+    assert(!atomic_load(&finished));
+}
 static const u32 addresses[]={0,0x20200,0x20000};
 static const u32 lengths[]={81920,8192,512};
 static const u32 expected[]={0x2aee7bf0,0x18b40069,0x01c8a21a};
@@ -72,7 +97,8 @@ static int bl8000_spi1_iram_tx(struct bl8000_spi1 *b,const u8 *data,size_t len)
     memcpy(ic+a,data+5,len-5);
     destination=a;nbytes=len-5;
     blocks++;
-    if(injected==DARK)bl8000_touch_screen(false);
+    if(injected==DARK)display_error=-ENOLINK;
+    if(injected==BLANK_ON_TX&&blocks==1)concurrent_blank();
     return 0;
 }
 static int reg_write(unsigned reg,unsigned val,unsigned size)
@@ -105,6 +131,8 @@ static int reg_write(unsigned reg,unsigned val,unsigned size)
             crc=crc32_be(~0U,ic+destination,nbytes-4);
         }
     }else if(restores<5){
+        if(injected==BLANK_ON_RESTORE&&!restores)concurrent_blank();
+        if(injected==DARK_AT_RESTORE&&!restores)display_error=-ENOLINK;
         assert(reg==save_regs[restores]&&val==originals[restores]&&size==4);
         ++restores;
     }else if(restores<9){
@@ -213,7 +241,8 @@ static int bl8000_spi1_xfer(struct bl8000_spi1 *b,const u8 *tx,u8 *rx,size_t len
 static int request(const char *s)
 {
     int ret=command_store(NULL,NULL,s,strlen(s));
-    assert(!control_lock&&!event_lock);
+    assert(!pthread_mutex_trylock(&control_lock));
+    mutex_unlock(&control_lock);
     return ret>=0?0:ret;
 }
 static void setup(void)
@@ -224,6 +253,8 @@ static void setup(void)
     halts=seq=readback=verify_id=poll_calls=restores=writes=blocks=dma_done=resets=0;
     last_pos=cmd=cmd_ready=injected=injected_at=dma_reset=0;
     live_pid=expect_pid;
+    display_error=0;
+    atomic_store(&waiting,false);atomic_store(&finished,false);
     bl8000_touch_screen(true);
     assert(!request("identify"));
     assert(panel.confirmed_pid==expect_pid&&pid_reads==2&&!avdd&&!ice);
@@ -261,16 +292,27 @@ int main(void)
     assert(strstr(text,match));
     assert(!request("stop")&&request(load)==-EALREADY&&request("start")==-EALREADY);
     stopped();
-    for(int i=DUMMY_FAIL;i<=IRQ_TIMEOUT;i++){
+    for(int i=DUMMY_FAIL;i<=DARK_AT_RESTORE;i++){
         setup();
         injected=i;
         assert(request(load)<0&&panel.iram_used);
         assert(request(load)==-EALREADY);
         if(i==DEADLINE)assert(poll_calls==50);
         if(i==DUMMY_FAIL||i==WRONG_PID||i==FAILED_SAVE)assert(!blocks);
-        if(i!=BAD_FW&&i!=INVALID_CORE&&i!=NO_ACK&&i!=IRQ_TIMEOUT)
+        if(i==DARK)assert(writes==1&&!seq&&!restores);
+        if(i==DARK_AT_RESTORE)assert(!resets&&!cmd_ready);
+        if(i!=BAD_FW&&i!=INVALID_CORE&&i!=NO_ACK&&i!=IRQ_TIMEOUT&&i!=DARK_AT_RESTORE)
             assert(!resets&&!restores);
         stopped();
+    }
+    for(int i=BLANK_ON_TX;i<=BLANK_ON_RESTORE;i++){
+        setup();
+        injected=i;
+        int rc=request(load);
+        assert(!rc||rc==-ENOLINK);
+        assert(!pthread_join(dimmer,NULL));
+        assert(atomic_load(&finished)&&!visible&&resets==2&&cmd_ready==5);
+        assert(!request("stop"));stopped();
     }
     for(int i=1;i<=count;i++){
         setup();

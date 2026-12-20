@@ -40,6 +40,9 @@ static struct ili_panel panel = {
 };
 static DEFINE_MUTEX(control_lock);
 static DEFINE_MUTEX(event_lock);
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+static DEFINE_MUTEX(iram_lock);
+#endif
 static bool visible;
 static void fault_stop(struct work_struct *work);
 static DECLARE_WORK(stop_work, fault_stop);
@@ -71,16 +74,23 @@ static void ili_release(struct ili_panel *p)
 		ili_emit(p, &empty);
 }
 
-/* No callback into the backlight driver, no waiting for a command or SPI.
- * Keep consuming IRQ reports while dark, but never inject an invisible tap.
+/* The backlight calls here before fading to black. In the IRAM profile
+ * serialize blanking with the complete transaction, before touching PWM.
+ * The loader never calls the backlight or takes its locks.
  */
 void bl8000_touch_screen(bool lit)
 {
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+	mutex_lock(&iram_lock);
+#endif
 	mutex_lock(&event_lock);
 	WRITE_ONCE(visible, lit);
 	if (!lit)
 		ili_release(&panel);
 	mutex_unlock(&event_lock);
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
+	mutex_unlock(&iram_lock);
+#endif
 }
 
 static irqreturn_t ili_irq(int irq, void *data)
@@ -356,9 +366,12 @@ static int ili_open(struct ili_panel *p, bool identify, u32 load_pid)
 	if (identify)
 		return ili_identify(s);
 #ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
-	if (load_pid)
-		ret = ili_load(s, load_pid, &p->iram_used);
-	else
+	if (load_pid) {
+		mutex_lock(&iram_lock);
+		ret = ili_iram_ready() ? ili_load(s, load_pid, &p->iram_used) :
+					-ENOLINK;
+		mutex_unlock(&iram_lock);
+	} else
 #endif
 		ret = ili_verify_profile(s);
 	if (ret)
@@ -394,12 +407,12 @@ static ssize_t state_show(struct kobject *k, struct kobj_attribute *a,
 	mutex_lock(&control_lock);
 	mutex_lock(&event_lock);
 	n = scnprintf(buf, PAGE_SIZE,
-		      "running=%u step=%s error=%d lit=%u avdd_added=%u pid=%08x core=%08x format=%02x ack=%02x header=%02x frames=%u rejected=%u dark=%u contacts=%u iram=%s bound=%08x used=%u\n",
+		      "running=%u step=%s error=%d lit=%u avdd_added=%u pid=%08x core=%08x format=%02x ack=%02x header=%02x frames=%u rejected=%u dark=%u contacts=%u iram=%s bound=%08x used=%u blocked=%u\n",
 		      p->running, s->step, p->error, visible, p->power_added,
 		      s->pid, s->core, s->format, READ_ONCE(s->ack),
 		      READ_ONCE(s->header), p->frames, p->bad, p->suppressed,
 		      hweight32(p->active), bound ? "manual" : "off", bound,
-		      p->iram_used);
+		      p->iram_used, s->uncertain);
 	mutex_unlock(&event_lock);
 	mutex_unlock(&control_lock);
 	return n;
@@ -436,13 +449,16 @@ static ssize_t command_store(struct kobject *k, struct kobj_attribute *a,
 	} else if (sysfs_streq(buf, "stop")) {
 		p->confirmed_pid = 0;
 		ret = ili_close(p);
-		if (!ret)
+		if (!ret && !p->session.uncertain)
 			p->session.step = "off";
-		p->error = ret;
+		if (ret || !p->session.uncertain)
+			p->error = ret;
 	} else if (p->session.bus || p->avdd_pin >= 0) {
 		ret = -EBUSY;
 	} else if (p->iram_used) {
 		ret = -EALREADY;
+	} else if (p->session.uncertain) {
+		ret = -EIO;
 	} else if (load_pid && p->confirmed_pid != load_pid) {
 		ret = -EPERM;
 	} else {

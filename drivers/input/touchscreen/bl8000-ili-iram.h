@@ -29,15 +29,6 @@ static u32 ili_bound_pid(void)
 	return get_unaligned_le32(bl8000_ili_def + 8);
 }
 
-static bool ili_family(u32 pid)
-{
-	/* A conservative MP family filter, not evidence for a specific PID.
-	 * 9882 also needs a DDI read and is deliberately excluded.
-	 */
-	return (pid >> 16) == 0x7807 || (pid >> 16) == 0x9881 ||
-	       (pid >> 16) == 0x9883;
-}
-
 static int ili_check_image(u32 expected)
 {
 	unsigned int i;
@@ -252,6 +243,8 @@ static int ili_iram_once(struct ili_session *s, u8 *frame)
 		ret = bl8000_spi1_iram_tx(s->bus, frame, 5 + b->bytes);
 		if (ret)
 			return ret;
+		if (!ili_iram_ready())
+			return -ENOLINK;
 		ret = ili_dma_crc(s, b);
 		if (ret)
 			return ret;
@@ -263,6 +256,8 @@ static int ili_iram_once(struct ili_session *s, u8 *frame)
 	ret = ili_restore_dma(s, saved);
 	if (ret)
 		return ret;
+	if (!ili_iram_ready())
+		return -ENOLINK;
 	/* Type 1 (+c89cb8, +c92338..c92450). No pulse on shared GPIO25,
 	 * no flash erase/program, no direct exit command after this reset.
 	 */
@@ -301,10 +296,13 @@ static int ili_load(struct ili_session *s, u32 expected, bool *used)
 	if (!frame)
 		return -ENOMEM;
 	*used = true;
+	s->uncertain = true;
 	ret = ili_iram_once(s, frame);
 	vfree(frame);
 	if (ret)
 		return ret;
+	if (!ili_iram_ready())
+		return -ENOLINK;
 	s->step = "iram-version";
 	ret = ili_query(s, 0x21, fw, sizeof(fw));
 	if (ret)
@@ -316,6 +314,7 @@ static int ili_load(struct ili_session *s, u32 expected, bool *used)
 		return ret;
 	if (s->core != 0x02000100)
 		return -EPROTONOSUPPORT;
+	s->uncertain = false;
 	return 0;
 }
 

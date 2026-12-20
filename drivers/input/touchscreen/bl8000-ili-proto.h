@@ -24,7 +24,17 @@ struct ili_session {
 	const char *step;
 	u32 core, pid;
 	u8 ack, header, format;
+	bool uncertain;
 };
+
+/* Families mentioned in MP diagnostics, not a binding of a PID to DEF.
+ * The 9882 DDI exception and unlisted families need further analysis.
+ */
+static inline bool ili_family(u32 pid)
+{
+	return (pid >> 16) == 0x7807 || (pid >> 16) == 0x9881 ||
+	       (pid >> 16) == 0x9883;
+}
 
 static inline bool ili_command_irq(struct ili_session *s)
 {
@@ -181,6 +191,7 @@ static int ili_identify(struct ili_session *s)
 			break;
 		check = get_unaligned_le32(rx + 1);
 		if (!(check >> 16) || (check >> 16) == 0xffff ||
+		    check == (check & 0xff) * 0x01010101U ||
 		    (i && pid != check))
 			ret = -EPROTO;
 		pid = check;
@@ -188,10 +199,15 @@ static int ili_identify(struct ili_session *s)
 	cleanup = bl8000_spi1_xfer(s->bus, leave, rx, sizeof(leave));
 	if (cleanup) {
 		s->step = "id-exit";
+		s->uncertain = true;
 		return cleanup;
 	}
 	if (!ret) {
 		s->pid = pid;
+		if (!ili_family(pid)) {
+			s->step = "id-other";
+			return -EOPNOTSUPP;
+		}
 		s->step = "identified";
 	}
 	return ret;

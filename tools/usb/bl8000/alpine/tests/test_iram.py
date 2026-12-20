@@ -18,12 +18,19 @@ import ili_profile
 
 # This value is simulated. It is not a measurement, a firmware match or a user default.
 def evidence(pid):
-    return (b"BL8000 snapshot v1\nkernel=4.19.191-bl8000-0.5\nuptime_s=14.20\n"
-            b"--- phone touch ---\nrunning=0 step=identified error=0 lit=1 avdd_added=0 pid=" +
-            f"{pid:08x}".encode() +
-            b" core=00000000 format=00 ack=00 header=00 frames=0 rejected=0 dark=0 contacts=0"
-            b" iram=off bound=00000000 used=0\nresult=ok\n--- phone storage ---\n"
-            b"result=unavailable rc=1\n\nend missing_sections=1\n")
+    rows = ["BL8000 snapshot v1", "kernel=4.19.191-bl8000-0.5", "uptime_s=14.20"]
+    for name in ("history", "heat", "display", "touch", "storage", "battery", "charger", "sensors"):
+        rows += ["", f"--- phone {name} ---"]
+        if name == "touch":
+            rows += ["dt=ok bus=spi1 cs=0 max_hz=10000000 sample=gpio irq14=0/0/0/1 "
+                     "reset25=0/1/1/1 avdd110=0/1/0/0 spi_mux=1/1/1/1",
+                     f"running=0 step=identified error=0 lit=1 avdd_added=0 pid={pid:08x} "
+                     "core=00000000 format=00 ack=00 header=00 frames=0 rejected=0 dark=0 contacts=0 "
+                     "iram=off bound=00000000 used=0 blocked=0"]
+        else:
+            rows.append("model fixture")
+        rows.append("result=ok" if name != "storage" else "result=unavailable rc=1")
+    return ("\n".join(rows) + "\n\nend missing_sections=1\n").encode()
 
 
 def reject(fn, *args):
@@ -40,7 +47,11 @@ def test_profile():
     for change in [(b"step=identified", b"step=off"), (b"error=0", b"error=-5"),
                    (b"0.5", b"0.5-iram"), (b"0.5", b"0.4.2"), (b"lit=1", b"lit=0"),
                    (b"result=ok", b"result=unavailable rc=1"), (b"pid=", b"pid=0x"),
-                   (b"iram=off", b"iram=manual"), (b"used=0", b"used=1")]:
+                   (b"iram=off", b"iram=manual"), (b"used=0", b"used=1"),
+                   (b"blocked=0", b"blocked=1"), (b"dt=ok", b"dt=reject"),
+                   (b"end missing_sections=1", b"end missing_sections=71"),
+                   (b"blocked=0\nresult=ok", b"blocked=0\nresult=unavailable rc=1\nresult=ok"),
+                   (b"--- phone heat ---", b"--- phone charger ---")]:
         reject(ili_profile.panel_id, report.replace(*change))
     for bad in (evidence(0), evidence(0xffffffff), evidence(0x98820001), evidence(0x1234aaaa),
                 report[:-20], report + report, b"", b"\xff"):
@@ -92,7 +103,7 @@ def test_device(path):
             ili_profile.write_header(header, blob)
             reject(ili_profile.write_header, header, blob)
             subprocess.run(shlex.split(os.environ.get("HOSTCC", "cc")) +
-                           ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
+                           ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
                             f"-DTEST_PID=0x{pid:08x}U", "-Wno-unused-parameter",
                             "-I", str(tmp), "-I", str(drivers), "-x", "c", "-", "-o", str(exe)],
                            input=program, text=True, check=True)
