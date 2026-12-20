@@ -1300,4 +1300,13 @@ config TOUCHSCREEN_ROHM_BU21023
 	  To compile this driver as a module, choose M here: the
 	  module will be called bu21023_ts.
 
+config TOUCHSCREEN_BL8000_ILI
+	tristate "Blackview BL8000 Ilitek AP43 (experimental)"
+	depends on SPI_MASTER && OF_GPIO
+	select CRC32
+	select FW_LOADER
+	help
+	  Load bl8000-ili.bin into ILI7807 RAM and report AP43 frames.
+	  Intended only for the BL8000 SPI1 main panel.
+
 endif

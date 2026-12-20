@@ -13,6 +13,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/dma-mapping.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
@@ -105,6 +106,12 @@ struct mtk_spi {
 	const struct mtk_spi_compatible *dev_comp;
 };
 
+static const struct mtk_spi_compatible mt6765_compat = {
+	.need_pad_sel = true,
+	.must_tx = true,
+	.enhance_timing = true,
+};
+
 static const struct mtk_spi_compatible mtk_common_compat;
 
 static const struct mtk_spi_compatible mt2712_compat = {
@@ -133,6 +140,7 @@ static const struct mtk_chip_config mtk_default_chip_info = {
 };
 
 static const struct of_device_id mtk_spi_of_match[] = {
+	{ .compatible = "mediatek,mt6765-spi", .data = &mt6765_compat },
 	{ .compatible = "mediatek,mt2701-spi",
 		.data = (void *)&mtk_common_compat,
 	},
@@ -371,6 +379,11 @@ static void mtk_spi_setup_dma_addr(struct spi_master *master,
 {
 	struct mtk_spi *mdata = spi_master_get_devdata(master);
 
+	if (mdata->dev_comp == &mt6765_compat) {
+		writel(upper_32_bits(xfer->tx_dma), mdata->base + 0x2c);
+		if (mdata->rx_sgl)
+			writel(upper_32_bits(xfer->rx_dma), mdata->base + 0x30);
+	}
 	if (mdata->tx_sgl)
 		writel(xfer->tx_dma, mdata->base + SPI_TX_SRC_REG);
 	if (mdata->rx_sgl)
@@ -613,6 +626,20 @@ static int mtk_spi_probe(struct platform_device *pdev)
 
 	mdata = spi_master_get_devdata(master);
 	mdata->dev_comp = of_id->data;
+	if (mdata->dev_comp == &mt6765_compat) {
+		struct device_node *node = of_find_node_by_path("/spi1@11010000");
+		bool match = node && node == pdev->dev.of_node;
+
+		of_node_put(node);
+		if (!of_machine_is_compatible("mediatek,MT6877") ||
+		    !match) {
+			ret = -ENODEV;
+			goto err_put_master;
+		}
+		ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(36));
+		if (ret)
+			goto err_put_master;
+	}
 	if (mdata->dev_comp->must_tx)
 		master->flags = SPI_MASTER_MUST_TX;
 
