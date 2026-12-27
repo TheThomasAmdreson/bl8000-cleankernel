@@ -461,6 +461,14 @@ static void __init psci_init_system_suspend(void)
 	if (!IS_ENABLED(CONFIG_SUSPEND))
 		return;
 
+	/* This board has a guarded s2idle owner for LK scanout and PMIC
+	 * wake. Do not advertise a second, generic "deep" path that
+	 * bypasses its begin/prepare/end callbacks. CPU_SUSPEND is separate.
+	 */
+	if (IS_ENABLED(CONFIG_BL8000_SYSTEM_SLEEP) &&
+	    of_machine_is_compatible("mediatek,MT6877"))
+		return;
+
 	ret = psci_features(PSCI_FN_NATIVE(1_0, SYSTEM_SUSPEND));
 
 	if (ret != PSCI_RET_NOT_SUPPORTED)

@@ -1,0 +1,785 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Entirely synthetic. No file, device, network or system power accesses. */
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <limits.h>
+#include <sys/types.h>
+
+#ifdef NDEBUG
+#error Assertions are mandatory.
+#endif
+#define CONFIG_BL8000_POWER 1
+#if TEST_LAB
+#define CONFIG_BL8000_POWER_LAB 1
+#endif
+#if TEST_SOC
+#define CONFIG_BL8000_GAUGE_SOC 1
+#endif
+#define IS_ENABLED(x) TEST_LAB
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define BIT(i) (1U << (i))
+#define GENMASK(h,l) ((0xffffffffu << (l)) & (0xffffffffu >> (31-(h))))
+#define min(a,b) ((a)<(b)?(a):(b))
+#define min_t(t,a,b) min((t)(a),(t)(b))
+#define max_t(t,a,b) ((t)(a)>(t)(b)?(t)(a):(t)(b))
+#define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
+#define rounddown(x,y) (((x)/(y))*(y))
+#define NSEC_PER_SEC 1000000000ULL
+#define NSEC_PER_MSEC 1000000ULL
+#define U32_MAX UINT32_MAX
+#define div_u64(n,d) ((n)/(d))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,y) ((x)=(y))
+#define smp_store_release(x,y) (*(x)=(y))
+#define smp_load_acquire(x) (*(x))
+#define PAGE_SIZE 4096
+#define scnprintf snprintf
+#define msleep(n) (now_ns+=(n)*NSEC_PER_MSEC)
+#define MODULE_DESCRIPTION(...)
+#define MODULE_LICENSE(...)
+#define CAP_SYS_ADMIN 21
+#define IS_ERR(x) ((uintptr_t)(x)>=(uintptr_t)-4095)
+#define PTR_ERR(x) ((int)(intptr_t)(x))
+#define ERR_PTR(x) ((void *)(intptr_t)(x))
+#define dev_warn(...) ((void)0)
+#define __ATTR(n,m,r,w) { .attr={.mode=(m)},.show=(r),.store=(w) }
+struct mutex { bool held; };
+struct work_struct { int x; };
+struct delayed_work { void (*callback)(struct work_struct *); unsigned ms; bool scheduled; };
+struct device_node { struct device_node *parent; };
+static struct device_node tree_nodes[6];
+static int board_bad;
+static struct dt_prop {
+	int owner;
+	const char *name;
+	unsigned int count;
+	u32 values[4];
+	const char *str;
+} props[]={
+/* INSERT_DT */
+};
+static const struct dt_prop *prop(struct device_node *n, const char *k)
+{
+	if(!n)return NULL;
+	for(unsigned i=0;i<ARRAY_SIZE(props);++i)
+		if(&tree_nodes[props[i].owner]==n&&!strcmp(props[i].name,k))return &props[i];
+	return NULL;
+}
+static int of_property_count_u32_elems(struct device_node *n,const char *k)
+{
+	const struct dt_prop *p=prop(n,k);
+	return p?(int)p->count:-EINVAL;
+}
+static int of_property_read_u32_array(struct device_node *n,const char *k,u32 *v,unsigned count)
+{
+	const struct dt_prop *p=prop(n,k);
+	if(!p||p->count!=count)return -EINVAL;
+	memcpy(v,p->values,count*sizeof(*v));return 0;
+}
+static int of_property_read_string(struct device_node *n,const char *k,const char **v)
+{
+	const struct dt_prop *p=prop(n,k);
+	if(!p||!p->str)return -EINVAL;
+	*v=p->str;return 0;
+}
+static int of_property_count_strings(struct device_node *n,const char *k)
+{
+	const char *s;
+	return of_property_read_string(n,k,&s)?-EINVAL:1;
+}
+static bool of_device_is_compatible(struct device_node *n,const char *k)
+{
+	const char *s;
+	return !of_property_read_string(n,"compatible",&s)&&!strcmp(s,k);
+}
+static struct device_node *of_find_node_by_path(const char *p)
+{
+	if(!strcmp(p,"/charger"))return &tree_nodes[0];
+	if(!strcmp(p,"/odm/mtk_pe50"))return &tree_nodes[3];
+	return NULL;
+}
+static struct device_node *of_get_child_by_name(struct device_node *n,const char *k)
+{
+	if(n==&tree_nodes[1]&&!strcmp(k,"usb-otg-vbus"))return &tree_nodes[2];
+	if(n==&tree_nodes[5]&&!strcmp(k,"pca_pps_ta"))return &tree_nodes[4];
+	return NULL;
+}
+#define of_machine_is_compatible(s) (!board_bad&&!strcmp(s,"mediatek,MT6877"))
+#define of_device_is_available(d) ((d)!=NULL)
+#define of_property_read_u32(n,k,v) of_property_read_u32_array(n,k,v,1)
+#define of_property_read_bool(n,k) (prop(n,k)!=NULL)
+#define of_node_put(n) ((void)(n))
+struct device { struct device_node *of_node; int awake; };
+struct mt6360_pmu { u8 reg[256]; u32 epoch; };
+struct phy;
+struct power_supply;
+struct power_supply_desc { const char *name; };
+struct i2c_client { u8 reg[256]; void *adapter; };
+struct kobject;
+struct attribute { int mode; };
+struct kobj_attribute {
+	struct attribute attr;
+	ssize_t (*show)(struct kobject *,struct kobj_attribute *,char *);
+	ssize_t (*store)(struct kobject *,struct kobj_attribute *,const char *,size_t);
+};
+struct attribute_group { const char *name; struct attribute **attrs; };
+#define DEFINE_MUTEX(x) struct mutex x
+#define DECLARE_RWSEM(x) int x
+#define DECLARE_COMPLETION(x) int x
+#define reinit_completion(x) (*(x)=0)
+#define complete_all(x) (*(x)=1)
+#define wait_for_completion_timeout(x,n) ((*(x))?(n):0)
+#define DECLARE_DELAYED_WORK(x,f) struct delayed_work x={.callback=(f)}
+#define mutex_lock(x) do { assert(!(x)->held); (x)->held=true; } while (0)
+#define mutex_trylock(x) (!(x)->held && ((x)->held=true))
+#define mutex_unlock(x) do { assert((x)->held); (x)->held=false; } while (0)
+#define lockdep_assert_held(x) assert((x)->held)
+#define down_read_trylock(x) (++*(x))
+#define up_read(x) assert(--*(x)==0)
+#define down_write(x) assert(!*(x))
+#define up_write(x) assert(!*(x))
+#define mod_delayed_work(wq,p,t) do { (p)->scheduled=true;(p)->ms=(t); } while(0)
+#define cancel_delayed_work_sync(p) ((p)->scheduled=false)
+#define msecs_to_jiffies(v) (v)
+#define pm_stay_awake(d) assert(++(d)->awake==1)
+#define pm_relax(d) assert(--(d)->awake==0)
+#define sysfs_create_group(kobj,g) (assert((g)->attrs[0]->mode==0400&&(g)->attrs[1]->mode==0200),0)
+#define sysfs_remove_group(kobj,g) ((void)0)
+#define I2C_FUNC_SMBUS_WRITE_BYTE_DATA 1
+#define I2C_FUNC_SMBUS_READ_I2C_BLOCK 2
+#define i2c_check_functionality(bus,mode) (true)
+static u64 now_ns;
+static int fail_op, op, write_op, pm_writes, sc_writes, lost, stuck_op, privileged, div_lock;
+static int meter_error, bat_error, sc_error, gauge_error, drop, stop_during_capture;
+static int vin_uv, ibus_ua, die_c, battery_uv, battery_ua, cell_decic, soc_value;
+static unsigned int lost_epoch, old_soc, bad_time, fail_clear;
+static unsigned int stop_fault, charge_en_writes;
+static struct mt6360_pmu pm;
+static struct device dev;
+static struct i2c_client chip;
+static bool capable(int cap) { assert(cap==21); return privileged; }
+static bool sysfs_streq(const char *a,const char *b)
+{
+	size_t n=strlen(a),m=strlen(b);
+	return (n==m||(n==m+1&&a[m]=='\n'))&&!memcmp(a,b,m);
+}
+#if TEST_LAB
+static int kstrtou32(const char *s,int base,u32 *out)
+{
+	char *end;
+	unsigned long v=strtoul(s,&end,base);
+	if(v>UINT_MAX || end==s || (*end && strcmp(end,"\n")))return -EINVAL;
+	*out=v;return 0;
+}
+#endif
+static u64 ktime_get_boot_ns(void) { return now_ns; }
+static int mt6360_pmu_reg_read(struct mt6360_pmu *owner,u8 reg)
+{
+	assert(owner==&pm);
+	if(++op==fail_op || (stuck_op&&op>=stuck_op))return -EIO;
+	if(reg==0x12&&stop_fault==3)return -EIO;
+	return owner->reg[reg];
+}
+#if TEST_LAB
+static int mt6360_pmu_reg_update_bits(struct mt6360_pmu *owner,u8 reg,u8 mask,u8 value)
+{
+	assert(owner==&pm);
+	assert((reg==0x11 && (mask==1 || mask==4)) || (reg==0x12 && mask==1) ||
+	       (reg==0x1a && mask==7) || (reg==0x1d && mask==0x80) ||
+	       ((reg==0x13 || reg==0x17) && mask==0xfc));
+	if(reg==0x11 && (value&1)){
+		assert(!(pm.reg[0xe7]&16) && !(pm.reg[0x22]&128));
+		assert((pm.reg[0x1a]&15)==0 && (pm.reg[0x1d]&128));
+	}
+	if(reg==0x13||reg==0x17)assert((value&mask)<=(owner->reg[reg]&mask));
+	pm_writes++;write_op++;
+	if(++op==fail_op && !lost)return -EIO;
+	if(stuck_op&&op>=stuck_op)return -EIO;
+	if(reg==0x11&&mask==1&&!value&&fail_clear)return -EIO;
+	if(reg==0x12&&mask==1){
+		if(value)charge_en_writes++;
+		if(!value&&stop_fault==1)return -EIO;
+	}
+	owner->reg[reg]=(owner->reg[reg]&~mask)|(value&mask);
+	if(reg==0x12&&!value&&stop_fault==2)return -EIO;
+	return op==fail_op?-EIO:0;
+}
+#endif
+static int i2c_smbus_read_byte_data(struct i2c_client *c,u8 reg)
+{
+	assert(c==&chip && div_lock==1);
+	if(++op==fail_op || (stuck_op&&op>=stuck_op))return -EIO;
+	return c->reg[reg];
+}
+#if TEST_LAB
+static int i2c_smbus_write_byte_data(struct i2c_client *c,u8 reg,u8 value)
+{
+	assert(c==&chip && div_lock==1);
+	assert(reg==0x23 || reg==0xf || reg==0 || reg==2 || reg==6 || reg==8);
+	if(reg==0xf){
+		assert(!((value^c->reg[reg])&~16U));
+		if(value&16)assert((pm.reg[0x11]&4) && !(pm.reg[0x12]&1));
+	}
+	if(reg!=0x23 && reg!=0xf){
+		assert(value<=c->reg[reg]);
+		assert(!(value&128));
+	}
+	sc_writes++;write_op++;
+	if(++op==fail_op&&!lost)return -EIO;
+	if(stuck_op&&op>=stuck_op)return -EIO;
+	c->reg[reg]=value;
+	if(reg==0xf)c->reg[0x17]=(value&16)?64:0;
+	return op==fail_op?-EIO:0;
+}
+static int i2c_smbus_read_i2c_block_data(struct i2c_client *c,u8 reg,u8 n,u8 *buf)
+{
+	unsigned int raw=0;
+	assert(div_lock==1&&c==&chip&&n==2&&(c->reg[0x23]&128));
+	if(++op==fail_op || (stuck_op&&op>=stuck_op))return -EIO;
+	switch ((reg-0x25)/2) {
+	case 0: raw=(c->reg[0xf]&16)?360:2;break;
+	case 1: raw=vin_uv/3750;break;
+	case 5: raw=battery_uv/1250;break;
+	case 9: raw=60;break;
+	default: assert(0);
+	}
+	buf[0]=raw>>8;buf[1]=raw;
+	return 2;
+}
+#endif
+#if TEST_SOC
+static int bl8000_gauge_soc(int *value,u64 *at)
+{
+	*value=soc_value;
+	*at=now_ns-(old_soc?3*NSEC_PER_SEC:0);
+	return gauge_error;
+}
+#endif
+/* INSERT_ENUM */
+/* INSERT_DRIVERS */
+static struct mt6360_bc12 bc;
+int bl8000_input_snapshot(struct mt6360_pmu *pmu,struct bl8000_input_reading *r)
+{
+	assert(power_lifetime==1&&!power_lock.held&&!bc.lock.held&&pmu==&pm);
+	now_ns+=250*NSEC_PER_MSEC;
+	r->die_c=die_c;r->vbus_uv=vin_uv;r->ibus_ua=ibus_ua;
+	r->epoch=pm.epoch;r->online=!!(pm.reg[0xe7]&16);
+	if(lost_epoch)pm.epoch++;
+	if(drop){bc.generation++;drop=0;}
+#if TEST_LAB
+	int event=stop_during_capture;
+	stop_during_capture=0;
+	if(event==1)assert(!bl8000_sink_stop());
+	if(event==2)assert(!bl8000_vbus_disable());
+	if(event==3)assert(!bp_stop_dcp());
+	if(event==4)assert(!bl8000_vbus_enable(9));
+#endif
+	return meter_error;
+}
+int bl8000_battery_snapshot(struct bl8000_battery_reading *r)
+{
+	assert(!power_lock.held&&!bc.lock.held);
+	r->uv=battery_uv;r->ua=battery_ua;r->decic=cell_decic;
+	r->time_ns=bad_time?now_ns-3000*NSEC_PER_MSEC:now_ns;
+	return bat_error;
+}
+int bl8000_input_epoch(struct mt6360_pmu *pmu)
+{
+	return pmu->epoch;
+}
+struct i2c_client *bl8000_divider_lock(void)
+{
+	if(sc_error)return ERR_PTR(sc_error);
+	assert(!div_lock++);return &chip;
+}
+void bl8000_divider_unlock(struct i2c_client *c)
+{
+	assert(c==&chip&&div_lock--==1);
+}
+static void setup(void)
+{
+	assert(!power_lock.held && !bc.lock.held && !div_lock && !power_lifetime);
+	memset(&pm,0,sizeof pm);memset(&chip,0,sizeof chip);
+	memset(&bc,0,sizeof bc);memset(&session,0,sizeof session);
+	sampling=blocked=removing=suspended=false;
+	session.stage="idle";session.zone=BP_TEMP_UNKNOWN;
+	dev.awake=0;
+	bc.dev=&dev;bc.pmu=&pm;
+	bc.desc.name="primary_chg";
+	now_ns=120000*NSEC_PER_MSEC;pm.epoch=100;
+	pm.reg[0]=0x53;pm.reg[0x11]=0x40;pm.reg[0x12]=0x19;
+	pm.reg[0x13]=8<<2;pm.reg[0x14]=45<<1;pm.reg[0x15]=25<<2;
+	pm.reg[0x16]=5<<1;pm.reg[0x17]=4<<2;pm.reg[0x1a]=2;
+	pm.reg[0x1c]=2;pm.reg[0x4a]=2;
+	chip.reg[0]=90;chip.reg[1]=70;chip.reg[2]=81;
+	chip.reg[6]=60;chip.reg[7]=56;chip.reg[8]=13;
+	chip.reg[0x10]=0x80;chip.reg[0x12]=0x60;
+	vin_uv=0;ibus_ua=0;die_c=28;battery_uv=3800000;battery_ua=-150000;
+	cell_decic=250;soc_value=31;
+	meter_error=bat_error=sc_error=gauge_error=drop=stop_during_capture=0;
+	write_op=pm_writes=sc_writes=op=lost=fail_op=stuck_op=0;
+	old_soc=bad_time=lost_epoch=fail_clear=0;
+	stop_fault=charge_en_writes=0;
+	privileged=true;
+	power_bc=NULL;board_bad=0;
+	tree_nodes[3].parent=&tree_nodes[5];
+	dev.of_node=&tree_nodes[1];
+	bl8000_power_register(&bc);
+	assert(board_ok && pe_board_ok);
+#if TEST_LAB
+	source_gate=0;
+	bp_guard.scheduled=bp_monitor.scheduled=false;
+#endif
+}
+static int command(const char *s)
+{
+	return command_store(NULL,NULL,s,strlen(s));
+}
+static void cable(unsigned type)
+{
+	mutex_lock(&bc.lock);
+	bc.online=bc.attach=bc.usbchgen=true;
+	bc.detected=1;
+	bc.type=type;pm.reg[0x22]=128;pm.reg[0xe7]=16;vin_uv=5000000;
+	ibus_ua=430000;
+	bl8000_power_cable_changed(&bc);
+	mutex_unlock(&bc.lock);
+}
+static void passive(void)
+{
+	char text[PAGE_SIZE];
+	setup();assert(!op && !write_op && !dev.awake);
+	board_bad=1;
+	assert(!bp_profile(&bc));
+	board_bad=0;
+	unsigned verified=0;
+	for(unsigned i=0;i<ARRAY_SIZE(props);i++){
+		if(!props[i].count)continue;
+		for(unsigned j=0;j<props[i].count;j++){
+			props[i].values[j]^=1;
+			if(!bp_profile(&bc)||!bp_pe_profile())verified++;
+			props[i].values[j]^=1;
+		}
+	}
+	assert(verified>=67 && bp_profile(&bc) && bp_pe_profile());
+	assert(state_show(NULL,NULL,text)>0 && strstr(text,"stage=idle")&&!op);
+	privileged=false;assert(command("assess")==-EPERM && !op);
+	privileged=true;assert(command("set 500")==-EINVAL);
+	assert(!bl8000_power_suspend_event(&bc));
+	assert(command("assess")==-EBUSY);
+	bl8000_power_resume_event(&bc);
+	cable(4);assert(command("assess\n")==7 && !write_op);
+	int reads=op;
+	assert(state_show(NULL,NULL,text)>0 && strstr(text,"stage=assessed")&&strstr(text,"valid=1"));
+	assert(op==reads && !dev.awake && !div_lock);
+	assert(!bp_switch_check(&session.last,session.zone));
+	assert(bp_pe_ready(&session.last,session.zone,true)<0);
+	assert(bp_div_bus_mv(3800,false)==7980);
+	assert(bp_soft_step_ma(4000000)==100);
+	assert(strstr(text,"generation=2 source=4"));
+#if !TEST_LAB
+	assert(command("start 2")==-EINVAL && !write_op);
+#endif
+	setup();meter_error=-ETIMEDOUT;assert(command("assess")==-ETIMEDOUT&&!write_op);
+	setup();bad_time=1;assert(bp_assess()==-ESTALE);
+	setup();lost_epoch=1;assert(bp_assess()==-ESTALE);
+	setup();drop=1;assert(bp_assess()==-ESTALE);
+	setup();sc_error=-EBUSY;assert(bp_assess()==-EBUSY);
+	setup();bat_error=-EIO;assert(bp_assess()==-EIO);
+	setup();cell_decic=450;assert(bp_assess()==-ERANGE);
+	setup();die_c=65;assert(bp_assess()==-ERANGE);
+	setup();bl8000_power_unregister(&bc);assert(!power_bc&&bp_assess()==-ENODEV);
+	assert(bp_jeita_next(BP_TEMP_UNKNOWN,500)==BP_HOT);
+	assert(bp_jeita_next(BP_HOT,470)==BP_HOT);
+	assert(bp_jeita_next(BP_HOT,469)==BP_WARM);
+	assert(bp_jeita_next(BP_WARM,390)==BP_WARM);
+	assert(bp_jeita_next(BP_WARM,389)==BP_NORMAL);
+	assert(bp_jeita_next(BP_COOL,160)==BP_COOL);
+	assert(bp_jeita_next(BP_COOL,161)==BP_NORMAL);
+	assert(bp_jeita_next(BP_COLD,60)==BP_COLD);
+	assert(bp_jeita_next(BP_COLD,61)==BP_COOL);
+	assert(bp_jeita_next(BP_NORMAL,-1)==BP_COLD);
+	assert(bp_input_budget_ma(1)==70&&bp_input_budget_ma(2)==1500);
+	assert(bp_input_budget_ma(3)==2000&&bp_input_budget_ma(4)==2000);
+	assert(bp_cable_limit_ma(275)==3000&&bp_cable_limit_ma(276)==2500);
+	assert(bp_cable_limit_ma(301)==2000&&bp_cable_limit_ma(401)==1500);
+	assert(bp_cable_limit_ma(375)==2000&&bp_cable_limit_ma(376)==1500);
+	assert(!bp_cable_limit_ma(501));
+	assert(bp_mivr_uv(3999999)==4200000&&bp_mivr_uv(4000000)==4400000);
+	assert(bp_mivr_uv(4200000)==4500000);
+	assert(bp_div_adc(9,60)==30&&bp_div_adc(1,1334)==5002);
+}
+
+#if TEST_LAB
+static void dcp_test(void)
+{
+	setup();assert(bp_start_dcp(1)==-ENOLINK);
+	for(unsigned t=0;t<4;t++){
+		setup();cable(t);assert(bp_start_dcp(2)==-ENOLINK && !write_op);
+	}
+	setup();cable(4);assert(bp_start_dcp(1)==-ESTALE);
+	assert(command("start 0")==-EINVAL && command("start +2")==-EINVAL);
+	assert(command("start 2")==7);
+	assert(pm.reg[0x12]&1);assert(session.active);
+	assert(bl8000_power_suspend_event(&bc)==-EBUSY);
+	assert(bp_assess()==-EBUSY&&bl8000_sink_prepare(7)==-EBUSY);
+	assert(bl8000_vbus_prepare(8)==-EBUSY);
+	assert(bl8000_power_idle()==-EBUSY);
+	now_ns+=1000*NSEC_PER_MSEC;bp_monitor_fn(NULL);
+	assert(session.active&&session.valid);
+	++bc.generation;bp_guard_fn(NULL);
+	assert(session.error==-ESTALE&&!session.active&&!(pm.reg[0x12]&1));
+	assert(!dev.awake && session.owner==BP_NONE);
+	setup();cable(4);pm.reg[0x13]=38<<2;pm.reg[0x17]=19<<2;
+	assert(!bp_start_dcp(2));
+	assert(pm.reg[0x13]==(8<<2)&&pm.reg[0x17]==(4<<2));
+	now_ns+=BP_DCP_NS;bp_guard_fn(NULL);
+	assert(!session.active && session.owner==BP_NONE);
+	assert(!(pm.reg[0x12]&1) && !session.path.off_unknown);
+	setup();cable(4);assert(pm.reg[0x12]&1);
+	assert(!bp_start_dcp(2)&&!bp_stop_dcp()&&!(pm.reg[0x12]&1));
+	assert(charge_en_writes==1);
+	setup();cable(4);pm.reg[0x12]&=~1;
+	assert(!bp_start_dcp(2)&&(pm.reg[0x12]&1));assert(command("stop\n")==5);
+	assert(!(pm.reg[0x12]&1)&&!dev.awake);
+	setup();cable(4);pm.reg[0xe0]|=BIT(4);
+	assert(bp_start_dcp(2)==-EIO&&!write_op);
+	setup();cable(4);pm.reg[0x1c]=0;
+	assert(bp_start_dcp(2)==-EPROTO&&!write_op);
+	setup();cable(4);assert(!bp_start_dcp(2));cell_decic=400;bp_monitor_fn(NULL);
+	assert(!session.active && !(pm.reg[0x12]&1));
+	setup();cable(4);stop_during_capture=3;
+	assert(bp_start_dcp(2)==-ECANCELED&&!write_op&&!dev.awake);
+	for(unsigned fault=1;fault<=3;fault++){
+		char line[PAGE_SIZE];
+		setup();cable(4);pm.reg[0x12]&=~1;
+		assert(!bp_start_dcp(2)&&charge_en_writes==1);
+		stop_fault=fault;
+		assert(bp_stop_dcp()==-EIO&&blocked&&session.path.off_unknown);
+		assert(session.owner==BP_CHARGE&&dev.awake&&!session.active);
+		assert(!!(pm.reg[0x12]&1)==(fault==1));
+		assert(state_show(NULL,NULL,line)>0&&strstr(line,"off_unknown=1 wdt_inhibit=1"));
+		int before=op;
+		assert(!bl8000_power_service_wdt(&bc)&&op==before);
+		assert(bl8000_power_suspend_event(&bc)==-EBUSY);
+		stop_fault=0;
+		assert(!bp_stop_dcp()&&!session.path.off_unknown&&blocked);
+		assert(!dev.awake&&session.owner==BP_NONE&&charge_en_writes==1);
+		assert(!(pm.reg[0x12]&1)&&bp_start_dcp(2)==-EIO);
+		before=op;
+		assert(bl8000_power_service_wdt(&bc)>=0&&op==before+1);
+	}
+}
+static int source_sequence(void)
+{
+	int ret=bl8000_vbus_prepare(9);
+	if(ret)return ret;
+	ret=bl8000_vbus_enable(9);
+	if(ret)return ret;
+	assert(bl8000_vbus_active()&&!bl8000_vbus_ready());
+	vin_uv=5050000;pm.reg[0xe7]=16;bc.detected=1;pm.epoch++;
+	return bl8000_vbus_check(9);
+}
+static void source_test(void)
+{
+	int count;
+	setup();assert(!bl8000_power_idle());assert(!source_sequence());
+	assert(bl8000_vbus_ready()&&session.active&&bc.claimed);
+	assert(!bl8000_vbus_check(9)&&bl8000_vbus_check(2)==-ESTALE);
+	assert(bl8000_vbus_release(9)==-EBUSY);
+	assert(!bl8000_vbus_disable()&&!(pm.reg[0x11]&1));
+	assert(!bl8000_vbus_ready()&&!bl8000_vbus_active()&&bc.claimed);
+	assert(bl8000_vbus_release(9)==1&&bc.claimed);
+	pm.reg[0xe7]=0;
+	assert(!bl8000_vbus_release(9)&&!bc.claimed&&!dev.awake);
+	assert(pm.reg[0x1a]==2 && pm.reg[0x1d]==0);
+	setup();pm.reg[0xe7]=16;
+	assert(bl8000_vbus_prepare(9)==-EBUSY&&!bc.claimed&&!write_op);
+	setup();pm.reg[0x15]=26<<2;
+	assert(bl8000_vbus_prepare(9)==-ERANGE&&!write_op);
+	setup();pm.reg[0x1a]|=8;assert(bl8000_vbus_prepare(9)<0&&!write_op);
+	setup();pm.reg[0x11]|=1;assert(bl8000_vbus_prepare(9)<0&&!write_op);
+	setup();vin_uv=900000;assert(bl8000_vbus_prepare(9)<0&&!write_op);
+	setup();cable(1);assert(bl8000_vbus_prepare(9)==-EBUSY&&!write_op);
+	setup();assert(!bl8000_vbus_prepare(9));assert(!write_op);
+	pm.reg[0xe7]=16;assert(bl8000_vbus_enable(9)==-EBUSY&&!write_op);
+	assert(!bl8000_vbus_release(9));
+	setup();assert(!bl8000_vbus_prepare(9));
+	assert(bl8000_vbus_enable(8)==-ESTALE&&!write_op);
+	assert(!bl8000_vbus_enable(9));
+	vin_uv=6050000;assert(bl8000_vbus_check(9)<0&&!(pm.reg[0x11]&1));
+	setup();assert(!bl8000_vbus_prepare(9)&&!bl8000_vbus_enable(9));
+	vin_uv=5000000;stop_during_capture=2;
+	assert(bl8000_vbus_check(9)==-ECANCELED && !(pm.reg[0x11]&1));
+	setup();assert(!bl8000_vbus_prepare(9));
+	now_ns+=BP_FRESH_NS;assert(bl8000_vbus_enable(9)==-ESTALE&&!write_op);
+	assert(!bl8000_vbus_release(9));
+	setup();assert(!bl8000_vbus_prepare(9));
+	for(int i=0;i<15;i++){
+		now_ns+=BP_SAMPLE_MS*NSEC_PER_MSEC;
+		bp_monitor_fn(NULL);assert(session.prepared&&!write_op);
+	}
+	stop_during_capture=4;bp_monitor_fn(NULL);
+	assert(session.active&&bl8000_vbus_active()&&!bl8000_vbus_ready());
+	vin_uv=5050000;assert(!bl8000_vbus_check(9)&&bl8000_vbus_ready());
+	assert(!bl8000_vbus_disable()&&!bl8000_vbus_release(9));
+	setup();assert(!bl8000_vbus_prepare(9)&&!bl8000_vbus_enable(9));
+	sampling=true;sample_done=0;
+	assert(bl8000_vbus_check(9)==-ETIMEDOUT&&!bl8000_vbus_active());
+	sampling=false;
+	setup();assert(!bl8000_vbus_prepare(9));
+	cell_decic=460;bp_monitor_fn(NULL);
+	assert(!session.prepared&&bl8000_vbus_enable(9)<0&&!write_op);
+	setup();assert(!source_sequence());die_c=70;bp_monitor_fn(NULL);
+	assert(!session.active&&!bl8000_vbus_active());
+	setup();assert(!source_sequence());now_ns+=BP_OTG_TIMEOUT_NS;
+	assert(!bl8000_vbus_ready());bp_guard_fn(NULL);
+	assert(!session.active&&!bl8000_vbus_active());
+	setup();assert(!source_sequence());
+	fail_clear=1;
+	assert(bl8000_vbus_disable()<0&&bl8000_vbus_active()&&!bl8000_vbus_ready());
+	assert(bl8000_vbus_release(9)==-EBUSY&&blocked&&bc.claimed);
+	int reads_before_irq=op;
+	assert(!bl8000_power_service_wdt(&bc)&&op==reads_before_irq);
+	fail_clear=0;
+	assert(!bl8000_vbus_disable()&&!bl8000_vbus_active());
+	pm.reg[0xe7]=0;
+	assert(!bl8000_vbus_release(9)&&!bc.claimed&&blocked);
+	assert(bl8000_vbus_prepare(10)==-EIO);
+	setup();assert(!source_sequence());bl8000_power_unregister(&bc);
+	assert(!power_bc&&!(pm.reg[0x11]&1)&&!bc.claimed&&!dev.awake);
+	setup();assert(!source_sequence());count=op;assert(!bl8000_vbus_disable());
+	for(int n=1;n<=count;n++)for(int l=0;l<2;l++){
+		setup();fail_op=n;lost=l;
+		int r=source_sequence();
+		assert(r<0);
+		pm.reg[0xe7]=0;
+		assert(!bl8000_vbus_disable()&&!(pm.reg[0x11]&1));
+		assert(!bl8000_vbus_active()&&!bl8000_vbus_release(9));
+		assert(!bc.claimed&&!dev.awake);
+	}
+	printf("OTG: %d preflight, OPA, first-check I/O faults, plus lost acknowledgements passed.\n",count);
+}
+static void pd_start(void)
+{
+	setup();pm.reg[0xe7]=16;bc.detected=1;vin_uv=5000000;ibus_ua=480000;
+	assert(!bl8000_sink_prepare(21)&&bc.claimed);
+	assert(!bl8000_sink_contract(21,5000,500,false));
+}
+static void pd_ready(void)
+{
+	pd_start();
+	assert(bl8000_sink_pps_probe_ready(21));
+	assert(!bl8000_sink_pps_probe_ready(21));
+	int before=write_op;
+	assert(!bl8000_sink_contract(21,5000,500,false));
+	assert(session.probe_returned&&write_op==before);
+}
+static void pd_test(void)
+{
+	u32 mv=0,ma=0;
+	char text[PAGE_SIZE];
+	for(int probe=0;probe<=1;probe++)for(int change=0;change<4;change++){
+		pd_start();
+		if(probe)assert(bl8000_sink_pps_probe_ready(21));
+		switch(change){
+		case 0:pm.reg[0x12]&=~1;break;
+		case 1:pm.reg[0x13]-=4;break;
+		case 2:pm.reg[0x17]-=4;break;
+		default:pm.reg[0x1d]&=~128;break;
+		}
+		int before=charge_en_writes;
+		u8 ac=pm.reg[0x13],ch=pm.reg[0x17],wdt=pm.reg[0x1d];
+		if(probe)assert(bl8000_sink_contract(21,5000,500,false)<0);
+		else assert(!bl8000_sink_pps_probe_ready(21));
+		assert(!session.probe_returned&&charge_en_writes==(unsigned)before);
+		assert(pm.reg[0x13]==ac&&pm.reg[0x17]==ch&&pm.reg[0x1d]==wdt);
+		assert(!bl8000_sink_stop()&&!bl8000_sink_release(21));
+	}
+	for(unsigned fault=1;fault<=3;fault++){
+		pd_start();stop_fault=fault;
+		assert(bl8000_sink_stop()==-EIO&&blocked&&session.path.off_unknown);
+		assert(bl8000_sink_release(21)==-EIO&&bc.claimed);
+		int before=op;
+		assert(!bl8000_power_service_wdt(&bc)&&op==before);
+		stop_fault=0;
+		assert(!bl8000_sink_stop()&&!session.path.off_unknown);
+		assert(!bl8000_sink_release(21)&&!bc.claimed&&blocked);
+		assert(!(pm.reg[0x12]&1));
+	}
+	setup();pm.reg[0xe7]=16;bc.detected=1;pm.reg[0x13]=9<<2;
+	assert(bl8000_sink_prepare(21)==-ERANGE && !write_op && !bc.claimed);
+	assert(state_show(NULL,NULL,text)>0 && strstr(text,"stage=pd-prepare ") &&
+	       strstr(text,"entry_aicr_ma=550 ") && !write_op);
+	pd_start();assert(!bl8000_sink_pps_probe_ready(22));
+	assert(state_show(NULL,NULL,text)>0 && strstr(text,"entry_aicr_ma=500 aicr=20 ") &&
+	       strstr(text," stat4="));
+	assert(bl8000_sink_offer(21,3300,11000,3000,&mv,&ma)==-EPERM);
+	assert(bl8000_sink_pps_probe_ready(21));
+	assert(bl8000_sink_offer(21,3300,11000,3000,&mv,&ma)==-EPERM);
+	pd_start();pm.reg[0x11]=1;assert(!bl8000_sink_pps_probe_ready(21));
+	pd_start();pm.reg[0x13]=9<<2;assert(!bl8000_sink_pps_probe_ready(21));
+	pd_start();chip.reg[0xf]=16;assert(!bl8000_sink_pps_probe_ready(21));
+	pd_start();now_ns+=3*NSEC_PER_SEC;assert(!bl8000_sink_pps_probe_ready(21));
+	pd_start();pm.reg[0xe7]=0;assert(!bl8000_sink_pps_probe_ready(21));
+	pd_start();
+	assert(!bl8000_sink_tick(21,&mv,&ma)&&mv==5000&&ma==500);
+	assert(bl8000_sink_contract(21,9000,1000,false)<0);
+	assert(session.stopped&&!session.active);
+	assert(!bl8000_sink_stop()&&!bl8000_sink_release(21));
+	assert(!(pm.reg[0x12]&1)&&!bc.claimed&&!dev.awake);
+	pd_start();stop_during_capture=1;
+	assert(bl8000_sink_tick(21,&mv,&ma)==-ECANCELED);
+	assert(!bl8000_sink_release(21));
+	pd_start();pm.reg[0xe7]=0;bp_guard_fn(NULL);
+	assert(!session.active&&session.stopped&&session.error);
+	pd_start();now_ns+=BP_PD_TIMEOUT_NS;bp_guard_fn(NULL);
+	assert(!session.active&&session.stopped&&session.error==-ETIMEDOUT);
+	pd_ready();soc_value=80;
+	assert(bl8000_sink_offer(21,3300,11000,3000,&mv,&ma)<0&&!mv&&!ma);
+	assert(!session.pump.may_run&&!(pm.reg[0x11]&4));
+	pd_ready();old_soc=1;
+	assert(bl8000_sink_offer(21,3300,11000,3000,&mv,&ma)<0 && !mv&&!ma);
+	assert(!bl8000_sink_pps_ready(21,8000,1000));
+	assert(!(chip.reg[0xf]&16));
+	pd_ready();chip.reg[0xa]=0x8c;chip.reg[0x10]|=4;
+	assert(bl8000_sink_offer(21,3300,11000,3000,&mv,&ma)<0&&!sc_writes);
+	assert(!(pm.reg[0x11]&4));
+	pd_start();assert(!bl8000_sink_stop());
+	assert(bl8000_sink_contract(21,5000,500,false)==-ESHUTDOWN);
+	assert(!bl8000_sink_release(21));
+}
+#if TEST_SOC
+static void last_gate_test(void)
+{
+	static const u8 fields[][2]={
+		{0x0a,7},{0x0a,3},{0x0a,2},{0x10,2},
+		{0x00,7},{0x02,7},{0x05,7},{0x08,7},{0x05,2},{0x12,7},
+		{0x01,7},{0x03,7},{0x07,7},{0x06,7},
+		{0x0f,4},{0x17,6},{0x17,4},{0x0f,7},
+		{0x1b,0},{0x1b,1},{0x1b,2},{0x1b,3},{0x1b,4},
+		{0x1b,5},{0x1b,6},{0x1c,4},
+	};
+	static const u8 primary[][2]={
+		{0x11,0},{0x11,2},{0x12,0},{0x12,4},{0x1c,1},{0x1d,7},
+		{0xe0,4},{0xe1,7},{0xe3,3},{0xe7,4},
+	};
+	u32 mv,ma;
+	unsigned n;
+	for(n=0;n<ARRAY_SIZE(fields);n++){
+		pd_ready();
+		assert(!bl8000_sink_offer(21,3300,11000,3000,&mv,&ma));
+		chip.reg[fields[n][0]]|=BIT(fields[n][1]);
+		assert(!bl8000_sink_pps_ready(21,mv,ma)&&!session.pd.authorized);
+		assert(session.stopped&&!session.pump.may_run);
+	}
+	for(n=0;n<ARRAY_SIZE(primary);n++){
+		pd_ready();
+		assert(!bl8000_sink_offer(21,3300,11000,3000,&mv,&ma));
+		pm.reg[primary[n][0]]^=BIT(primary[n][1]);
+		assert(!bl8000_sink_pps_ready(21,mv,ma)&&!session.pd.authorized);
+		assert(session.stopped&&!session.pump.may_run);
+	}
+	for(n=0;n<4;n++){
+		pd_ready();
+		assert(!bl8000_sink_offer(21,3300,11000,3000,&mv,&ma));
+		if(n==0)gauge_error=-ENODATA;
+		if(n==1)old_soc=1;
+		if(n==2)soc_value=80;
+		if(n==3)bc.generation++;
+		assert(!bl8000_sink_pps_ready(21,mv,ma));
+		assert(!session.pd.authorized&&!session.pump.may_run);
+	}
+	pd_ready();assert(!bl8000_sink_offer(21,3300,11000,3000,&mv,&ma));
+	assert(!bl8000_sink_status(21,mv,50,2));
+	assert(bl8000_sink_contract(21,mv,ma,true)==-EPROTO&&!session.pump.may_run);
+	puts("PPS gate: 26 divider, 10 primary and 4 session changes after offer denied, missing permit rejected.");
+}
+
+static int pd_powered(void)
+{
+	u32 mv=0,ma=0;
+	int ret=bl8000_sink_offer(21,3300,11000,3000,&mv,&ma);
+	if(ret)return ret;
+	assert(mv==7980&&ma==1000&&session.pump.armed);
+	assert(!bl8000_sink_pps_ready(21,mv+20,ma));
+	assert(!bl8000_sink_pps_ready(22,mv,ma));
+	assert(!bl8000_sink_pps_ready(21,mv,ma+50));
+	if(!bl8000_sink_pps_ready(21,mv,ma)) return -EACCES;
+	assert(!bl8000_sink_pps_ready(21,mv,ma));
+	assert((pm.reg[0x11]&4)&&!(pm.reg[0x12]&1));
+	assert(!(chip.reg[0xf]&16));
+	vin_uv=7970000;ibus_ua=10000;
+	ret=bl8000_sink_status(21,mv,50,2);
+	if(ret)return ret;
+	ret=bl8000_sink_contract(21,mv,ma,true);
+	if(ret)return ret;
+	assert((chip.reg[0xf]&16)&&session.pump.may_run);
+	now_ns+=500*NSEC_PER_MSEC;
+	battery_ua=1500000;
+	ret=bl8000_sink_status(21,mv,900,2);
+	if(ret)return ret;
+	return bl8000_sink_tick(21,&mv,&ma);
+}
+static void pps_test(void)
+{
+	u32 mv=0,ma=0;
+	int count;
+	pd_ready();assert(!pd_powered());
+	assert(session.pd.accepted&&session.active);
+	assert(bl8000_sink_pps_ready(21,session.pd.target_mv,session.pd.target_ma));
+	now_ns+=2*NSEC_PER_SEC;
+	assert(!bl8000_sink_pps_ready(21,session.pd.target_mv,session.pd.target_ma));
+	assert(!(chip.reg[0xa]&0x8c)&&!(chip.reg[0x10]&4));
+	assert(!bl8000_sink_stop()&&!(chip.reg[0xf]&16));
+	assert(bl8000_sink_release(21)==-ERANGE&&bc.claimed&&(pm.reg[0x11]&4));
+	vin_uv=5000000;assert(!bl8000_sink_release(21)&&!bc.claimed&&!(pm.reg[0x11]&4));
+	pd_ready();assert(!pd_powered());chip.reg[0x1b]=4;
+	bp_guard_fn(NULL);assert(!session.active&&session.stopped&&!(chip.reg[0xf]&16));
+	pd_ready();assert(!bl8000_sink_offer(21,3300,11000,3000,&mv,&ma));
+	assert(bl8000_sink_status(21,mv,1000,4)<0 && !session.active);
+	pd_ready();assert(!bl8000_sink_offer(21,3300,11000,3000,&mv,&ma));
+	assert(bl8000_sink_contract(21,mv,ma,true)<0&&!(chip.reg[0xf]&16));
+	pd_ready();assert(!bl8000_sink_offer(21,3300,11000,3000,&mv,&ma));
+	assert(bl8000_sink_pps_ready(21,mv,ma));
+	assert(!bl8000_sink_status(21,mv,50,2));stop_during_capture=1;
+	assert(bl8000_sink_contract(21,mv,ma,true)==-ECANCELED&&!session.active);
+	assert(!(chip.reg[0xf]&16));
+	pd_ready();op=0;assert(!pd_powered());count=op;
+	for(int i=1;i<=count;i++)for(int l=0;l<2;l++){
+		pd_ready();op=0;fail_op=i;lost=l;
+		int ret=pd_powered();
+		if(!ret)fprintf(stderr,"PPS unexpected success on fault %d lost=%d of %d, op=%d\n",i,l,count,op);
+		assert(ret<0);
+		assert(!bl8000_sink_stop());
+		assert(!(chip.reg[0xf]&16));
+		vin_uv=5000000;
+		assert(!bl8000_sink_release(21));
+		assert(!dev.awake);
+	}
+	printf("PPS: software-only SOC/APDO, divider enable, telemetry and %d fault sites passed.\n",count);
+}
+#endif
+#endif
+
+int main(void)
+{
+	passive();
+#if TEST_LAB
+	dcp_test();source_test();pd_test();
+#if TEST_SOC
+	last_gate_test();pps_test();
+#endif
+#endif
+	printf("Power lab=%d SOC=%d: read-only state, thermal policy, leases and cleanup passed.\n",TEST_LAB,TEST_SOC);
+	return 0;
+}

@@ -6,6 +6,10 @@
 #include <linux/ktime.h>
 #include <linux/of_address.h>
 #include <linux/sched/clock.h>
+#include <linux/soc/mediatek/mt6877-md-power.h>
+#ifdef CONFIG_MTK_ECCCI_DRIVER
+#include <linux/soc/mediatek/mt6877-md.h>
+#endif
 #include <linux/spinlock.h>
 
 #include "clk-mt6877.h"
@@ -105,6 +109,50 @@ struct mt6877_pg {
 };
 
 #define to_mt6877_pg(_hw) container_of(_hw, struct mt6877_pg, hw)
+
+#ifdef CONFIG_MTK_ECCCI_DRIVER
+static struct clk_hw *md1_hw;
+
+static void mt6877_md1_drop_hw(void *data)
+{
+	if (READ_ONCE(md1_hw) == data)
+		WRITE_ONCE(md1_hw, NULL);
+}
+
+/* CCF unprepare is void. A failed protection handshake deliberately
+ * leaves the domain and references pinned. Tell the caller about that
+ * before it touches the source clock or any of the three selectors.
+ */
+int mt6877_md1_pg_state(struct clk *clk, bool *on)
+{
+	struct clk_hw *hw = READ_ONCE(md1_hw);
+	struct mt6877_pg *pg;
+	void __iomem *spm;
+	unsigned long flags;
+	u32 a, b, control;
+	int ret;
+
+	if (!clk || !on || !hw || __clk_get_hw(clk) != hw)
+		return -ENODEV;
+	pg = to_mt6877_pg(hw);
+	spm = pg->scpsys->base[SPM];
+	spin_lock_irqsave(&pg->scpsys->lock, flags);
+	ret = READ_ONCE(pg->failure);
+	a = readl(spm + pg->desc->status.status);
+	b = readl(spm + pg->desc->status.status_2nd);
+	control = readl(spm + pg->desc->ctrl);
+	spin_unlock_irqrestore(&pg->scpsys->lock, flags);
+	if (ret)
+		return ret;
+	if (a == U32_MAX || b == U32_MAX || control == U32_MAX)
+		return -EIO;
+	if (((a ^ b) & BIT(0)) ||
+	    (!!(a & BIT(0)) != !!(control & PWR_ON)))
+		return -EAGAIN;
+	*on = !!(a & BIT(0));
+	return 0;
+}
+#endif
 
 static inline void pg_write(void __iomem *addr, u32 value)
 {
@@ -448,6 +496,13 @@ static int mt6877_pg_prepare(struct clk_hw *hw)
 
 	if (pg->failure)
 		return pg->failure;
+#ifdef CONFIG_MTK_ECCCI_DRIVER
+	if (d->id == CLK_PG_MD) {
+		ret = bl8000_md_start_permit(0);
+		if (ret)
+			return ret;
+	}
+#endif
 
 	on = mt6877_pg_is_prepared(hw);
 	ret = pg_take_stage(pg, &d->pre, &pg->pre, false);
@@ -592,10 +647,24 @@ static int mt6877_scpsys_probe(struct platform_device *pdev)
 
 		pg[i].scpsys = sc;
 		pg[i].desc = d;
+#ifdef CONFIG_MTK_ECCCI_DRIVER
+		/* Preserve the inherited domain for the explicit first
+		 * handoff. A passive probe must not cycle it at late init.
+		 */
+		if (d->id == CLK_PG_MD)
+			init.flags |= CLK_IGNORE_UNUSED;
+#endif
 		ret = mt6877_add_clk(dev, data, d->id, &pg[i].hw, &init);
 		if (ret)
 			return ret;
 	}
+#ifdef CONFIG_MTK_ECCCI_DRIVER
+	WRITE_ONCE(md1_hw, data->hws[CLK_PG_MD]);
+	ret = devm_add_action_or_reset(dev, mt6877_md1_drop_hw,
+				       data->hws[CLK_PG_MD]);
+	if (ret)
+		return ret;
+#endif
 	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, data);
 }
 

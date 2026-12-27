@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Host fixtures, no PMIC access, OF changes or device I/O. */
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/types.h>
+
+typedef uint32_t u32;
+#define BIT(x) (1U << (x))
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#define IS_ENABLED(v) (v)
+#define IS_ERR(x) ((uintptr_t)(x) > (uintptr_t)-4096)
+#define ERR_PTR(x) ((void *)(intptr_t)(x))
+#define PTR_ERR(x) ((long)(intptr_t)(x))
+#define EXPORT_SYMBOL_GPL(x)
+
+struct device_node;
+struct device { void *private; struct device_node *of_node; };
+struct device_attribute;
+#define dev_get_drvdata(dev) ((dev)->private)
+#define dev_to_rdev(dev) ((dev)->private)
+
+/* Keep the flow of the real framework, including the GPIO path. */
+enum {
+	REGULATOR_STATUS_OFF, REGULATOR_STATUS_ON, REGULATOR_STATUS_ERROR,
+	REGULATOR_STATUS_FAST, REGULATOR_STATUS_NORMAL, REGULATOR_STATUS_IDLE,
+	REGULATOR_STATUS_STANDBY, REGULATOR_STATUS_BYPASS, REGULATOR_STATUS_UNDEFINED,
+	REGULATOR_EVENT_PRE_DISABLE, REGULATOR_EVENT_ABORT_DISABLE, REGULATOR_EVENT_DISABLE,
+	REGULATOR_CHANGE_STATUS, REGULATOR_CHANGE_DRMS, NOTIFY_STOP_MASK = 128,
+};
+struct regulator_dev;
+struct regulator_ops {
+	int (*disable)(struct regulator_dev *);
+	int (*is_enabled)(struct regulator_dev *);
+	int (*get_status)(struct regulator_dev *);
+};
+struct regulation_constraints { bool always_on; };
+struct regulator_desc {
+	unsigned int disable_requires_use_count:1;
+	const struct regulator_ops *ops;
+	unsigned int off_on_delay;
+};
+struct mt6877_regulator { unsigned int status; };
+struct regulator_dev {
+	struct regulation_constraints *constraints;
+	struct regulator_desc *desc;
+	int use_count, mutex;
+	bool ena_pin, ena_gpio_state, valid;
+	unsigned long last_off_jiffy;
+	void *regmap;
+	struct mt6877_regulator info;
+};
+
+static unsigned int reads, disables, writes, gpios, failures, shown, warnings, value;
+static int transport_error, on;
+static bool full = true;
+static unsigned long jiffies;
+#define mt6877_reg_info(d) (&(d)->info)
+#define regulator_lock(d) assert(++(d)->mutex == 1)
+#define regulator_unlock(d) assert(--(d)->mutex == 0)
+#define lockdep_assert_held_once(m) assert(*(m) == 1)
+#define trace_regulator_disable(x) ((void)0)
+#define trace_regulator_disable_complete(x) ((void)0)
+#define WARN(c, ...) (c)
+#define rdev_info(d, ...) (++shown)
+#define rdev_warn(d, ...) (++warnings)
+#define rdev_err(d, ...) (++failures)
+static int _notifier_call_chain(struct regulator_dev *r, unsigned long mask,
+				void *arg)
+{
+	assert(r && r->mutex == 1);
+	return 0;
+}
+#define have_full_constraints() full
+#define regulator_ops_is_valid(d,x) ((d)->valid && (x)==REGULATOR_CHANGE_STATUS)
+#define drms_uA_update(d) assert(0)
+static int regulator_ena_gpio_ctrl(struct regulator_dev *r, bool high)
+{
+	assert(!high && r->ena_pin);
+	++gpios;
+	return 0;
+}
+static int regmap_read(void *map, unsigned int reg, unsigned int *out)
+{
+	assert(reg == 0x1d0c);
+	++reads;
+	*out = value;
+	return transport_error;
+}
+static int regulator_disable_regmap(struct regulator_dev *r)
+{
+	++writes;
+	return transport_error;
+}
+static int is_on(struct regulator_dev *r)
+{
+	++reads;
+	return on;
+}
+static int normal_disable(struct regulator_dev *r)
+{
+	++disables;
+	return regulator_disable_regmap(r);
+}
+/* A bounded host buffer takes the place of the kernel sysfs page. */
+#undef sprintf
+#define HOST_BUFFER 80
+#define sprintf(buf, ...) snprintf((buf), HOST_BUFFER, __VA_ARGS__)
+/* REGULATOR */
+#undef sprintf
+static void rails(void)
+{
+	struct regulation_constraints c = {0};
+	struct regulator_ops ops = { mt6877_reg_disable, is_on, mt6877_reg_status };
+	struct regulator_desc desc = { .ops = &ops, .disable_requires_use_count = 1 };
+	struct regulator_dev r = { .constraints = &c, .desc = &desc, .valid = true };
+	struct device dev = { .private = &r };
+	char buf[HOST_BUFFER];
+
+	on = 1;
+	/* Matching the user's 28 post-boot failures without touching a rail. */
+	for (int i = 0; i < 28; ++i)
+		assert(!regulator_late_cleanup(&dev, NULL));
+	assert(!reads && !writes && !gpios && !failures && !shown && !r.mutex);
+	assert(mt6877_reg_disable(&r) == -EPERM && !writes);
+	/* Baseline without this descriptor flag still exhibits -EPERM. */
+	desc.disable_requires_use_count = 0;
+	assert(!regulator_late_cleanup(&dev, NULL));
+	assert(reads == 1 && failures == 1 && shown == 1 && !writes && !r.mutex);
+	desc.disable_requires_use_count = 1;
+	/* Balanced client ownership and the error path remain unchanged. */
+	r.use_count = 2;
+	assert(!regulator_late_cleanup(&dev, NULL));
+	assert(!r.mutex && writes == 0);
+	regulator_lock(&r);
+	assert(!_regulator_disable(&r) && r.use_count == 1 && !writes);
+	transport_error = -EIO;
+	assert(_regulator_disable(&r) == -EIO && r.use_count == 1 && writes == 1);
+	assert(failures == 2);
+	transport_error = 0;
+	assert(!_regulator_disable(&r) && !r.use_count && writes == 2);
+	assert(_regulator_disable(&r) == -EIO && writes == 2);
+	regulator_unlock(&r);
+	/* A real enable pin is handled by the core, not the PMIC callback. */
+	r.ena_pin = r.ena_gpio_state = true;
+	assert(!regulator_late_cleanup(&dev, NULL) && !r.ena_gpio_state);
+	assert(gpios == 1 && writes == 2);
+	r.ena_pin = false;
+	desc.disable_requires_use_count = 0;
+	ops.disable = normal_disable;
+	for (unsigned i = 0; i < 32; i++) {
+		c.always_on = !!(i & 1);
+		r.valid = !!(i & 2);
+		r.use_count = !!(i & 4);
+		on = !!(i & 8);
+		full = !!(i & 16);
+		reads = writes = shown = warnings = disables = failures = 0;
+		assert(!regulator_late_cleanup(&dev, NULL));
+		assert(reads == (unsigned)((i & 7) == 2));
+		assert(writes == (unsigned)(i == 26));
+		assert(shown == writes && disables == writes);
+		assert(warnings == (unsigned)(i == 10) && !failures && !r.mutex);
+	}
+	c.always_on = false;
+	r.use_count = 0;
+	r.valid = true;
+	on = full = 1;
+	transport_error = -EIO;
+	assert(!regulator_late_cleanup(&dev, NULL));
+	assert(failures == 1 && writes == 1);
+	/* status is a separate read, never the value of use_count. */
+	r.info.status = 0x1d0c;
+	assert(regulator_status_show(&dev, NULL, buf) == -EIO);
+	transport_error = 0;
+	for (int i = 0; i <= 255; i++) {
+		value = i;
+		assert(regulator_status_show(&dev, NULL, buf) > 0);
+		assert(!strcmp(buf, i & 1 ? "on\n" : "off\n"));
+	}
+	r.use_count = 4;
+	assert(num_users_show(&dev, NULL, buf) == 2 && !strcmp(buf, "4\n"));
+	assert(writes == 1 && !r.mutex);
+}
+
+/* Simulate references, phandles, static I2C and dynamic OF callbacks. */
+struct device_node {
+	const char *full_name, *compatible;
+	struct device_node *parent, *child, *next;
+	u32 phandle, address, id, cells, base;
+	bool disabled, has_reg, controller, irq_parent, irqs, populated, icc;
+	int refs;
+};
+struct of_phandle_args { struct device_node *np; int args_count; u32 args[2]; };
+struct i2c_adapter { struct device dev; int nr; };
+struct i2c_board_info { char type[32]; u32 flags, addr; struct device_node *of_node, *fwnode; };
+struct i2c_client { struct device dev; };
+struct notifier_block;
+struct of_reconfig_data { struct device_node *dn; };
+static bool machine = true, CONFIG_MACH_MT6877 = true;
+static struct device_node pmic, adc, ts, bus, nodes[7];
+static struct i2c_adapter adap = { .dev.of_node = &bus, .nr = 5 };
+static struct i2c_client result;
+static u32 links[2], channels[6];
+static int link_size, channel_size, channel_index, channel_args;
+static unsigned int regular_calls, clients, errs, put_count, prepared;
+static bool source_ok, fail_register;
+static struct device_node *of_node_get(struct device_node *n)
+{
+	if (n)
+		n->refs++;
+	return n;
+}
+static void of_node_put(struct device_node *n)
+{
+	if (n)
+		assert(n->refs-- > 0);
+}
+static bool of_device_is_available(struct device_node *n){return n && !n->disabled;}
+static bool of_device_is_compatible(struct device_node *n, const char *name)
+{
+	return n && n->compatible && !strcmp(n->compatible, name);
+}
+static bool of_machine_is_compatible(const char *name)
+{
+	return machine && !strcmp(name, "mediatek,MT6877");
+}
+static bool of_find_property(struct device_node *n, const char *name, void *unused)
+{
+	if (!strcmp(name, "#interconnect-cells")) return n->icc;
+	if (!strcmp(name, "compatible")) return n->compatible != NULL;
+	if (!strcmp(name, "reg")) return n->has_reg;
+	if (!strcmp(name, "interrupt-controller")) return n->controller;
+	if (!strcmp(name, "interrupt-parent")) return n->irq_parent;
+	if (!strcmp(name, "interrupts")) return n->irqs;
+	if (!strcmp(name, "wakeup-source") || !strcmp(name, "host-notify")) return false;
+	assert(0);return false;
+}
+#define of_property_read_bool(n,key) of_find_property(n,key,NULL)
+#define of_get_property(n,key,x) of_find_property(n,key,x)
+static int of_property_count_u32_elems(struct device_node *n, const char *key)
+{
+	if (!strcmp(key, "reg")) return n->has_reg ? 1 : -ENOENT;
+	if (!strcmp(key, "interconnects")) return link_size;
+	if (!strcmp(key, "io-channels")) return channel_size;
+	assert(0);return -ENOENT;
+}
+static int of_property_read_u32(struct device_node *n,const char *key,u32 *x)
+{
+	if (!strcmp(key, "reg")) {
+		if (!n->has_reg)return -ENOENT;
+		*x = n->address;
+	} else if (!strcmp(key, "id")) *x = n->id;
+	else if (!strcmp(key, "#interrupt-cells") || !strcmp(key, "#interconnect-cells"))
+		*x = n->cells;
+	else { assert(0);return -EINVAL; }
+	return 0;
+}
+static int of_property_read_u32_index(struct device_node *n,const char *key,int index,u32 *x)
+{
+	assert(!strcmp(key,"reg") && index==1 && n==&bus);
+	*x=n->base;
+	return 0;
+}
+static int of_property_read_u32_array(struct device_node *n, const char *key,u32 *x,int count)
+{
+	assert(n==&ts);
+	if (!strcmp(key, "interconnects") && count==2)memcpy(x,links,sizeof(links));
+	else if(!strcmp(key, "io-channels") && count==6)memcpy(x,channels,sizeof(channels));
+	else assert(0);
+	return 0;
+}
+static int of_property_match_string(struct device_node *n,const char *key,const char *value)
+{
+	assert(n==&ts && !strcmp(key,"io-channel-names") && !strcmp(value,"pmic_chip_temp"));
+	return channel_index;
+}
+static int of_parse_phandle_with_args(struct device_node *n,const char *prop,const char *cells,int index,
+				     struct of_phandle_args *out)
+{
+	if (!strcmp(prop,"interconnects")) {
+		regular_calls++;
+		assert(!strcmp(cells,"#interconnect-cells"));
+		if (!adc.icc || index)return -EINVAL;
+	} else {
+		assert(!strcmp(prop,"io-channels") && !strcmp(cells,"#io-channel-cells") && index==0);
+		if (!source_ok)return -ENOENT;
+	}
+	out->np=of_node_get(&adc);out->args_count=channel_args;out->args[0]=channels[1];
+	return 0;
+}
+/* SUPPLIER */
+static void init_channels(void)
+{
+	pmic=(struct device_node){.compatible="mediatek,mt6359-pmic"};
+	adc=(struct device_node){.parent=&pmic,.compatible="mediatek,mt6359-auxadc",.phandle=0x55};
+	ts=(struct device_node){.parent=&pmic,.compatible="mediatek,mtk_ts_pmic",.cells=1};
+	links[0]=0x55;links[1]=1;
+	for(unsigned i=0;i<6;i++) channels[i]=i%2?5+i/2:0x55;
+	channel_size=6;link_size=2;channel_index=0;channel_args=1;
+	machine=CONFIG_MACH_MT6877=source_ok=true;
+	regular_calls=0;
+}
+static void supplier_test(void)
+{
+	for(int test=0;test<=20;test++) {
+		init_channels();
+		switch(test){
+		case 0:break;
+		case 1:adc.icc=true;break;
+		case 2:machine=false;break;
+		case 3:CONFIG_MACH_MT6877=false;break;
+		case 4:ts.parent=NULL;break;
+		case 5:pmic.compatible="other";break;
+		case 6:ts.compatible="other";break;
+		case 7:adc.compatible="other";break;
+		case 8:adc.disabled=true;break;
+		case 9:adc.parent=&bus;break;
+		case 10:adc.phandle++;break;
+		case 11:link_size++;break;
+		case 12:links[1]++;break;
+		case 13:channel_size--;break;
+		case 14:channels[1]++;break;
+		case 15:channels[2]++;break;
+		case 16:channels[5]++;break;
+		case 17:channel_args=2;break;
+		case 18:channel_index=2;break;
+		case 19:source_ok=false;break;
+		case 20:ts.cells=2;break;
+		}
+		assert(parse_interconnects(&ts,"other",0)==NULL && regular_calls==0);
+		struct device_node *found=parse_interconnects(&ts,"interconnects",0);
+		assert(found==(test<=1?&adc:NULL));
+		assert(regular_calls==(unsigned)(test!=0));
+		of_node_put(found);
+		assert(!parse_interconnects(&ts,"interconnects",1));
+		assert(!adc.refs);
+	}
+	/* The mapping uses real phandles rather than assuming 0x55. */
+	init_channels();
+	adc.phandle=links[0]=channels[0]=channels[2]=channels[4]=0x111;
+	struct device_node *found=parse_interconnects(&ts,"interconnects",0);
+	assert(found==&adc && !regular_calls);
+	of_node_put(found);assert(!adc.refs);
+}
+
+static struct device_node *of_get_compatible_child(struct device_node *n, const char *comp)
+{
+	for (struct device_node *p=n->child;p;p=p->next)
+		if (of_device_is_compatible(p,comp))return of_node_get(p);
+	return NULL;
+}
+static struct device_node *of_get_child_by_name(struct device_node *n,const char *key)
+{
+	assert(!strcmp(key,"i2c-bus"));return NULL;
+}
+static const char *kbasename(const char *s)
+{
+	const char *p=strrchr(s,'/');
+	return p?p+1:s;
+}
+static int of_modalias_node(struct device_node *n,char *s,size_t size)
+{
+	return n->compatible?0:-EINVAL;
+}
+static bool of_node_test_and_set_flag(struct device_node *n,int flag)
+{
+	bool present=n->populated;
+	n->populated=true;
+	prepared++;
+	return present;
+}
+#define OF_POPULATED 3
+#define of_node_clear_flag(n,v) ((n)->populated=false)
+#define of_node_check_flag(n,v) ((n)->populated)
+#define of_fwnode_handle(n) (n)
+#define I2C_TEN_BIT_ADDRESS BIT(31)
+#define I2C_OWN_SLAVE_ADDRESS BIT(30)
+#define I2C_CLIENT_TEN BIT(0)
+#define I2C_CLIENT_SLAVE BIT(1)
+#define I2C_CLIENT_HOST_NOTIFY BIT(2)
+#define I2C_CLIENT_WAKE BIT(3)
+#define dev_dbg(d,...) ((void)0)
+#define dev_err(d,...) (++errs)
+#define for_each_available_child_of_node(b,n) for((n)=(b)->child;(n);(n)=(n)->next) if(!(n)->disabled)
+static struct i2c_client *i2c_new_device(struct i2c_adapter *a,struct i2c_board_info *i)
+{
+	assert(a==&adap&&i->of_node==i->fwnode&&i->addr==i->of_node->address);
+	if(fail_register)return NULL;
+	clients++;
+	return &result;
+}
+enum {OF_RECONFIG_CHANGE_ADD=1,OF_RECONFIG_CHANGE_REMOVE,NOTIFY_OK};
+#define of_reconfig_get_state_change(a,rd) (a)
+static struct i2c_adapter *of_find_i2c_adapter_by_node(struct device_node *n){return n==&bus?&adap:NULL;}
+#define of_find_i2c_device_by_node(n) (&result)
+#define notifier_from_errno(e) ((int)(e))
+#define i2c_unregister_device(c) assert(0)
+#define put_device(d) (++put_count)
+/* I2C */
+static void init_i2c(void)
+{
+	const char *const meta[]={"mt6360_pmu_dts","mt6360_pmic_dts","mt6360_ldo_dts"};
+	const char *const compat[]={"mediatek,subpmic","mediatek,subpmic_pmic","mediatek,subpmic_ldo","mediatek,usb_type_c"};
+	const u32 addr[]={0x34,0x1a,0x64,0x4e};
+	CONFIG_MACH_MT6877=machine=true;
+	adap.nr=5;
+	bus=(struct device_node){.full_name="/i2c5@11d00000",.compatible="mediatek,i2c",
+				.child=nodes,.id=5,.base=0x11d00000};
+	memset(nodes,0,sizeof(nodes));
+	for(unsigned i=0;i<ARRAY_SIZE(nodes);i++){
+		struct device_node *d=nodes+i;
+		d->parent=&bus;
+		if(i+1<ARRAY_SIZE(nodes))d->next=d+1;
+		if(i<3){
+			d->full_name=meta[i];d->controller=!i;d->cells=2;d->irq_parent=d->irqs=!!i;
+		}else{
+			d->full_name="client";d->has_reg=true;d->address=addr[i-3];d->compatible=compat[i-3];
+		}
+	}
+	fail_register=false;
+	prepared=errs=clients=put_count=0;
+}
+static void verify_refs(void)
+{
+	assert(!bus.refs);
+	for(unsigned i=0;i<ARRAY_SIZE(nodes);i++)assert(!nodes[i].refs);
+}
+static void enumeration(void)
+{
+	init_i2c();
+	of_i2c_register_devices(&adap);
+	assert(clients==4&&prepared==4&&!errs);
+	for(unsigned i=0;i<ARRAY_SIZE(nodes);i++)assert(nodes[i].populated==(i>=3));
+	verify_refs();
+	of_i2c_register_devices(&adap);
+	assert(clients==4&&prepared==8&&!errs);verify_refs();
+	for(int fault=0;fault<=14;fault++){
+		init_i2c();
+		switch(fault){
+		case 0:adap.nr=7;break;
+		case 1:bus.full_name="i2c@1000";break;
+		case 2:bus.compatible="other";break;
+		case 3:machine=false;break;
+		case 4:CONFIG_MACH_MT6877=false;break;
+		case 5:bus.id=6;break;
+		case 6:bus.base=0;break;
+		case 7:nodes[0].compatible="actual";break;
+		case 8:nodes[0].has_reg=true;break;
+		case 9:nodes[0].full_name="mt6360_pmu_dts@34";break;
+		case 10:nodes[3].address++;break;
+		case 11:nodes[3].disabled=true;break;
+		case 12:nodes[0].controller=false;break;
+		case 13:nodes[0].cells=1;break;
+		case 14:nodes[1].irqs=false;break;
+		}
+		of_i2c_register_devices(&adap);
+		assert(errs>=2&&clients==(fault==11?3U:4U));
+		verify_refs();
+	}
+	init_i2c();
+	nodes[0].compatible="additional";nodes[0].has_reg=true;nodes[0].address=0x60;
+	of_i2c_register_devices(&adap);
+	assert(clients==5&&prepared==5&&!errs);verify_refs();
+	init_i2c();fail_register=true;
+	of_i2c_register_devices(&adap);
+	assert(!clients&&errs==8&&prepared==4);verify_refs();
+	init_i2c();
+	struct of_reconfig_data rd={.dn=nodes};
+	assert(of_i2c_notify(NULL,OF_RECONFIG_CHANGE_ADD,&rd)==NOTIFY_OK);
+	assert(!nodes[0].populated&&!prepared&&!errs&&put_count==1);
+	assert(of_i2c_notify(NULL,OF_RECONFIG_CHANGE_REMOVE,&rd)==NOTIFY_OK);
+	rd.dn=&nodes[3];
+	assert(of_i2c_notify(NULL,OF_RECONFIG_CHANGE_ADD,&rd)==NOTIFY_OK);
+	assert(nodes[3].populated&&clients==1&&prepared==1&&put_count==2);
+	rd.dn=&nodes[1];nodes[1].irq_parent=false;
+	assert(of_i2c_notify(NULL,OF_RECONFIG_CHANGE_ADD,&rd)==-EINVAL);
+	assert(!nodes[1].populated&&errs==2&&put_count==3);verify_refs();
+}
+int main(void)
+{
+	rails();supplier_test();enumeration();
+	printf("PASS: regulator cleanup, balanced disable, status, OF thermal link, I2C metadata and registration errors\n");
+	return 0;
+}

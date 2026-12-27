@@ -3,10 +3,12 @@
 #include <linux/delay.h>
 #include <linux/input.h>
 #include <linux/interrupt.h>
+#include <linux/mfd/mt6359p-rtc.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/soc/mediatek/mt6877-md-power.h>
 
 #include "mt6359p.h"
 
@@ -174,6 +176,28 @@ static int mt6359p_watchdog_init(struct device *dev, struct regmap *map)
 	return 0;
 }
 
+#ifdef CONFIG_MTK_ECCCI_DRIVER
+/* record_md_vosel / +853c70. Retain the value already read at probe.
+ * Do not issue another transaction or invent a missing initial value.
+ */
+static struct device *md1_pmic;
+static unsigned int md1_boot_sel;
+
+static void mt6359p_drop_md1(void *data)
+{
+	if (md1_pmic == data)
+		md1_pmic = NULL;
+}
+
+int mt6359p_md1_boot_selector(struct device *dev, unsigned int *selector)
+{
+	if (!dev || !selector || dev != md1_pmic || !md1_boot_sel)
+		return -ENODATA;
+	*selector = md1_boot_sel;
+	return 0;
+}
+#endif
+
 int mt6359p_init_settings(struct device *dev, struct regmap *map)
 {
 	unsigned int revision, saved, baton, val;
@@ -185,6 +209,14 @@ int mt6359p_init_settings(struct device *dev, struct regmap *map)
 	ret = regmap_read(map, MT6359P_VOSEL_SNAPSHOT, &saved);
 	if (ret)
 		return ret;
+#ifdef CONFIG_MTK_ECCCI_DRIVER
+	if (!devm_add_action(dev, mt6359p_drop_md1, dev)) {
+		md1_boot_sel = saved == 0xffff ? 0 : saved & 0x7f;
+		md1_pmic = dev;
+	} else {
+		dev_warn(dev, "MD1 boot selector unavailable\n");
+	}
+#endif
 	ret = regmap_update_bits(map, MT6359P_BATON_EN, BIT(0), BIT(0));
 	if (ret)
 		return ret;
@@ -253,6 +285,8 @@ static int mt6359p_keys_probe(struct platform_device *pdev)
 	static const char * const names[] = {
 		"pwrkey", "pwrkey_r", "homekey", "homekey_r"
 	};
+	/* key_int_handler jump table at Image +0x1a337e0. */
+	static const unsigned int line[] = { 48, 50, 49, 51 };
 	struct device *dev = &pdev->dev;
 	struct mt6359p_key *keys;
 	struct input_dev *input;
@@ -275,7 +309,10 @@ static int mt6359p_keys_probe(struct platform_device *pdev)
 	of_node_put(kp);
 	if (ret)
 		return ret;
-	if (!code[0] || code[0] > KEY_MAX || code[1] > KEY_MAX)
+	/* PMIC wake and the input client depend on this physical key.
+	 * Never accept a different Linux code for the Power IRQ pair.
+	 */
+	if (code[0] != KEY_POWER || code[1] > KEY_MAX)
 		return -EINVAL;
 
 	input = devm_input_allocate_device(dev);
@@ -301,8 +338,10 @@ static int mt6359p_keys_probe(struct platform_device *pdev)
 		keys[i].code = code[i / 2];
 		keys[i].pressed = !(i & 1);
 		irq = platform_get_irq_byname(pdev, names[i]);
-		if (irq < 0)
-			return irq;
+		if (irq <= 0)
+			return irq ?: -ENXIO;
+		if (!mt6359p_irq_matches(dev->parent, irq, line[i], names[i]))
+			return -EINVAL;
 		ret = devm_request_threaded_irq(dev, irq, NULL, mt6359p_key_irq,
 						0, names[i], &keys[i]);
 		if (ret)

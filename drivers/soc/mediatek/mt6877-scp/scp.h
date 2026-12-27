@@ -125,6 +125,10 @@ struct mt6877_scp {
 	struct scp_mailbox mbox[SCP_MBOXES];
 	u32 legacy[6];
 	struct mutex tx_lock;
+#ifdef CONFIG_BL8000_MD_SCP
+	u32 md_epoch;
+	u32 md_submission;
+#endif
 	struct completion ack;
 	int ack_id;
 
@@ -174,5 +178,32 @@ int scp_request_irq(struct mt6877_scp *scp, int irq, irq_handler_t handler,
 void scp_ready_ipi(struct mt6877_scp *scp, u32 size);
 void scp_request_reset(struct mt6877_scp *scp, enum scp_reset_reason reason);
 void scp_legacy_rx(struct mt6877_scp *scp, struct mt6877_scp_message *msg);
+
+#ifdef CONFIG_BL8000_MD_SCP
+#define SCP_MD_OUT	3
+#define SCP_MD_IN	7
+int scp_md_send_locked(struct mt6877_scp *scp, u32 epoch,
+		       const u32 message[2]);
+void scp_md_rx(struct mt6877_scp *scp, const u32 data[2]);
+#endif
+
+#ifdef CONFIG_BL8000_NANOHUB
+#define SCP_SENSOR_BLOCK	2
+#define SCP_SENSOR_CONFIG	4
+#define SCP_SENSOR_PACKET	112
+#define SCP_SENSOR_DATA		2
+#define SCP_SENSOR_INFO		5
+#define SCP_SENSOR_INIT		6
+#define SCP_SENSOR_BYTES	48
+#define SCP_SENSOR_NAME_ID	12
+
+u32 scp_sensor_crc(const u8 *src, size_t len);
+int scp_sensor_stream_locked(struct mt6877_scp *scp, u8 handle, bool enable,
+			     u32 seq, u32 receipt, bool *sent);
+int scp_sensor_send_locked(struct mt6877_scp *scp, u8 handle, u8 action);
+void scp_sensors_restart(struct mt6877_scp *scp);
+void scp_sensors_receive(struct mt6877_scp *scp,
+			 const struct mt6877_scp_message *msg);
+#endif
 
 #endif

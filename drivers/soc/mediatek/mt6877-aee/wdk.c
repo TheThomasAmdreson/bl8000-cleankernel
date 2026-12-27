@@ -6,6 +6,7 @@
 #include <linux/cpu.h>
 #include <linux/cpuhotplug.h>
 #include <linux/delay.h>
+#include <linux/hrtimer.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kthread.h>
@@ -19,6 +20,7 @@
 #include <linux/sched/signal.h>
 #include <linux/suspend.h>
 #include <linux/timer.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <uapi/linux/sched/types.h>
 
@@ -65,11 +67,18 @@ static struct {
 	u64 armed;
 	u64 suspend_ns;
 	u64 resume_ns;
+	u64 suspend_cnt;
+	u64 resume_cnt;
+	u32 cycle;
+	u32 before, after, partial;
+	u32 before_left, after_left;
+	bool before_enabled, after_enabled;
 	bool hung;
 	bool fatal;
 	bool suspending;
 } wdk;
 static DEFINE_SPINLOCK(wdk_lock);
+static DECLARE_WAIT_QUEUE_HEAD(wdk_waitq);
 
 enum wdk_action {
 	WDK_OK,
@@ -77,14 +86,15 @@ enum wdk_action {
 	WDK_LOW,
 };
 
-static void wdk_record_time(void)
+static u64 wdk_record_time(void)
 {
 	u32 lo, hi;
 
+	aee_rr_rec_wdk_ktime(sched_clock());
 	lo = readl(wdk.timer + SYST_CNT_LO);
 	hi = readl(wdk.timer + SYST_CNT_HI);
 	aee_rr_rec_wdk_systimer_cnt(((u64)hi << 32) | lo);
-	aee_rr_rec_wdk_ktime(sched_clock());
+	return ((u64)hi << 32) | lo;
 }
 
 /* No calls into scheduler diagnostics with wdk_lock held. */
@@ -152,20 +162,48 @@ out:
 	}
 }
 
-static void wdk_wake(enum wdk_action action, u32 missing, u32 left)
+static void wdk_wake(enum wdk_action action, u32 missing, u32 left,
+		     u32 cycle)
 {
-	pr_warn("wdk: missing %#x, %us left, SYST0 %08x/%08x\n", missing,
-		left, readl(wdk.timer + SYST_CON), readl(wdk.timer + SYST_VAL));
+	spin_lock_bh(&wdk_lock);
+	/* The last CPU or the PM notifier may have retired this result. */
+	if (wdk.suspending || wdk.cycle != cycle || !wdk.hung || wdk.fatal) {
+		spin_unlock_bh(&wdk_lock);
+		return;
+	}
 	pm_system_wakeup();
 	/* A low remaining count alone does not arm a CPU hang dump. */
-	if (action != WDK_MISSING)
-		return;
-	spin_lock_bh(&wdk_lock);
-	if (!wdk.suspending && wdk.hung && !wdk.armed && !wdk.fatal) {
+	if (action == WDK_MISSING && !wdk.armed) {
 		wdk.armed = sched_clock();
 		mod_timer(&wdk.dump, jiffies + WDK_DEFER);
 	}
 	spin_unlock_bh(&wdk_lock);
+	pr_warn("wdk: missing %#x, %us left, SYST0 %08x/%08x\n", missing,
+		left, readl(wdk.timer + SYST_CON), readl(wdk.timer + SYST_VAL));
+}
+
+/* Keep the normal interval and slack, but let prepare cancel the
+ * per-CPU timeout. No periodic WDK timers are needed in s2idle.
+ * A cycle change also catches an entire failed suspend between the
+ * last kick and joining the queue.
+ */
+static void wdk_wait_period(unsigned long delay, u32 cycle)
+{
+	ktime_t expires = ktime_add_us(ktime_get(), delay);
+	DEFINE_WAIT(wait);
+
+	while (delay) {
+		prepare_to_wait(&wdk_waitq, &wait, TASK_IDLE);
+		if (kthread_should_stop() || READ_ONCE(wdk.suspending) ||
+		    cycle != READ_ONCE(wdk.cycle) ||
+		    !schedule_hrtimeout_range(&expires,
+					 WDK_TOLERANCE_US * NSEC_PER_USEC,
+					 HRTIMER_MODE_ABS))
+			break;
+	}
+	finish_wait(&wdk_waitq, &wait);
+	wait_event_idle(wdk_waitq, !READ_ONCE(wdk.suspending) ||
+			kthread_should_stop());
 }
 
 /* Called with bottom halves disabled. Rates follow the first kick of a
@@ -186,7 +224,7 @@ static int kwdt_thread(void *arg)
 	struct sched_param param = { .sched_priority = 99 };
 	unsigned long delay;
 	unsigned int cpu;
-	u32 left, missing, status;
+	u32 left, missing, status, cycle;
 	enum wdk_action action;
 	u64 now;
 
@@ -195,11 +233,12 @@ static int kwdt_thread(void *arg)
 	while (!kthread_should_stop()) {
 		action = WDK_OK;
 		spin_lock_bh(&wdk_lock);
+		cycle = wdk.cycle;
 		cpu = smp_processor_id();
 		if (wdk.fatal || wdk.suspending || !wdk.cpu[cpu].task ||
 		    !(wdk.plug & BIT(wc->id))) {
+			delay = wdk.suspending ? 0 : WDK_INTERVAL_US;
 			spin_unlock_bh(&wdk_lock);
-			delay = WDK_INTERVAL_US;
 			goto sleep;
 		}
 		delay = wdk_interval();
@@ -256,11 +295,11 @@ static int kwdt_thread(void *arg)
 		}
 		spin_unlock_bh(&wdk_lock);
 		if (action != WDK_OK)
-			wdk_wake(action, missing, left);
+			wdk_wake(action, missing, left, cycle);
 		if (status & BIT(29))
 			pr_warn_ratelimited("wdk: TOPRGU IRQ pending\n");
 sleep:
-		usleep_range(delay, delay + WDK_TOLERANCE_US);
+		wdk_wait_period(delay, cycle);
 	}
 	return 0;
 }
@@ -346,26 +385,68 @@ static DECLARE_WORK(wdk_work, wdk_work_callback);
 static int wdt_pm_notify(struct notifier_block *nb, unsigned long event,
 			 void *unused)
 {
-	wdk_record_time();
+	u64 cnt = wdk_record_time();
+	bool enabled = readl(wdk.rgu + RGU_MODE) & BIT(0);
+	u32 left = enabled ? readl(wdk.rgu + RGU_LEFT) >> 15 : 0;
+
+	/* +9ce404..+9ce53c. The boundary RESTART writes are owned by
+	 * mtk_wdt.c, which can check for a live userspace watchdog.
+	 */
 	switch (event) {
 	case PM_HIBERNATION_PREPARE:
 	case PM_SUSPEND_PREPARE:
 	case PM_RESTORE_PREPARE:
 		spin_lock_bh(&wdk_lock);
-		wdk.suspending = true;
+		/* Preserve a live failure and its deferred timer. The notifier
+		 * returning an error does not get PM_POST_SUSPEND on this path.
+		 */
+		if (wdk.fatal || wdk.hung || wdk.armed ||
+		    (enabled && left <= 4)) {
+			spin_unlock_bh(&wdk_lock);
+			return notifier_from_errno(-EBUSY);
+		}
+		WRITE_ONCE(wdk.cycle, wdk.cycle + 1);
+		WRITE_ONCE(wdk.suspending, true);
 		wdk.suspend_ns = sched_clock();
+		wdk.suspend_cnt = cnt;
+		wdk.before = wdk.plug;
+		wdk.partial = wdk.kick;
+		wdk.before_left = left;
+		wdk.before_enabled = enabled;
+		wdk.resume_ns = 0;
+		wdk.resume_cnt = 0;
+		wdk.after = 0;
+		wdk.after_left = 0;
+		wdk.after_enabled = false;
 		wdk.hung = false;
 		wdk.armed = 0;
 		spin_unlock_bh(&wdk_lock);
 		del_timer_sync(&wdk.dump);
+		wake_up_all(&wdk_waitq);
 		break;
 	case PM_POST_HIBERNATION:
 	case PM_POST_SUSPEND:
 	case PM_POST_RESTORE:
 		spin_lock_bh(&wdk_lock);
+		if (!wdk.suspending) {
+			spin_unlock_bh(&wdk_lock);
+			break;
+		}
 		wdk.resume_ns = sched_clock();
-		wdk.suspending = false;
+		wdk.resume_cnt = cnt;
+		wdk.after = wdk.plug;
+		wdk.after_left = left;
+		wdk.after_enabled = enabled;
+		/* A CPU hotplug cycle can also precede failed entry. Do
+		 * not carry a partial round across it or invent a full kick.
+		 */
+		wdk.kick = 0;
+		wdk.skip = 0;
+		wdk.check = wdk.plug;
+		wdk.next_us = 0;
+		WRITE_ONCE(wdk.suspending, false);
 		spin_unlock_bh(&wdk_lock);
+		wake_up_all(&wdk_waitq);
 		break;
 	}
 	return NOTIFY_OK;
@@ -429,6 +510,26 @@ static ssize_t toprgu_show(struct kobject *kobj, struct kobj_attribute *attr,
 
 static struct kobj_attribute toprgu_attr = __ATTR_RO(toprgu);
 
+static ssize_t sleep_show(struct kobject *kobj, struct kobj_attribute *attr,
+			   char *buf)
+{
+	ssize_t n;
+
+	spin_lock_bh(&wdk_lock);
+	n = scnprintf(buf, PAGE_SIZE,
+		      "cycle=%u pending=%u before=%04x after=%04x partial=%04x "
+		      "prepare_ns=%llu post_ns=%llu prepare_cnt=%llu post_cnt=%llu "
+		      "before_enabled=%u before_left_s=%u after_enabled=%u after_left_s=%u\n",
+		      wdk.cycle, wdk.suspending, wdk.before, wdk.after, wdk.partial,
+		      wdk.suspend_ns, wdk.resume_ns, wdk.suspend_cnt, wdk.resume_cnt,
+		      wdk.before_enabled, wdk.before_left,
+		      wdk.after_enabled, wdk.after_left);
+	spin_unlock_bh(&wdk_lock);
+	return n;
+}
+
+static struct kobj_attribute sleep_attr = __ATTR_RO(sleep);
+
 static void __init wdk_publish_status(void)
 {
 	struct kobject *dir = kobject_create_and_add("mt6877_wdk", kernel_kobj);
@@ -441,6 +542,8 @@ static void __init wdk_publish_status(void)
 	}
 	if (sysfs_create_file(dir, &toprgu_attr.attr))
 		pr_warn("wdk: TOPRGU readout unavailable\n");
+	if (sysfs_create_file(dir, &sleep_attr.attr))
+		pr_warn("wdk: sleep trace unavailable\n");
 }
 #else
 static inline void wdk_publish_status(void) {}

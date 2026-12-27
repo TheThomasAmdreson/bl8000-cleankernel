@@ -10,6 +10,7 @@
 #define __MTK_EINT_H
 
 #include <linux/irqdomain.h>
+#include <linux/spinlock.h>
 
 struct mtk_eint_regs {
 	unsigned int	stat;
@@ -56,6 +57,8 @@ struct mtk_eint {
 	int irq;
 
 	int *dual_edge;
+	/* irq_desc locks serialize one line, not the other bits in its bank. */
+	raw_spinlock_t mask_lock;
 	u32 *wake_mask;
 	u32 *cur_mask;
 

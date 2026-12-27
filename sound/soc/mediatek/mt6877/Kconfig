@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config SND_SOC_MT6877
+	bool "MediaTek MT6877 AFE (BL8000)"
+	depends on SND_SOC=y && ARM64 && OF && PM && MACH_MT6877 && PINCTRL_MT6877
+	depends on COMMON_CLK_MT6877 && COMMON_CLK_MT6877_AUDIOSYS
+	select REGMAP_MMIO
+	select MFD_SYSCON
+	help
+	  MT6877 front-end PCM, MTKAIF, I2S0/3 and internal PCM2.
+	  This driver does not instantiate a sound card or load firmware.
+	  Machine and codec drivers are selected separately.
+
+config SND_SOC_MT6877_MT6359
+	bool "BL8000 MT6877 + MT6359P sound card"
+	depends on SND_SOC_MT6877 && SND_SOC_MT6359
+	help
+	  Bind the factory AFE and codec nodes and calibrate MTKAIF
+	  protocol 2 before exposing the verified ALSA routes.

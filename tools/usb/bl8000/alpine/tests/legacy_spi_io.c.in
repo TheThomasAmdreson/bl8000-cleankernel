@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <string.h>
+typedef uint32_t u32;
+typedef int irqreturn_t;
+typedef int atomic_t;
+#define IRQ_HANDLED 1
+#define __iomem
+#define BIT(n) (1U<<(n))
+#define min(a,b) ((a)<(b)?(a):(b))
+#define min_t(t,a,b) min((t)(a),(t)(b))
+#define DIV_ROUND_UP(a,b) (((a)+(b)-1)/(b))
+#define upper_32_bits(v) ((u32)((v)>>32))
+struct spi_master;
+struct clk {unsigned rate;};
+struct spi_device {struct spi_master *master;};
+struct scatterlist {uint64_t addr;u32 len;struct scatterlist *next;};
+struct sg_table {struct scatterlist *sgl;};
+struct spi_transfer {
+    u32 len,speed_hz;
+    const void *tx_buf;
+    void *rx_buf;
+    struct sg_table tx_sg,rx_sg;
+    uint64_t tx_dma,rx_dma;
+};
+struct spi_message {struct spi_device *spi;};
+struct spi_master {
+    struct mtk_spi *mdata;
+    struct spi_message *cur_msg;
+    bool (*can_dma)(struct spi_master*,struct spi_device*,struct spi_transfer*);
+};
+#define clk_get_rate(c) ((c)->rate)
+#define sg_dma_len(s) ((s)->len)
+#define sg_dma_address(s) ((s)->addr)
+#define sg_next(s) ((s)->next)
+#define spi_master_get_devdata(m) ((m)->mdata)
+#define atomic_set_release(p,v) (*(p)=(v))
+#define atomic_read_acquire(p) (*(p))
+#define atomic_read(p) (*(p))
+static int atomic_xchg(int *p,int n){int old=*p;*p=n;return old;}
+static u32 regs[32],fifo[8],sent[8];
+static int masked=1, signals, accesses;
+static unsigned words,consumed,rxwords;
+static bool clocked;
+static void check_irq(int i){assert(i==236);}
+static void enable_irq(int i){check_irq(i);assert(masked==1);masked=0;}
+static void disable_irq_nosync(int i){check_irq(i);assert(!masked);masked=1;}
+static void disable_irq(int i){disable_irq_nosync(i);}
+static void synchronize_irq(int i){check_irq(i);assert(masked);}
+static void spi_finalize_current_transfer(struct spi_master *m);
+static u32 readl(void *p);
+static void writel(u32 n,void *p);
+static void iowrite32_rep(void *p,const void *data,unsigned n){
+    for(unsigned i=0;i<n;i++){
+        u32 v;memcpy(&v,(const uint8_t *)data+4*i,4);writel(v,p);
+    }
+}
+static void ioread32_rep(void *p,void *data,unsigned n){
+    for(unsigned i=0;i<n;i++){
+        u32 v=readl(p);memcpy((uint8_t *)data+4*i,&v,4);
+    }
+}
+
+/* DRIVER */
+
+static void spi_finalize_current_transfer(struct spi_master *m){
+    assert(masked && !m->mdata->irq_armed);
+    assert(!m->mdata->cur_transfer&&!m->mdata->tx_sgl&&!m->mdata->rx_sgl);
+    signals++;
+}
+static u32 readl(void *p){
+    assert(clocked);
+    accesses++;
+    unsigned n=(u32 *)p-regs;
+    assert(n<32);
+    if(n==SPI_RX_DATA_REG/4){assert(consumed<rxwords);return fifo[consumed++];}
+    u32 v=regs[n];
+    if(n==SPI_STATUS0_REG/4)regs[n]=0;
+    return v;
+}
+static void writel(u32 n,void *p){
+    assert(clocked);
+    accesses++;
+    unsigned k=(u32 *)p-regs;
+    assert(k<32);
+    if(k==SPI_TX_DATA_REG/4){
+        assert(words<8);
+        sent[words]=n;fifo[words++]=n;
+    }else{
+        regs[k]=n;
+    }
+}
+static struct clk ck={.rate=156000000};
+static struct mtk_spi host={.base=regs,.irq=236,.dev_comp=&mt6765_compat,.spi_clk=&ck};
+static struct spi_master master={.mdata=&host,.can_dma=mtk_spi_can_dma};
+static struct spi_device spi={.master=&master};
+static struct spi_message message={.spi=&spi};
+static u32 tx[72],rx[72];
+static void fire(unsigned status){
+    regs[SPI_STATUS0_REG/4]=status;
+    assert(mtk_spi_interrupt(236,&master)==IRQ_HANDLED);
+}
+static void one(unsigned len,bool aligned,bool timeout,bool tx_only)
+{
+    struct scatterlist a={.addr=0xa00001000ULL,.len=len},b={.addr=0x500002000ULL,.len=len};
+    struct spi_transfer x={.len=len,.speed_hz=10000000,.tx_buf=(char *)tx+!aligned,
+                          .rx_buf=tx_only?NULL:(char *)rx+!aligned,
+                          .tx_sg={&a},.rx_sg={&b}};
+    int old=signals;
+    unsigned seen=0;
+    clocked=true;
+    master.cur_msg=&message;
+    memset(regs,0,sizeof(regs));
+    memset(rx,0,sizeof(rx));
+    words=consumed=rxwords=0;
+    regs[SPI_CMD_REG/4]=SPI_CMD_FINISH_IE|SPI_CMD_PAUSE_IE;
+    mtk_spi_set_cs(&spi,false);
+    assert(mtk_spi_transfer_one(&master,&spi,&x)==1);
+    assert(!masked&&host.irq_armed&&host.cur_transfer==&x);
+    fire(0);
+    assert(!masked&&host.cur_transfer==&x&&signals==old);
+    if(timeout){
+        mtk_spi_set_cs(&spi,true);
+        mt6765_handle_err(&master,&message);
+        assert(!host.cur_transfer && !host.tx_sgl && !host.rx_sgl);
+        assert(masked&&!host.irq_armed&&signals==old);
+    }else if(aligned&&len>32){
+        assert(!words&&regs[0x2c/4]==10&&regs[SPI_TX_SRC_REG/4]==0x1000);
+        if(!tx_only)assert(regs[0x30/4]==5&&regs[SPI_RX_DST_REG/4]==0x2000);
+        fire(MTK_SPI_PAUSE_INT_STATUS);
+        assert(signals==old+1);
+        mtk_spi_set_cs(&spi,true);
+    }else{
+        while(!masked){
+            unsigned chunk=min(32U,len-seen);
+            assert(words==(chunk+3)/4&&words<=8);
+            assert(!memcmp(sent,(const uint8_t *)x.tx_buf+seen,chunk));
+            rxwords=words;seen+=chunk;
+            /* The IRQ drains this packet then fills the following one. */
+            if(seen<len){
+                assert(!tx_only);
+                words=0;
+                fire(MTK_SPI_PAUSE_INT_STATUS);
+                consumed=0;
+            }else{
+                fire(MTK_SPI_FINISH_INT_STATUS);
+                assert(masked);
+            }
+        }
+        assert(signals==old+1&&seen==len);
+        if(!tx_only)assert(!memcmp(x.tx_buf,x.rx_buf,len));
+        mtk_spi_set_cs(&spi,true);
+    }
+    assert(!(regs[SPI_CMD_REG/4]&(SPI_CMD_TX_DMA|SPI_CMD_RX_DMA|SPI_CMD_PAUSE_EN)));
+    assert(masked&&!host.cur_transfer&&!host.irq_armed);
+    clocked=false;master.cur_msg=NULL;
+    int prev=accesses;
+    fire(MTK_SPI_FINISH_INT_STATUS);
+    assert(accesses==prev&&signals==old+!timeout);
+}
+int main(void)
+{
+    for(unsigned i=0;i<sizeof(tx);i++)((uint8_t *)tx)[i]=(uint8_t)(i*5+9);
+    for(unsigned i=1;i<=32;i++)one(i,true,false,false);
+    for(unsigned i=0;i<50;i++){
+        one(5,true,false,true);
+        one(46,true,false,false);
+        one(257,true,false,false);
+        one(261,true,false,true);
+        one(261,true,true,true);
+        one(46,true,true,false);
+        one(5,true,true,false);
+        one(46,false,false,false);
+    }
+    assert(masked&&signals==32+50*5);
+    puts("BL8000 MT6765 SPI: short FIFO, split FIFO, full-duplex DMA, timeout, late IRQ and rearm passed.");
+    return 0;
+}

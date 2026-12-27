@@ -18,6 +18,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/usb/bl8000-host.h>
 
 #include "xhci.h"
 #include "xhci-mtk.h"
@@ -355,6 +356,9 @@ static int xhci_mtk_ldos_enable(struct xhci_hcd_mtk *mtk)
 {
 	int ret;
 
+	if (mtk->parent_power)
+		return 0;
+
 	ret = regulator_enable(mtk->vbus);
 	if (ret) {
 		dev_err(mtk->dev, "failed to enable vbus\n");
@@ -372,6 +376,8 @@ static int xhci_mtk_ldos_enable(struct xhci_hcd_mtk *mtk)
 
 static void xhci_mtk_ldos_disable(struct xhci_hcd_mtk *mtk)
 {
+	if (mtk->parent_power)
+		return;
 	regulator_disable(mtk->vbus);
 	regulator_disable(mtk->vusb33);
 }
@@ -452,16 +458,29 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	mtk->dev = dev;
-	mtk->vbus = devm_regulator_get(dev, "vbus");
-	if (IS_ERR(mtk->vbus)) {
-		dev_err(dev, "fail to get vbus\n");
-		return PTR_ERR(mtk->vbus);
+#ifdef CONFIG_BL8000_PORT_LAB
+	/* Image +97780/+977bc asks the regulator core for both handles.
+	 * Neither property exists on the verified MT6877 xHCI child.
+	 * Only an authorized synchronous parent probe can own this port.
+	 * Do not introduce a second VBUS owner or a dummy regulator pair.
+	 */
+	if (of_machine_is_compatible("mediatek,MT6877")) {
+		if (!bl8000_xhci_owned(dev))
+			return -ENODEV;
+		mtk->parent_power = true;
 	}
-
-	mtk->vusb33 = devm_regulator_get(dev, "vusb33");
-	if (IS_ERR(mtk->vusb33)) {
-		dev_err(dev, "fail to get vusb33\n");
-		return PTR_ERR(mtk->vusb33);
+#endif
+	if (!mtk->parent_power) {
+		mtk->vbus = devm_regulator_get(dev, "vbus");
+		if (IS_ERR(mtk->vbus)) {
+			dev_err(dev, "fail to get vbus\n");
+			return PTR_ERR(mtk->vbus);
+		}
+		mtk->vusb33 = devm_regulator_get(dev, "vusb33");
+		if (IS_ERR(mtk->vusb33)) {
+			dev_err(dev, "fail to get vusb33\n");
+			return PTR_ERR(mtk->vusb33);
+		}
 	}
 
 	ret = xhci_mtk_clks_get(mtk);
@@ -481,7 +500,12 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 	}
 
 	pm_runtime_enable(dev);
-	pm_runtime_get_sync(dev);
+	ret = pm_runtime_get_sync(dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(dev);
+		pm_runtime_disable(dev);
+		return ret;
+	}
 	device_enable_async_suspend(dev);
 
 	ret = xhci_mtk_ldos_enable(mtk);
@@ -555,6 +579,15 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 	if (!xhci->shared_hcd) {
 		ret = -ENOMEM;
 		goto disable_device_wakeup;
+	}
+
+	/* One physical connector and one 500 mA boost limit. Otherwise
+	 * hub_configure() gives a SuperSpeed root port a 900 mA budget.
+	 * Both root hubs must publish the same ceiling before enumeration.
+	 */
+	if (mtk->parent_power) {
+		hcd->power_budget = 500;
+		xhci->shared_hcd->power_budget = 500;
 	}
 
 	ret = usb_add_hcd(hcd, irq, IRQF_SHARED);

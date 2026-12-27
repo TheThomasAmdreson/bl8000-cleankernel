@@ -7,6 +7,9 @@
 #include <linux/slab.h>
 #include <linux/soc/mediatek/mt6877-emi.h>
 
+#ifdef CONFIG_BL8000_MD_SCP
+#include <linux/soc/mediatek/mt6877-md.h>
+#endif
 #include "scp.h"
 
 #define SCP_READY_TIMEOUT	(3 * HZ)
@@ -35,6 +38,11 @@ int mt6877_scp_mem(unsigned int id, phys_addr_t *pa, void __iomem **va,
 		return -ENODEV;
 	if (id >= SCP_BLOCKS || !pa || !va || !size)
 		return -EINVAL;
+#ifdef CONFIG_BL8000_NANOHUB
+	/* Block 2 is exclusively owned by the NanoHub FIFO in this build. */
+	if (id == SCP_SENSOR_BLOCK)
+		return -EBUSY;
+#endif
 	block = &scp->blocks[id];
 	if (!block->size)
 		return -ENOENT;
@@ -54,8 +62,103 @@ int mt6877_scp_unregister_notifier(struct notifier_block *nb)
 	return atomic_notifier_chain_unregister(&scp_notifiers, nb);
 }
 
+#ifdef CONFIG_BL8000_MD_SCP
+/* Image +8d9314 and +8d96a4. Both pins are native, not NanoHub
+ * messages. Reject other layouts without affecting the rest of SCP.
+ */
+static bool scp_md_transport(struct mt6877_scp *scp)
+{
+	struct scp_pin *tx = &scp->tx[SCP_MD_OUT];
+	struct scp_pin *rx = &scp->rx[SCP_MD_IN];
+
+	return tx->id == SCP_MD_OUT && tx->box == 1 && tx->bit == 0 &&
+	       tx->words == 2 && !tx->ack &&
+	       rx->id == SCP_MD_IN && rx->box == 1 && rx->bit == 9 &&
+	       rx->words == 2 && !rx->ack && scp->mbox[1].rx[9] == rx;
+}
+
+u32 mt6877_scp_md_epoch(void)
+{
+	struct mt6877_scp *scp = smp_load_acquire(&controller);
+	unsigned long flags;
+	u32 epoch;
+
+	if (!scp || !scp_md_transport(scp))
+		return 0;
+	spin_lock_irqsave(&scp->state_lock, flags);
+	epoch = scp->state == SCP_ONLINE ? scp->md_epoch : 0;
+	spin_unlock_irqrestore(&scp->state_lock, flags);
+	return epoch;
+}
+
+void scp_md_rx(struct mt6877_scp *scp, const u32 data[2])
+{
+	struct mt6877_scp_md_event ev;
+	unsigned long flags;
+
+	/* Only CCCI_OP_SCP_STATE from MD_SYS1. The 16-bit ID and
+	 * 16-bit opcode occupy a single little-endian mailbox word.
+	 */
+	if (scp != smp_load_acquire(&controller) || !scp_md_transport(scp) ||
+	    data[0] ||
+	    (data[1] != 1 && data[1] != 2))
+		return;
+	spin_lock_irqsave(&scp->state_lock, flags);
+	ev.epoch = scp->state == SCP_ONLINE ? scp->md_epoch : 0;
+	ev.submission = scp->md_submission;
+	spin_unlock_irqrestore(&scp->state_lock, flags);
+	if (!ev.epoch)
+		return;
+	ev.state = data[1];
+	atomic_notifier_call_chain(&scp_notifiers, MT6877_SCP_CCCI, &ev);
+}
+
+static int scp_md_tx(u32 epoch, u32 operation, u32 data, u32 *submission)
+{
+	struct mt6877_scp *scp = smp_load_acquire(&controller);
+	const u32 msg[] = { operation << 16, data };
+	int ret;
+
+	if (!scp || !epoch || mt6877_scp_md_epoch() != epoch)
+		return -ESTALE;
+	ret = bl8000_md_start_permit(0);
+	if (ret)
+		return ret;
+	mutex_lock(&scp->tx_lock);
+	ret = scp_md_send_locked(scp, epoch, msg);
+	if (!ret && submission)
+		*submission = scp->md_submission;
+	mutex_unlock(&scp->tx_lock);
+	return ret;
+}
+
+int mt6877_scp_md_state(u32 epoch, unsigned int state)
+{
+	/* +8d9b04..+8d9b18 and +8d9da0 use MD_STATE_FOR_USER. */
+	if (state != 2 && state != 3)
+		return -EINVAL;
+	return scp_md_tx(epoch, 1, state, NULL);
+}
+
+int mt6877_scp_md_init(u32 epoch, phys_addr_t address, u32 *submission)
+{
+	int ret;
+
+	if (!submission || !address || !IS_ALIGNED(address, sizeof(u32)) ||
+	    address > U32_MAX - (SZ_32K - 1))
+		return -ERANGE;
+	ret = bl8000_md_smem_permit(16, address, SZ_32K);
+	return ret ?: scp_md_tx(epoch, 2, lower_32_bits(address), submission);
+}
+#endif
+
 void scp_legacy_rx(struct mt6877_scp *scp, struct mt6877_scp_message *msg)
 {
+#ifdef CONFIG_BL8000_NANOHUB
+	/* INIT_DONE can precede completion of AP clock synchronization. */
+	if (!msg->channel && (msg->id == 1 || msg->id == 3))
+		scp_sensors_receive(scp, msg);
+#endif
 	if (READ_ONCE(scp->state) == SCP_ONLINE)
 		atomic_notifier_call_chain(&scp_notifiers, MT6877_SCP_LEGACY, msg);
 }
@@ -70,6 +173,11 @@ int mt6877_scp_send_legacy(unsigned int channel, unsigned int id,
 		return -ENODEV;
 	if (channel > 1 || id < 1 || id > 4 || !payload)
 		return -EINVAL;
+	/* The BL8000 client owns legacy channel zero. In particular the
+	 * ID 2 receipt is unsequenced, so a second writer is unsafe.
+	 */
+	if (IS_ENABLED(CONFIG_BL8000_NANOHUB) && !channel)
+		return -EBUSY;
 	if (size > sizeof(msg) - 2 * sizeof(u32))
 		return -EMSGSIZE;
 	msg[0] = id;
@@ -116,6 +224,9 @@ static void scp_start(struct mt6877_scp *scp)
 	void __iomem *core = scp->core[0];
 	unsigned long flags;
 
+#ifdef CONFIG_BL8000_NANOHUB
+	scp_sensors_restart(scp);
+#endif
 	spin_lock_irqsave(&scp->state_lock, flags);
 	scp->logger_requested = false;
 	scp->log_attempts = 0;
@@ -365,6 +476,9 @@ static void scp_ready_work(struct work_struct *work)
 		return;
 	}
 	scp->state = SCP_ONLINE;
+#ifdef CONFIG_BL8000_MD_SCP
+	scp->md_epoch = scp->md_epoch + 1 ?: 1;
+#endif
 	if (scp->logger_requested)
 		queue_delayed_work(scp->wq, &scp->log_work, 0);
 	spin_unlock_irqrestore(&scp->state_lock, flags);

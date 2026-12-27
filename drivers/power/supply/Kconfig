@@ -14,6 +14,24 @@ config POWER_SUPPLY_DEBUG
 	  Say Y here to enable debugging messages for power supply class
 	  and drivers.
 
+config BL8000_SC8541_STATUS
+	bool "Blackview BL8000 SC8541 manual status"
+	depends on I2C_MTK && SYSFS
+	help
+	  Read the chip identity and two factory charge pump status bits
+	  from the already enumerated BL8000 I2C6 client. No automatic
+	  requests, current limits, interrupt setup or charger writes.
+
+config MT6359P_BL8000_BATTERY
+	bool "Blackview BL8000 on-demand MT6359P battery measurements"
+	depends on MT635X_AUXADC && SYSFS
+	help
+	  Sample BATADC, the fuel-gauge current latch and the battery NTC
+	  on explicit request. Expose a short-lived read-only battery
+	  supply snapshot. No charging policy, polling or state of charge.
+	  The optional diagnostic leaves the main PMIC IIO driver active
+	  even when the board profile fails validation.
+
 config MFD_MT6360_PMU
 	bool "MediaTek MT6360 PMU interrupt controller for MT6877"
 	depends on MACH_MT6877 && I2C=y && OF_GPIO && IRQ_DOMAIN
@@ -36,6 +54,39 @@ config MTK_EXTERNAL_CHARGER_TYPE_DETECT
 	help
 	  Connect Type-C status to the MT6360 BC1.2 detector and expose
 	  the charger, ac and usb supplies of the Blackview BL8000.
+
+config BL8000_GAUGE_SOC
+	bool "BL8000 checked fuel-gauge state of charge"
+	depends on MT6359P_BL8000_BATTERY
+	default y
+	help
+	  Reconstruct BL8000 battery profile information from the board
+	  tables and the fuel gauge. The power controller accepts only
+	  a fresh result with a validated reference. An unavailable state
+	  of charge must not be guessed from terminal voltage or the last
+	  value kept by the bootloader.
+
+config BL8000_POWER
+	bool "BL8000 cached power state and on-demand assessment"
+	depends on MTK_EXTERNAL_CHARGER_TYPE_DETECT && MT6359P_BL8000_BATTERY
+	depends on BL8000_SC8541_STATUS && SYSFS
+	default y
+	help
+	  Record the observed BC1.2 generation and allow an explicit assessment
+	  of the input and battery. Reading state never starts a conversion.
+	  Use this for local diagnosis when swapping between a data port
+	  and a power adapter without changing the current or voltage.
+	  This option alone does not write boost or charge settings.
+
+config BL8000_POWER_LAB
+	bool "BL8000 experimental managed power sessions"
+	depends on BL8000_POWER
+	help
+	  Enable the internal TCPC session interface and short, explicitly
+	  requested, supervised bench trials. There is no automatic increase
+	  in power and no user-programmable voltage or current. A hardware
+	  trial requires independent verification on the actual board.
+	  If unsure, say N.
 
 config PDA_POWER
 	tristate "Generic PDA/phone power driver"

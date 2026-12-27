@@ -132,6 +132,7 @@ static int ufshcd_populate_vreg(struct device *dev, const char *name,
 	char prop_name[MAX_PROP_SIZE];
 	struct ufs_vreg *vreg = NULL;
 	struct device_node *np = dev->of_node;
+	struct device_node *provider;
 
 	if (!np) {
 		dev_err(dev, "%s: non DT initialization\n", __func__);
@@ -139,11 +140,25 @@ static int ufshcd_populate_vreg(struct device *dev, const char *name,
 	}
 
 	snprintf(prop_name, MAX_PROP_SIZE, "%s-supply", name);
-	if (!of_parse_phandle(np, prop_name, 0)) {
+	provider = of_parse_phandle(np, prop_name, 0);
+	if (!provider) {
+		if (of_machine_is_compatible("mediatek,MT6877") &&
+		    of_device_is_compatible(np, "mediatek,mt8183-ufshci")) {
+			/* The BL8000 describes only a fixed VCC. Never invent
+			 * a supply from a PMIC rail name. A malformed phandle
+			 * is distinct from an absent optional property.
+			 */
+			if (of_find_property(np, prop_name, NULL))
+				return -EINVAL;
+			if (strcmp(name, "vcc") &&
+			    of_property_read_bool(np, "vcc-fixed-regulator"))
+				goto out;
+		}
 		dev_info(dev, "%s: Unable to find %s regulator, assuming enabled\n",
 				__func__, prop_name);
 		goto out;
 	}
+	of_node_put(provider);
 
 	vreg = devm_kzalloc(dev, sizeof(*vreg), GFP_KERNEL);
 	if (!vreg)

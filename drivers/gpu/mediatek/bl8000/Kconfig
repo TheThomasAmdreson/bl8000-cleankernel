@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0
+config BL8000_GPU_POWER
+	bool "BL8000 MT6877 GPU power and bounded DVFS"
+	depends on MACH_MT6877 && ARM64 && OF && HAS_IOMEM && PM_SLEEP
+	depends on COMMON_CLK_MT6877_MFGCFG && REGULATOR_MT6359P
+	depends on MTK_DEVINFO && MTK_MT6877_CPU_COOLING
+	depends on !MTK_GPU_SUPPORT && !MTK_FREQ_HOPPING
+	help
+	  Provide explicit, root-only power sessions for this board. A
+	  valid cooling owner, matching silicon and all providers are
+	  required before a start. No automatic power-up at probe.
+
+config BL8000_GPU_JM
+	bool "BL8000 Mali-G68 Job Manager (r32p1, UK 11.38)"
+	depends on BL8000_GPU_POWER && MMU && !DEBUG_FS
+	depends on FW_LOADER=y && CRYPTO_SHA256=y && ARM64_4K_PAGES
+	depends on !MALI_MIDGARD && !MTK_IOMMU_V2 && !MTK_GPU_DEBUG
+	depends on !MTK_GPU_DEBUG_DFD && !MALI_DEBUG && !MALI_CSF_SUPPORT
+	select SYNC_FILE
+	help
+	  Register the hardware JM component synchronously on a permitted
+	  session only. This is the kbase ABI for a compatible userspace
+	  driver, not a DRM render node. It supplies neither a GLES/Vulkan
+	  library nor Android services. The default render client is root.

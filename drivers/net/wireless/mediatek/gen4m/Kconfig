@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config MTK_BL8000_WLAN
+	bool "Blackview BL8000 Gen4m SOC5_0 AXI station"
+	depends on ARCH_MEDIATEK && MACH_MT6877 && ARM64 && MTK_BL8000_WMT
+	depends on CFG80211=y && CFG80211_REQUIRE_SIGNED_REGDB && CFG80211_USE_KERNEL_REGDB_KEYS
+	depends on !CFG80211_WEXT && !NL80211_TESTMODE && INET && IPV6=y
+	depends on HAVE_GENERIC_DMA_COHERENT && OF_RESERVED_MEM && MFD_SYSCON
+	depends on CRYPTO_SHA256=y && FW_LOADER=y
+	help
+	  Drive the single verified station using MT6877 CONNSYS and the
+	  integrated AXI interface. Explicit start, manufacturer firmware
+	  and local calibration are required. Uses cfg80211 and nl80211.

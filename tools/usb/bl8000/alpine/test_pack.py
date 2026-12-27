@@ -4,6 +4,8 @@ the optional offline archive checks. No target code is executed.
 """
 
 import base64
+import csv
+from dataclasses import replace
 import gzip
 import hashlib
 import os
@@ -36,15 +38,54 @@ KEY = b"ssh-ed25519 " + base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + by
 
 class Checks(unittest.TestCase):
     def test_display_profile(self):
-        config = "".join(f"CONFIG_{n}=y\n" for n in check_image.REQUIRED).encode()
+        config = "".join(f"CONFIG_{n}=y\n" for n in (*check_image.REQUIRED, *check_image.SPI_TOUCH)).encode()
+        config += b"CONFIG_MTK_MD1_SUPPORT=25\n"
+        config += f'CONFIG_LOCALVERSION="-bl8000-{check_image.RELEASE}"\n'.encode()
         check_image.check_profile(config)
+        for invalid in (b"", b"CONFIG_MTK_MD1_SUPPORT=14\n",
+                        b"CONFIG_MTK_MD1_SUPPORT=25\nCONFIG_MTK_MD1_SUPPORT=25\n"):
+            with self.assertRaisesRegex(ValueError, "MD1"):
+                check_image.check_profile(config.replace(b"CONFIG_MTK_MD1_SUPPORT=25\n", invalid))
+        stem = f'-bl8000-{check_image.RELEASE}'.encode()
+        lab = config.replace(stem + b'"', stem + b'-lab"')
+        lab += ''.join(f'CONFIG_{n}=y\n' for n in check_image.POWER_LAB).encode()
+        check_image.check_profile(lab, power_lab=True)
+        for n in check_image.POWER_LAB:
+            for mixed in (lab.replace(f'CONFIG_{n}=y'.encode(), b''),
+                          lab.replace(f'CONFIG_{n}=y'.encode(), f'CONFIG_{n}=m'.encode()),
+                          lab + f'CONFIG_{n}=y\n'.encode()):
+                with self.assertRaisesRegex(ValueError, n):
+                    check_image.check_profile(mixed, power_lab=True)
+            with self.assertRaisesRegex(ValueError, n):
+                check_image.check_profile(config + f'CONFIG_{n}=y\n'.encode())
+        with self.assertRaises(ValueError):
+            check_image.check_profile(lab)
+        with self.assertRaises(ValueError):
+            check_image.check_profile(lab, True, True)
+        with self.assertRaises(ValueError):
+            check_image.check_profile(lab + b'CONFIG_USB_STORAGE=y\n', power_lab=True)
+        with self.assertRaisesRegex(ValueError, "built-in Ilitek"):
+            check_image.check_profile(config + b'CONFIG_EXTRA_FIRMWARE="bl8000-ili.bin"\n')
+        with self.assertRaisesRegex(ValueError, "built-in Mali"):
+            check_image.check_profile(config + b'CONFIG_EXTRA_FIRMWARE="valhall-1691526.wa"\n')
+        for n in ("DEBUG_FS", "MALI_MIDGARD", "MALI_CSF_SUPPORT", "NL80211_TESTMODE", "BT"):
+            with self.assertRaisesRegex(ValueError, n):
+                check_image.check_profile(config + f"CONFIG_{n}=y\n".encode())
+        with self.assertRaisesRegex(ValueError, "payload path"):
+            check_image.check_touch_node({"lib/firmware/updates/bl8000-ili.bin": None}, False)
         for n in ("BL8000_DSI_BLANK", "DRM_BL8000_LK", "VT_CONSOLE", "FB_BL8000_LK",
                   "FRAMEBUFFER_CONSOLE", "BACKLIGHT_BL8000", "FONT_SUN12x22",
                   "USB_CONFIGFS_ACM", "USB_CONFIGFS_NCM", "MEDIATEK_WATCHDOG",
-                  "MTK_PMQOS", "MT6877_HELIO_DVFSRC", "MEDIATEK_DRAMC"):
+                  "MTK_PMQOS", "MT6877_HELIO_DVFSRC", "MEDIATEK_DRAMC", "CPU_IDLE",
+                  "MTK_LPM_MT6877", "MTK_LVTS_MT6877", "MT6360_PMU_CHARGER_TYPE_DETECT",
+                  "BL8000_SC8541_STATUS", *check_image.SPI_TOUCH, "CRC32", "BL8000_POWER",
+                  "BL8000_GAUGE_SOC", "TCPC_MT6360", "USB_MTU3_DUAL_ROLE", "EXTCON_MTK_USB",
+                  "MT6359P_BL8000_BATTERY", "BL8000_NANOHUB"):
             with self.subTest(required=n), self.assertRaisesRegex(ValueError, n):
                 check_image.check_profile(config.replace(f"CONFIG_{n}=y".encode(), b""))
-        for n in ("DRM_MEDIATEK", "DRM_FBDEV_EMULATION", "FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER"):
+        for n in ("DRM_MEDIATEK", "DRM_FBDEV_EMULATION", "FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER",
+                  "BLK_DEV_SD", "DEVTMPFS", "BLK_DEV_BSG", "BLK_DEV_BSGLIB", "CHR_DEV_SG",
+                  "USB_XHCI_HCD", "TOUCHSCREEN_BL8000_ILI", "SPI_SPIDEV"):
             with self.subTest(excluded=n), self.assertRaisesRegex(ValueError, n):
                 check_image.check_profile(config + f"CONFIG_{n}=y\n".encode())
 
@@ -76,6 +117,19 @@ class Checks(unittest.TestCase):
                     KEY.replace(b"ssh-ed25519", b"ssh-rsa")):
             with self.assertRaises(ValueError):
                 pack.public_key(bad)
+
+    def test_handoff_key(self):
+        name = "etc/bl8000/authorized_keys"
+        pub = pack.Node(1, 0o100644, data=KEY + b"\n")
+        other = b"ssh-ed25519 " + base64.b64encode(
+            b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + bytes(reversed(range(32))))
+        self.assertEqual(check_image.verify_enrollment({}, b""), "enroll via ACM")
+        self.assertEqual(check_image.verify_enrollment({name: pub}, KEY + b" pc"), "one public key")
+        for nodes, key in (({}, KEY), ({name: pub}, b""), ({name: pub}, other),
+                           ({name: replace(pub, mode=0o100666)}, KEY),
+                           ({name: replace(pub, uid=2200)}, KEY)):
+            with self.assertRaises(ValueError):
+                check_image.verify_enrollment(nodes, key)
 
     def test_newc(self):
         root = pack.Node(1, stat.S_IFDIR | 0o755, links=2)
@@ -110,12 +164,82 @@ class Checks(unittest.TestCase):
 @unittest.skipUnless(os.getenv("BL8000_BASE") and os.getenv("BL8000_APKS"),
                      "provide BL8000_BASE and BL8000_APKS for offline integration")
 class PinnedArchive(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("BL8000_VENDOR_IMG") or os.getenv("BL8000_FACTORY_IMAGE"),
+                         "requires original local BL8000 materials")
+    def test_selected_station_and_gpu_inputs(self):
+        base = Path(os.environ["BL8000_BASE"])
+        apks = Path(os.environ["BL8000_APKS"])
+        vendor = os.environ.get("BL8000_VENDOR_IMG") or None
+        factory = os.environ.get("BL8000_FACTORY_IMAGE") or None
+        if vendor:
+            vendor = Path(vendor).resolve(strict=True)
+        if factory:
+            factory = Path(factory).resolve(strict=True)
+        fixture = bytes(56) + b"ARM\x64" + bytes(4)
+        boot = pack.assemble(base, fixture, example_elf(), apks, vendor_img=vendor,
+                             factory_image=factory)
+        nodes = pack.parse_newc(pack.gunzip(pack.split_boot(boot)[2]))
+        pack.station_packages.verify(nodes, bool(vendor))
+        pack.stock_material.verify(nodes, vendor)
+        pack.gpu_material.verify(nodes, factory)
+        if vendor:
+            # Independent inventory from both original filesystem images.
+            # Include the four exact partitions consumed by CONNINFRA,
+            # not just the hash of the output archive as a whole.
+            maps = {755126272: "firmware-map.tsv", 755245056: "firmware-map-eea.tsv"}
+            doc = Path(__file__).resolve().parents[4] / "Documentation/bl8000/wifi"
+            count = 0
+            files = set()
+            with (doc / maps[vendor.stat().st_size]).open(encoding="ascii") as src:
+                for row in csv.DictReader(src, delimiter="\t"):
+                    name = row["filename"]
+                    if row["purpose"] == "reference-only":
+                        self.assertNotIn(pack.stock_material.DIRECTORY + "/" + name, nodes)
+                        continue
+                    data = nodes[pack.stock_material.DIRECTORY + "/" + name].data
+                    start, size = int(row["source_offset"], 0), int(row["bytes"])
+                    if row["purpose"] == "file":
+                        files.add(name)
+                        self.assertEqual((start, size), (0, len(data)))
+                    if row["purpose"] in ("emi", "emi-date"):
+                        count += 1
+                    self.assertLessEqual(start + size, len(data))
+                    self.assertEqual(hashlib.sha256(data[start:start + size]).hexdigest(),
+                                     row["sha256"])
+            self.assertEqual(files, set(pack.stock_material.WIFI))
+            self.assertEqual(count, 4)
+            with self.assertRaises(ValueError):
+                pack.station_packages.verify(nodes, False)
+            for name in (*pack.station_packages.FILES, pack.station_packages.HOOK):
+                bad = nodes.copy()
+                bad.pop(name)
+                with self.assertRaises(ValueError):
+                    pack.station_packages.verify(bad, True)
+        if factory:
+            with self.assertRaises(ValueError):
+                pack.gpu_material.verify(nodes, None)
+            bad = nodes.copy()
+            bad[pack.gpu_material.PATH] = replace(nodes[pack.gpu_material.PATH], data=b"bad")
+            with self.assertRaises(ValueError):
+                pack.gpu_material.verify(bad, factory)
+
     def test_control_only_changes_linux_arguments(self):
         base = Path(os.environ["BL8000_BASE"])
         apks = Path(os.environ["BL8000_APKS"])
         fixture = bytes(56) + b"ARM\x64" + bytes(4)
         regular = pack.split_boot(pack.assemble(base, fixture, example_elf(), apks))
         keep = pack.split_boot(pack.assemble(base, fixture, example_elf(), apks, keep_overlay=True))
+        usb2 = pack.split_boot(pack.assemble(base, fixture, example_elf(), apks, usb2_only=True))
+        self.assertEqual(regular[1:], usb2[1:])
+        check_image.check_cmdline(usb2[0], False, True)
+        with self.assertRaisesRegex(ValueError, "LK parameters"):
+            check_image.check_cmdline(usb2[0], False)
+        manual = pack.split_boot(pack.assemble(base, fixture, example_elf(), apks, manual_iram=True))
+        manual_nodes = pack.parse_newc(pack.gunzip(manual[2]))
+        self.assertNotIn(pack.TOUCH_PATH, manual_nodes)
+        check_image.check_touch_node(manual_nodes, True)
+        with self.assertRaisesRegex(ValueError, "Ilitek payload"):
+            check_image.check_touch_node(manual_nodes, False)
         self.assertEqual(regular[1:], keep[1:])
         self.assertEqual(regular[0][:64], keep[0][:64])
         self.assertEqual(regular[0][576:], keep[0][576:])
@@ -149,9 +273,9 @@ class PinnedArchive(unittest.TestCase):
         self.assertEqual(len(before), 516)
         with tempfile.TemporaryDirectory() as tmp:
             assets = Path(tmp)
-            for name in ("init", "usb.sh", "ssh.sh", "sshd_config", "mdev.conf"):
+            for name in ("init", "phone-collect", "phone-check", "usb.sh", "ssh.sh", "sshd_config", "mdev.conf"):
                 (assets / name).write_bytes(b"# " + name.encode() + b"\n")
-            for mode, key in (("ncm", None), ("ecm", KEY), ("acm", None)):
+            for mode, key in (("ncm", None), ("ncm", KEY), ("ecm", KEY), ("acm", None)):
                 with self.subTest(mode=mode):
                     image = pack.assemble(base, kernel, example_elf(), apks, mode, key, assets)
                     new, zipped, archive, tree = pack.split_boot(image)
@@ -169,6 +293,12 @@ class PinnedArchive(unittest.TestCase):
                                  for s in (zipped, archive, b"", b"", dtb)),
                         usedforsecurity=False).digest())
                     nodes = pack.parse_newc(gzip.decompress(archive))
+                    check_image.check_touch_node(nodes, False)
+                    self.assertEqual(nodes[pack.TOUCH_PATH].data, pack.touch_payload(base))
+                    with self.assertRaisesRegex(ValueError, "SPI firmware"):
+                        check_image.check_touch_node(nodes, True)
+                    with self.assertRaisesRegex(ValueError, "Ilitek payload"):
+                        pack.check_touch(bytes(pack.TOUCH_SIZE))
                     changed = {"init", "etc/passwd", "etc/shadow", "etc/group", "var/empty"}
                     for path in before.keys() - changed:
                         self.assertEqual(before[path], nodes[path], path)
@@ -182,8 +312,10 @@ class PinnedArchive(unittest.TestCase):
                     self.assertEqual(nodes["etc/ssh/sshd_config"].mode, 0o100600)
                     self.assertEqual(nodes["etc/mdev.conf"].mode, 0o100644)
                     self.assertEqual(nodes["var/empty"].mode, 0o40755)
-                    for name in ("init", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "sbin/phone"):
+                    for name in ("init", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "sbin/phone",
+                                 "sbin/phone-collect", "sbin/phone-check"):
                         self.assertEqual(nodes[name].mode, 0o100755)
+                    self.assertEqual(nodes["sbin/phone-check"].data, b"# phone-check\n")
                     for path, data in pack.ssh_programs(apks):
                         self.assertEqual(nodes[path].mode, 0o100755)
                         self.assertEqual(nodes[path].data, data)

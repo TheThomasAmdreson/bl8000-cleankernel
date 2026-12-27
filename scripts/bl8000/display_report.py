@@ -98,7 +98,10 @@ def summary(block):
     elif p.get("stage") == "keep-option":
         yield "Включён контрольный вариант с исходными слоями LK."
     elif number(p, "write") == 1:
-        yield "Переключение слоя начато, подтверждение не получено."
+        if p.get("stage") == "verify-done" and number(p, "err") == -11:
+            yield "Запись OVL выполнена, но не подтверждена следующая граница RDMA. Сохраните строку planes."
+        else:
+            yield "Переключение слоя начато, подтверждение не получено."
     elif p:
         yield "Передача вспомогательного слоя не подтверждена. Проверьте поля planes."
     slots = number(p, "slots", 16)

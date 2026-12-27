@@ -36,6 +36,7 @@ def run():
                         part(src / 'drivers/video/backlight/bl8000.c',
                              'static int bl8000_fade(', 'static int bl8000_check_fb('))
     code = code.replace('/* SCREEN_CODE */',
+                        part(here.parent / 'display.c', 'static int set_level(', 'static void field(') +
                         part(here.parent / 'display.c', 'static int screen(', 'static int draw_pattern('))
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / 'panel'

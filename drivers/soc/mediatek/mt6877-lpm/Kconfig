@@ -18,3 +18,26 @@ config MTK_LPM_MT6877
 	help
 	  Configure the IRQs retained during low-power states and wait for
 	  the late MCUPM handshake before releasing the CPU latency limit.
+
+config BL8000_SYSTEM_SLEEP
+	bool "Blackview BL8000 system suspend and wake"
+	depends on MTK_LPM_MT6877 && ARM_MTK_NEW_ARCH_CPUIDLE
+	depends on MFD_MT6358=y && RTC_DRV_MT6358=y && EXTCON_MTK_USB=y
+	depends on FB_BL8000_LK=y && BACKLIGHT_BL8000=y && BL8000_POWER
+	depends on MTK_LVTS_MT6877 && SUSPEND_FREEZER
+	depends on MEDIATEK_WATCHDOG=y && BL8000_WDK_STATUS=y
+	help
+	  Only arm the board sleep state after the PMIC, display, USB and
+	  MCU checks have succeeded. Normal idle has no access to this state.
+	  The retained display path uses CPU power-down without MM collapse.
+
+config BL8000_RETAINED_CLUSTER
+	bool "BL8000: allow previously exercised cluster idle during retained sleep"
+	depends on BL8000_SYSTEM_SLEEP
+	default n
+	help
+	  Experimental. Request the DT CLUSTEROFF state instead of CPUOFF
+	  only after successful runtime idle at that state on every online
+	  CPU. Keep display votes, wake sources and watchdog guards unchanged.
+	  A refusal during entry or failure on return disables the promotion
+	  until reboot. Leave this off without a separate platform evaluation.

@@ -8,6 +8,7 @@
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/regmap.h>
+#include <linux/soc/mediatek/mt6877-md-power.h>
 
 #define CLKBUF_COUNT		7
 #define DCXO_CW00		0x0788
@@ -138,6 +139,114 @@ out:
 	put_device(&pmic->dev);
 	return ret;
 }
+
+#ifdef CONFIG_MTK_ECCCI_DRIVER
+/* The MT6877 MD path asks firmware to change flight mode. It never
+ * replaces the clock buffer with a software vote. Revalidate the
+ * board profile and make sure the read path still agrees with LK.
+ */
+int mt6877_md1_clkbuf_ready(void)
+{
+	struct mt6877_clkbuf *saved, live = {};
+	struct device_node *node, *wrap;
+	struct platform_device *pdev;
+	int ret = -ENODEV;
+
+	node = of_find_node_by_path("/pmic_clock_buffer_ctrl");
+	if (!node || !of_device_is_available(node) ||
+	    !of_device_is_compatible(node, "mediatek,pmic_clock_buffer"))
+		goto out;
+	pdev = of_find_device_by_node(node);
+	if (!pdev)
+		goto out;
+	ret = -EBUSY;
+	if (!device_trylock(&pdev->dev))
+		goto put;
+	saved = platform_get_drvdata(pdev);
+	if (!device_is_bound(&pdev->dev) || !saved) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	ret = clkbuf_parse(node, &live);
+	if (ret)
+		goto unlock;
+	wrap = of_find_node_by_path("/pwrap@10026000");
+	if (!wrap || !of_device_is_available(wrap) ||
+	    !of_device_is_compatible(wrap, "mediatek,mt6877-pwrap"))
+		ret = -ENODEV;
+	else
+		ret = clkbuf_snapshot(wrap, &live);
+	of_node_put(wrap);
+	if (!ret && (live.interface != saved->interface ||
+		     live.xo4_mode != saved->xo4_mode))
+		ret = -ESTALE;
+unlock:
+	device_unlock(&pdev->dev);
+put:
+	put_device(&pdev->dev);
+out:
+	of_node_put(node);
+	return ret;
+}
+#endif
+
+#ifdef CONFIG_MTK_BL8000_CONNINFRA
+/*
+ * Image +0x9cf294 -> +0x898568. With clkbuf-config[1] == 1 the
+ * XO2 request is a software vote only. Hardware owns the output.
+ * Never substitute a PMIC write or a modem flight-mode transition.
+ */
+int mt6877_conn_clkbuf_ctrl(bool on)
+{
+	struct mt6877_clkbuf *saved, live = {};
+	struct device_node *node, *wrap;
+	struct platform_device *pdev;
+	int ret = -ENODEV;
+
+	node = of_find_node_by_path("/pmic_clock_buffer_ctrl");
+	if (!node || !of_device_is_available(node) ||
+	    !of_device_is_compatible(node, "mediatek,pmic_clock_buffer"))
+		goto out;
+	ret = -EPROBE_DEFER;
+	pdev = of_find_device_by_node(node);
+	if (!pdev)
+		goto out;
+	device_lock(&pdev->dev);
+	saved = platform_get_drvdata(pdev);
+	if (!device_is_bound(&pdev->dev) || !saved)
+		goto unlock;
+	ret = -EOPNOTSUPP;
+	if (saved->config[1] != 1)
+		goto unlock;
+	if (on) {
+		ret = clkbuf_parse(node, &live);
+		if (ret)
+			goto unlock;
+		wrap = of_find_node_by_path("/pwrap@10026000");
+		if (!wrap || !of_device_is_available(wrap) ||
+		    !of_device_is_compatible(wrap, "mediatek,mt6877-pwrap"))
+			ret = -ENODEV;
+		else
+			ret = clkbuf_snapshot(wrap, &live);
+		of_node_put(wrap);
+		if (ret)
+			goto unlock;
+		if (saved->interface != live.interface ||
+		    saved->xo2_mode != live.xo2_mode) {
+			ret = -ESTALE;
+			goto unlock;
+		}
+	}
+	saved->swctrl[1] = on;
+	ret = 0;
+unlock:
+	device_unlock(&pdev->dev);
+	put_device(&pdev->dev);
+out:
+	of_node_put(node);
+	return ret;
+}
+#endif
 
 static int mt6877_clkbuf_probe(struct platform_device *pdev)
 {

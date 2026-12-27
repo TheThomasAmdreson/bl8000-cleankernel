@@ -1,6 +1,8 @@
 config SND_SOC_MEDIATEK
 	tristate
 
+source "sound/soc/mediatek/mt6877/Kconfig"
+
 config SND_SOC_MT2701
 	tristate "ASoC support for Mediatek MT2701 chip"
 	depends on ARCH_MEDIATEK

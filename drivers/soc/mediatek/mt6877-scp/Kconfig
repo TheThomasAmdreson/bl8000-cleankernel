@@ -17,3 +17,14 @@ config MTK_TINYSYS_SCP_RV_SUPPORT
 	  Use only the bootloader-provided TCM and reserved image ranges.
 	  Synchronize the initial clock and voltage via the board DVFSRC
 	  calibration and the SCP-specific PM QoS request class.
+
+config BL8000_NANOHUB
+	bool "Blackview BL8000 manual sensor hub queries"
+	depends on MTK_TINYSYS_SCP_RV_SUPPORT && SYSFS && IIO=y
+	help
+	  Allow root to identify and sample the six supported SCP sensor
+	  types through the factory mailbox protocol. Register IIO snapshot
+	  channels only after a valid reply. A separate root-only sample
+	  command starts and stops one of five sensors through the factory
+	  FIFO. Reserve channel 0 and block 2 for this client. No sensor
+	  requests or FIFO setup at boot and no firmware downloads.

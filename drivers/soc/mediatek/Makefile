@@ -15,3 +15,4 @@ obj-$(CONFIG_MTK_LPM_MT6877) += mt6877-lpm/
 obj-$(CONFIG_MACH_MT6877) += mt6877-protect/
 obj-$(CONFIG_MACH_MT6877) += mt6877-dcm/
 obj-$(CONFIG_MT6877_CLKBUF) += mt6877-clkbuf/
+obj-$(CONFIG_BL8000_SIM) += mt6877-sim.o

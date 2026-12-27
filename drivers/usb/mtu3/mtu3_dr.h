@@ -17,8 +17,8 @@ enum mtu3_vbus_id_state {
 	MTU3_VBUS_VALID,
 };
 
-void ssusb_set_mailbox(struct otg_switch_mtk *otg_sx,
-		       enum mtu3_vbus_id_state status);
+int ssusb_set_mailbox(struct otg_switch_mtk *otg_sx,
+		      enum mtu3_vbus_id_state status);
 
 #if IS_ENABLED(CONFIG_USB_MTU3_MT6877)
 void ssusb_mt6877_init(struct ssusb_mtk *ssusb);

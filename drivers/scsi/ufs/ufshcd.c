@@ -43,6 +43,9 @@
 #include <linux/of.h>
 #include <linux/bitfield.h>
 #include "ufshcd.h"
+#ifdef CONFIG_BL8000_NVDATA_RO
+#include "bl8000-nv-lun.h"
+#endif
 #include "ufs_quirks.h"
 #include "unipro.h"
 #include "ufs-sysfs.h"
@@ -4336,7 +4339,15 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 	/* UniPro link is disabled at this point */
 	ufshcd_set_link_off(hba);
 
-	ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+#if IS_ENABLED(CONFIG_SCSI_UFS_MEDIATEK)
+	if (hba->vops && hba->vops->wait_hce) {
+		int ret = ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+
+		if (ret)
+			return ret;
+	} else
+#endif
+		ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
 
 	/* start controller initialization sequence */
 	ufshcd_hba_start(hba);
@@ -4952,6 +4963,10 @@ static void __ufshcd_transfer_req_compl(struct ufs_hba *hba,
 		if (cmd) {
 			ufshcd_add_command_trace(hba, index, "complete");
 			result = ufshcd_transfer_rsp_status(hba, lrbp);
+#ifdef CONFIG_BL8000_NVDATA_RO
+			if (!result || result == SAM_STAT_CHECK_CONDITION)
+				bl_nv_lun_response(lrbp);
+#endif
 			scsi_dma_unmap(cmd);
 			cmd->result = result;
 			ufshcd_complete_lrbp_crypto(hba, cmd, lrbp);
@@ -6246,8 +6261,46 @@ static u32 ufshcd_get_max_icc_level(int sup_curr_uA, u32 start_scan, char *buff)
 	return (u32)i;
 }
 
+/*
+ * BL8000 Image +bafc98..bafcf0 keeps level 0 after reading the power
+ * descriptor. The DT has fixed VEMC and no VCCQ/VCCQ2 current tables.
+ * Recognise only that topology. A bad or incomplete binding elsewhere
+ * must still reach the generic diagnostic below.
+ */
+static bool ufshcd_mt6877_fixed_icc(struct ufs_hba *hba)
+{
+	struct ufs_vreg_info *v = &hba->vreg_info;
+	struct device_node *np = hba->dev->of_node, *rail;
+	const char *name;
+	bool match;
+
+	if (!IS_ENABLED(CONFIG_MACH_MT6877) || !v->vcc || v->vcc->max_uA ||
+	    IS_ERR_OR_NULL(v->vcc->reg) || v->vccq || v->vccq2 || !np ||
+	    !of_machine_is_compatible("mediatek,MT6877") ||
+	    !of_device_is_compatible(np, "mediatek,mt8183-ufshci") ||
+	    strcmp(kbasename(np->full_name), "ufshci@11270000") ||
+	    !of_property_read_bool(np, "vcc-fixed-regulator") ||
+	    of_property_count_u32_elems(np, "vcc-supply") != 1 ||
+	    of_find_property(np, "vcc-max-microamp", NULL) ||
+	    of_find_property(np, "vccq-max-microamp", NULL) ||
+	    of_find_property(np, "vccq2-max-microamp", NULL) ||
+	    of_find_property(np, "vccq-supply", NULL) ||
+	    of_find_property(np, "vccq2-supply", NULL))
+		return false;
+
+	rail = of_parse_phandle(np, "vcc-supply", 0);
+	if (!rail)
+		return false;
+	match = of_device_is_available(rail) &&
+		!strcmp(kbasename(rail->full_name), "ldo_vemc") &&
+		!of_property_read_string(rail, "regulator-name", &name) &&
+		!strcmp(name, "vemc");
+	of_node_put(rail);
+	return match;
+}
+
 /**
- * ufshcd_calc_icc_level - calculate the max ICC level
+ * ufshcd_find_max_sup_active_icc_level - calculate the max ICC level
  * In case regulators are not initialized we'll return 0
  * @hba: per-adapter instance
  * @desc_buf: power descriptor buffer to extract ICC levels from.
@@ -6259,6 +6312,12 @@ static u32 ufshcd_find_max_sup_active_icc_level(struct ufs_hba *hba,
 							u8 *desc_buf, int len)
 {
 	u32 icc_level = 0;
+
+	if (ufshcd_mt6877_fixed_icc(hba)) {
+		dev_info(hba->dev,
+			 "fixed VEMC, no VCCQ/VCCQ2 limits, requesting actvIccLevel=0\n");
+		return 0;
+	}
 
 	if (!hba->vreg_info.vcc || !hba->vreg_info.vccq ||
 						!hba->vreg_info.vccq2) {

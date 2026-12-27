@@ -15,6 +15,7 @@
 #include <linux/sched.h>
 #include <linux/sched/clock.h>
 #include <linux/syscore_ops.h>
+#include <linux/suspend.h>
 #include <linux/hrtimer.h>
 #include <linux/sched_clock.h>
 #include <linux/seqlock.h>
@@ -295,9 +296,29 @@ void sched_clock_resume(void)
 	rd->read_sched_clock = cd.actual_read_sched_clock;
 }
 
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+/* tick_freeze/tick_unfreeze already stop and restart this clock. */
+static int sc_syscore_suspend(void)
+{
+	return pm_suspend_target_state == PM_SUSPEND_TO_IDLE ? 0 :
+		sched_clock_suspend();
+}
+
+static void sc_syscore_resume(void)
+{
+	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		sched_clock_resume();
+}
+#endif
+
 static struct syscore_ops sched_clock_ops = {
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	.suspend	= sc_syscore_suspend,
+	.resume		= sc_syscore_resume,
+#else
 	.suspend	= sched_clock_suspend,
 	.resume		= sched_clock_resume,
+#endif
 };
 
 static int __init sched_clock_syscore_init(void)

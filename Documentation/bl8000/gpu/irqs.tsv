@@ -1,0 +1,6 @@
+index	name	gic_spi	trigger	assign_irqs_fetch	jm_index	handler
+0	GPU	453	4	0x7bc15c	2	0x7d81e4
+1	MMU	454	4	0x7bc200	1	0x7d80dc
+2	JOB	455	4	0x7bc294	0	0x7d801c
+3	EVENT	456	4	-	-	-
+4	PWR	457	4	-	-	-

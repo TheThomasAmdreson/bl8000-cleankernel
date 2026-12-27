@@ -19,6 +19,7 @@
 #include <linux/sched/loadavg.h>
 #include <linux/sched/clock.h>
 #include <linux/syscore_ops.h>
+#include <linux/suspend.h>
 #include <linux/clocksource.h>
 #include <linux/jiffies.h>
 #include <linux/time.h>
@@ -1810,10 +1811,30 @@ int timekeeping_suspend(void)
 	return 0;
 }
 
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+/* tick_freeze already owns this pair when the last CPU runs syscore. */
+static int tk_syscore_suspend(void)
+{
+	return pm_suspend_target_state == PM_SUSPEND_TO_IDLE ? 0 :
+		timekeeping_suspend();
+}
+
+static void tk_syscore_resume(void)
+{
+	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		timekeeping_resume();
+}
+#endif
+
 /* sysfs resume/suspend bits for timekeeping */
 static struct syscore_ops timekeeping_syscore_ops = {
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	.resume		= tk_syscore_resume,
+	.suspend	= tk_syscore_suspend,
+#else
 	.resume		= timekeeping_resume,
 	.suspend	= timekeeping_suspend,
+#endif
 };
 
 static int __init timekeeping_init_ops(void)

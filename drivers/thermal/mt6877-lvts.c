@@ -8,16 +8,20 @@
 #include <linux/cpu_pm.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
+#include <linux/ktime.h>
 #include <linux/io.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
+#include <linux/soc/mediatek/bl8000-display.h>
 #include <linux/soc/mediatek/mt6877-devinfo.h>
+#include <linux/soc/mediatek/mt6877-lpm.h>
 #include <linux/soc/mediatek/mt6877-mcupm.h>
 #include <linux/soc/mediatek/mt6877-sspm.h>
 #include <linux/thermal.h>
+#include <linux/suspend.h>
 #include <linux/workqueue.h>
 
 #include "mt6877-cooling.h"
@@ -117,8 +121,14 @@ struct mt6877_lvts {
 	struct thermal_zone_params zone_params;
 	struct work_struct trip_work;
 	bool shutdown_pending;
+#ifdef CONFIG_BL8000_GPU_POWER
+	bool gpu_sysrst_bound;
+#endif
 	bool active;
 	bool clock_on;
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	unsigned int wake_domains;
+#endif
 	u32 golden;
 	u32 count_r[LVTS_SENSORS];
 	u32 count_rc[LVTS_CONTROLLERS];
@@ -397,6 +407,14 @@ static int lvts_read_samples(struct mt6877_lvts *lvts,
 	int temp;
 	bool ready = true;
 
+#ifdef CONFIG_BL8000_GPU_POWER
+	sample->limit.epoch = mt6877_gpu_epoch();
+	sample->limit.at_ns = ktime_get_boot_ns();
+	sample->limit.outside = false;
+	sample->limit.bound = READ_ONCE(lvts->gpu_sysrst_bound) &&
+			      lvts->clock_on && lvts->active;
+	sample->limit.shutdown = READ_ONCE(lvts->shutdown_pending);
+#endif
 	sample->cpu = INT_MIN;
 	sample->gpu = INT_MIN;
 	sample->hottest = INT_MIN;
@@ -410,6 +428,13 @@ static int lvts_read_samples(struct mt6877_lvts *lvts,
 				continue;
 			}
 			temp = lvts_temp(lvts, raw);
+#ifdef CONFIG_BL8000_GPU_POWER
+			/* Image +a2f908..+a2f940 checks every sensor. Keep
+			 * even an outlier in the maximum for CPU and sysrst.
+			 */
+			if (temp <= -30000 || temp >= 130000)
+				sample->limit.outside = true;
+#endif
 			/* tscpu_get_curr_temp +0xa52474. */
 			sensor = tc->first + point;
 			if (sensor < 6)
@@ -514,8 +539,12 @@ static irqreturn_t lvts_irq(int irq, void *data)
 		base = lvts_base(lvts, id);
 		status[id] = readl(base + LVTS_MONINTSTS);
 		lvts_write(status[id], base + LVTS_MONINTSTS);
-		if ((status[id] & LVTS_STAGE_3) && lvts->zone)
+		if ((status[id] & LVTS_STAGE_3) && lvts->zone) {
+#ifdef CONFIG_BL8000_GPU_POWER
+			mt6877_gpu_invalidate(BL_TH_CRITICAL);
+#endif
 			schedule_work(&lvts->trip_work);
+		}
 	}
 	spin_unlock_irqrestore(&lvts->irq_lock, flags);
 
@@ -811,6 +840,56 @@ fail:
 	return ret;
 }
 
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+static bool lvts_sleep_ready;
+
+bool mt6877_lvts_sleep_ready(void)
+{
+	return READ_ONCE(lvts_sleep_ready);
+}
+
+/* An LK scanout owner can keep the multimedia domain running. In
+ * that case leave LVTS clocks, sensing and protection intact. Do not
+ * substitute the final power-off IPI (+a4f3b4) for a sleep command.
+ */
+static int lvts_sleep_check(struct mt6877_lvts *lvts)
+{
+	unsigned int i;
+	int ret, t;
+
+	if (!lvts->active || !lvts->clock_on || lvts->shutdown_pending)
+		return -EBUSY;
+	ret = lvts_read_max(lvts, &t);
+	if (ret)
+		return ret;
+	if (t >= lvts_trips[ARRAY_SIZE(lvts_trips) - 1])
+		return -EBUSY;
+	for (i = 0; i < LVTS_CONTROLLERS; i++) {
+		void __iomem *base = lvts_base(lvts, i);
+		u32 enabled = readl(base + LVTS_MONINT);
+		u32 limit = readl(base + LVTS_PROTTC);
+
+		if (enabled == U32_MAX || !(enabled & LVTS_STAGE_3) ||
+		    (limit & 0xffff) != lvts->threshold)
+			return -EIO;
+	}
+	return 0;
+}
+
+static int lvts_drop_wakes(struct mt6877_lvts *lvts)
+{
+	int ret;
+
+	while (lvts->wake_domains) {
+		ret = disable_irq_wake(lvts->irq[lvts->wake_domains - 1]);
+		if (ret)
+			return ret;
+		lvts->wake_domains--;
+	}
+	return 0;
+}
+#endif
+
 static int __maybe_unused mt6877_lvts_suspend(struct device *dev)
 {
 	struct mt6877_lvts *lvts = dev_get_drvdata(dev);
@@ -818,6 +897,31 @@ static int __maybe_unused mt6877_lvts_suspend(struct device *dev)
 	int ret = 0;
 
 	mutex_lock(&lvts->lock);
+#ifdef CONFIG_BL8000_GPU_POWER
+	mt6877_gpu_invalidate(BL_TH_SLEEP);
+#endif
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	WRITE_ONCE(lvts_sleep_ready, false);
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		ret = lvts_drop_wakes(lvts);
+		if (!ret)
+			ret = lvts_sleep_check(lvts);
+		if (ret)
+			goto out;
+		if (!bl8000_display_power_collapse_ready()) {
+			for (i = 0; i < LVTS_DOMAINS; i++) {
+				ret = enable_irq_wake(lvts->irq[i]);
+				if (ret) {
+					lvts_drop_wakes(lvts);
+					goto out;
+				}
+				lvts->wake_domains++;
+			}
+			WRITE_ONCE(lvts_sleep_ready, true);
+			goto out;
+		}
+	}
+#endif
 	if (!lvts->active)
 		goto out;
 
@@ -834,6 +938,9 @@ static int __maybe_unused mt6877_lvts_suspend(struct device *dev)
 		goto out;
 	}
 	lvts_stop_clock(lvts);
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	WRITE_ONCE(lvts_sleep_ready, true);
+#endif
 out:
 	mutex_unlock(&lvts->lock);
 	return ret;
@@ -846,6 +953,17 @@ static int __maybe_unused mt6877_lvts_resume(struct device *dev)
 	int ret = 0;
 
 	mutex_lock(&lvts->lock);
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	WRITE_ONCE(lvts_sleep_ready, false);
+	if (lvts->wake_domains) {
+		ret = lvts_drop_wakes(lvts);
+		if (!ret)
+			ret = lvts_sleep_check(lvts);
+		if (ret)
+			schedule_work(&lvts->trip_work);
+		goto out;
+	}
+#endif
 	if (lvts->active)
 		goto out;
 	ret = lvts_start(lvts, true);
@@ -985,6 +1103,9 @@ static int lvts_sysrst_set(struct thermal_cooling_device *cdev,
 	 * Use the kernel thermal core's asynchronous poweroff path instead.
 	 */
 	WRITE_ONCE(lvts->shutdown_pending, true);
+#ifdef CONFIG_BL8000_GPU_POWER
+	mt6877_gpu_invalidate(BL_TH_CRITICAL);
+#endif
 	dev_emerg(lvts->dev, "LVTS temperature %d mC, shutting down\n", temp);
 	orderly_poweroff(true);
 out:
@@ -1097,6 +1218,9 @@ static int mt6877_lvts_probe(struct platform_device *pdev)
 		ret = devm_add_action_or_reset(dev, lvts_unregister_sysrst, sysrst);
 	if (ret)
 		dev_err(dev, "LVTS shutdown cooler unavailable (%d)\n", ret);
+#ifdef CONFIG_BL8000_GPU_POWER
+	WRITE_ONCE(lvts->gpu_sysrst_bound, !ret);
+#endif
 #ifdef CONFIG_MTK_MT6877_CPU_COOLING
 	ret = mt6877_cooling_init(dev, zone, lvts_bindings, lvts_trips);
 	if (ret)

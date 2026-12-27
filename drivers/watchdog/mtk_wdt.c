@@ -20,6 +20,13 @@
 #include <linux/types.h>
 #include <linux/watchdog.h>
 #include <linux/delay.h>
+#include <linux/soc/mediatek/mt6877-wdt.h>
+#ifdef MT6877_SLEEP_WDT
+#include <linux/alarmtimer.h>
+#include <linux/rtc.h>
+#include <linux/suspend.h>
+#include <linux/timekeeping.h>
+#endif
 
 #define WDT_MAX_TIMEOUT		31
 #define WDT_MIN_TIMEOUT		1
@@ -56,6 +63,11 @@ struct mtk_wdt_dev {
 	struct watchdog_device wdt_dev;
 	void __iomem *wdt_base;
 	bool mt6877;
+#ifdef MT6877_SLEEP_WDT
+	struct alarm sleep_alarm;
+	bool guard, fired, reloaded;
+	bool inherited, heartbeat;
+#endif
 };
 
 static int mtk_wdt_restart(struct watchdog_device *wdt_dev,
@@ -80,6 +92,15 @@ static int mtk_wdt_ping(struct watchdog_device *wdt_dev)
 	void __iomem *wdt_base = mtk_wdt->wdt_base;
 
 	iowrite32(WDT_RST_RELOAD, wdt_base + WDT_RST);
+#ifdef MT6877_SLEEP_WDT
+	/* The initial set_timeout ping precedes inherited=true. A boot
+	 * worker must actually have run, including with a command-line
+	 * override of watchdog.handle_boot_enabled. Opening a sysfs
+	 * attribute never reaches this callback.
+	 */
+	if (READ_ONCE(mtk_wdt->inherited) && !watchdog_active(wdt_dev))
+		WRITE_ONCE(mtk_wdt->heartbeat, true);
+#endif
 
 	return 0;
 }
@@ -160,6 +181,140 @@ static const struct watchdog_ops mtk_wdt_ops = {
 	.restart	= mtk_wdt_restart,
 };
 
+#ifdef MT6877_SLEEP_WDT
+/* The factory WDK notifier reloads at +0x9ce51c..+0x9ce528, but
+ * does not prove that firmware pauses the counter in sleep. Keep
+ * MODE and LENGTH intact. Use the nominal 15 s WDK interval as an
+ * upper bound on the requested sleep of an inherited 31 s watchdog.
+ */
+#define MT6877_WDT_GUARD_S	15
+#define MT6877_WDT_LEFT		0x514
+#define MT6877_WDT_LOW_S	4
+
+static u64 mt6877_sleep_limit = U64_MAX;
+
+u64 mt6877_wdt_sleep_deadline(void)
+{
+	return READ_ONCE(mt6877_sleep_limit);
+}
+
+static enum alarmtimer_restart mt6877_wdt_alarm(struct alarm *alarm,
+						ktime_t now)
+{
+	struct mtk_wdt_dev *wdt = container_of(alarm, struct mtk_wdt_dev,
+					      sleep_alarm);
+
+	WRITE_ONCE(wdt->fired, true);
+	pm_system_wakeup();
+	return ALARMTIMER_NORESTART;
+}
+
+static bool mt6877_wdt_enabled(struct mtk_wdt_dev *wdt)
+{
+	return !!(readl(wdt->wdt_base + WDT_MODE) & WDT_MODE_EN);
+}
+
+static bool mt6877_wdt_boot_owner(struct mtk_wdt_dev *wdt)
+{
+	struct watchdog_device *wdd = &wdt->wdt_dev;
+
+	return IS_ENABLED(CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED) &&
+	       READ_ONCE(wdt->inherited) && READ_ONCE(wdt->heartbeat) &&
+	       watchdog_hw_running(wdd) && !watchdog_active(wdd) &&
+	       wdd->timeout == WDT_MAX_TIMEOUT;
+}
+
+/* All prepare callbacks precede alarmtimer_suspend(). With userspace
+ * frozen we can distinguish the inherited timer from /dev/watchdog.
+ * An error from prepare does not get a matching complete callback.
+ */
+static int mt6877_wdt_prepare(struct device *dev)
+{
+	struct mtk_wdt_dev *wdt = dev_get_drvdata(dev);
+	struct rtc_device *rtc;
+	u64 due;
+
+	if (!wdt->mt6877 || pm_suspend_target_state == PM_SUSPEND_ON)
+		return 0;
+	if (wdt->guard)
+		return -EBUSY;
+	if (!mt6877_wdt_enabled(wdt)) {
+		WRITE_ONCE(mt6877_sleep_limit, 0);
+		return 0;
+	}
+	if (!mt6877_wdt_boot_owner(wdt))
+		return -EBUSY;
+	rtc = alarmtimer_get_rtcdev();
+	if (!rtc || !device_may_wakeup(rtc->dev.parent))
+		return -ENODEV;
+
+	mtk_wdt_ping(&wdt->wdt_dev);
+	due = ktime_get_boot_ns() + MT6877_WDT_GUARD_S * NSEC_PER_SEC;
+	wdt->guard = true;
+	wdt->reloaded = false;
+	WRITE_ONCE(wdt->fired, false);
+	WRITE_ONCE(mt6877_sleep_limit, due);
+	alarm_start(&wdt->sleep_alarm, ns_to_ktime(due));
+	return 0;
+}
+
+static int mt6877_wdt_suspend_noirq(struct device *dev)
+{
+	struct mtk_wdt_dev *wdt = dev_get_drvdata(dev);
+	u64 now, due;
+	u32 left;
+
+	if (!wdt->mt6877)
+		return 0;
+	if (mt6877_wdt_enabled(wdt) != wdt->guard)
+		return -ESTALE;
+	if (!wdt->guard)
+		return 0;
+	due = mt6877_wdt_sleep_deadline();
+	now = ktime_get_boot_ns();
+	if (READ_ONCE(wdt->fired) || !mt6877_wdt_boot_owner(wdt) ||
+	    due == U64_MAX || now >= due)
+		return -EBUSY;
+	/* Keep the stock low-count reserve plus RTC second rounding and
+	 * its one-second wake adjustment. Never trust an invalid counter.
+	 */
+	left = readl(wdt->wdt_base + MT6877_WDT_LEFT) >> 15;
+	if (left > WDT_MAX_TIMEOUT || left <= MT6877_WDT_LOW_S + 2 ||
+	    (left - MT6877_WDT_LOW_S - 2) * (u64)NSEC_PER_SEC <= due - now)
+		return -ETIME;
+	return 0;
+}
+
+static int mt6877_wdt_resume_noirq(struct device *dev)
+{
+	struct mtk_wdt_dev *wdt = dev_get_drvdata(dev);
+
+	if (wdt->mt6877 && wdt->guard && mt6877_wdt_boot_owner(wdt) &&
+	    mt6877_wdt_enabled(wdt)) {
+		mtk_wdt_ping(&wdt->wdt_dev);
+		wdt->reloaded = true;
+	}
+	return 0;
+}
+
+static void mt6877_wdt_complete(struct device *dev)
+{
+	struct mtk_wdt_dev *wdt = dev_get_drvdata(dev);
+
+	if (!wdt->mt6877)
+		return;
+	if (wdt->guard) {
+		alarm_cancel(&wdt->sleep_alarm);
+		/* Also balance prepare after a later callback aborted entry. */
+		if (!wdt->reloaded && mt6877_wdt_boot_owner(wdt) &&
+		    mt6877_wdt_enabled(wdt))
+			mtk_wdt_ping(&wdt->wdt_dev);
+		wdt->guard = false;
+	}
+	WRITE_ONCE(mt6877_sleep_limit, U64_MAX);
+}
+#endif
+
 /*
  * BL8000 Image +0xbfcd4..+0xbfe68. The watchdog core takes over an
  * already running hardware timer. An inactive MODE.EN is left alone.
@@ -180,6 +335,9 @@ static int mt6877_wdt_handoff(struct platform_device *pdev,
 	if (readl(base + WDT_MODE) & WDT_MODE_EN) {
 		set_bit(WDOG_HW_RUNNING, &wdd->status);
 		mtk_wdt_set_timeout(wdd, wdd->timeout);
+#ifdef MT6877_SLEEP_WDT
+		WRITE_ONCE(mtk_wdt->inherited, true);
+#endif
 	}
 	watchdog_stop_on_reboot(wdd);
 	return devm_watchdog_register_device(&pdev->dev, wdd);
@@ -224,6 +382,12 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	watchdog_set_drvdata(&mtk_wdt->wdt_dev, mtk_wdt);
 
 	if (mtk_wdt->mt6877) {
+#ifdef MT6877_SLEEP_WDT
+		if (resource_size(res) < MT6877_WDT_LEFT + sizeof(u32))
+			return -EINVAL;
+		alarm_init(&mtk_wdt->sleep_alarm, ALARM_BOOTTIME,
+			   mt6877_wdt_alarm);
+#endif
 		err = mt6877_wdt_handoff(pdev, mtk_wdt, resource_size(res));
 	} else {
 		mtk_wdt_stop(&mtk_wdt->wdt_dev);
@@ -287,6 +451,12 @@ static const struct of_device_id mtk_wdt_dt_ids[] = {
 MODULE_DEVICE_TABLE(of, mtk_wdt_dt_ids);
 
 static const struct dev_pm_ops mtk_wdt_pm_ops = {
+#ifdef MT6877_SLEEP_WDT
+	.prepare = mt6877_wdt_prepare,
+	.complete = mt6877_wdt_complete,
+	.suspend_noirq = mt6877_wdt_suspend_noirq,
+	.resume_noirq = mt6877_wdt_resume_noirq,
+#endif
 	SET_SYSTEM_SLEEP_PM_OPS(mtk_wdt_suspend,
 				mtk_wdt_resume)
 };

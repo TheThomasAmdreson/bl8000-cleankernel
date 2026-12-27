@@ -6,10 +6,12 @@
  */
 #define pr_fmt(fmt) "mt6877-dcm: " fmt
 
+#include <linux/cache.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/of_address.h>
+#include <linux/soc/mediatek/mt6877-dcm.h>
 
 enum dcm_bank {
 	INFRA_AO,
@@ -125,17 +127,102 @@ static const struct {
 	{ STALL_DCM,   stall,   ARRAY_SIZE(stall) },
 };
 
+/* The Image observes INFRA_EMI_DCM_CFG0, CFG1 and CFG3 at +0x896ce8,
+ * +0x896d04 and +0x896d20. Reuse those three samples, without touching
+ * the live controls at +0x178 and +0x17c or changing the DCM policy.
+ */
+enum emi_boot_state {
+	EMI_BOOT_UNKNOWN,
+	EMI_BOOT_REFERENCE,
+	EMI_BOOT_OTHER,
+	EMI_BOOT_PARTIAL,
+	EMI_BOOT_ONES,
+	EMI_BOOT_ZERO,
+};
+
+static enum emi_boot_state emi_boot __ro_after_init;
+
+const char *mt6877_dcm_emi_boot(void)
+{
+	switch (READ_ONCE(emi_boot)) {
+	case EMI_BOOT_REFERENCE:
+		return "reference";
+	case EMI_BOOT_OTHER:
+		return "other";
+	case EMI_BOOT_PARTIAL:
+		return "partial";
+	case EMI_BOOT_ONES:
+		return "all_ones";
+	case EMI_BOOT_ZERO:
+		return "all_zero";
+	default:
+		return "unknown";
+	}
+}
+
+struct emi_boot_sample {
+	u32 cfg0, cfg1, cfg3;
+	unsigned int seen, count;
+};
+
+static void __init emi_boot_record(struct emi_boot_sample *s,
+				   u16 offset, u32 value)
+{
+	switch (offset) {
+	case 0x28:
+		s->cfg0 = value;
+		s->seen |= BIT(0);
+		break;
+	case 0x2c:
+		s->cfg1 = value;
+		s->seen |= BIT(1);
+		break;
+	case 0x34:
+		s->cfg3 = value;
+		s->seen |= BIT(2);
+		break;
+	default:
+		return;
+	}
+	s->count++;
+}
+
+static enum emi_boot_state __init
+emi_boot_classify(const struct emi_boot_sample *s)
+{
+	if (s->seen != GENMASK(2, 0) || s->count != 3)
+		return EMI_BOOT_UNKNOWN;
+	if (s->cfg0 == U32_MAX && s->cfg1 == U32_MAX && s->cfg3 == U32_MAX)
+		return EMI_BOOT_ONES;
+	if (s->cfg0 == U32_MAX || s->cfg1 == U32_MAX || s->cfg3 == U32_MAX)
+		return EMI_BOOT_PARTIAL;
+	if (!(s->cfg0 | s->cfg1 | s->cfg3))
+		return EMI_BOOT_ZERO;
+
+	/* Image +0x895de4, also +0x1a53210 and +0x1a5393c. The low
+	 * seven bits of an all-ones first word alone would match.
+	 */
+	if ((s->cfg0 & 0x7f) == 0x7f && s->cfg1 == 0x40388000 &&
+	    s->cfg3 == 0xff)
+		return EMI_BOOT_REFERENCE;
+	return EMI_BOOT_OTHER;
+}
+
 static void __init dcm_dump_regs(void __iomem **base)
 {
+	struct emi_boot_sample sample = { };
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(dump_regs); i++) {
 		const struct dcm_reg *reg = &dump_regs[i];
 		u32 value = readl_relaxed(base[reg->bank] + reg->offset);
 
+		if (reg->bank == INFRA_MEM)
+			emi_boot_record(&sample, reg->offset, value);
 		pr_debug("%s+%#x = %#010x\n", dcm_banks[reg->bank].name,
 			 reg->offset, value);
 	}
+	WRITE_ONCE(emi_boot, emi_boot_classify(&sample));
 }
 
 static void __init dcm_sync_hw_state(void __iomem **base)

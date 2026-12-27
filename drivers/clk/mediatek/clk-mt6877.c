@@ -171,6 +171,9 @@ static int mt6877_register_factors(struct device *dev,
 			.flags = CLK_SET_RATE_PARENT | CLK_IS_BASIC,
 		};
 
+		if (IS_ENABLED(CONFIG_BL8000_GPU_POWER) &&
+		    (d->id == CLK_TOP_MFGPLL1_CK || d->id == CLK_TOP_MFGPLL4_CK))
+			init.flags |= CLK_GET_RATE_NOCACHE;
 		factors[i].mult = d->mult;
 		factors[i].div = d->div;
 		ret = mt6877_add_clk(dev, data, d->id, &factors[i].hw, &init);

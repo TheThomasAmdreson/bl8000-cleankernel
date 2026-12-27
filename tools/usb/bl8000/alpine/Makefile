@@ -4,34 +4,94 @@ TARGET_CC ?= aarch64-linux-gnu-gcc
 HOSTCC ?= cc
 OUT ?= out
 WARN := -Wall -Wextra -Wformat=2 -Werror
-SOURCES := phone.c keys.c supervise.c display.c kms.c
+KERNEL_INCLUDE := $(abspath $(OUT)/../linux/include)
+KERNEL_KCONFIG := $(abspath ../../../../include/linux/kconfig.h)
+KERNEL_CONFIG_FLAGS := -I$(KERNEL_INCLUDE) -include $(KERNEL_KCONFIG)
+SOURCES := phone.c keys.c supervise.c display.c kms.c devices.c monitor.c peripherals.c trial.c sleep.c wireless.c
+SOURCES += mobile/modem.c mobile/bl_fs.c mobile/bl_mux.c mobile/bl_radio.c \
+	   mobile/session.c mobile/radio.c mobile/client.c
+MOBILE_HEADERS := mobile/bl_fs.h mobile/bl_mux.h mobile/bl_radio.h mobile/session.h
+MOBILE_HEADERS += ../../../../include/uapi/linux/bl8000-nvdata.h
+SOURCES += mobile/bl_pdn.c mobile/bl_link.c mobile/resolver.c mobile/data.c
+MOBILE_HEADERS += mobile/bl_pdn.h mobile/bl_link.h mobile/resolver.h mobile/data.h
+SOURCES += mobile/bl_sms.c mobile/messages.c
+MOBILE_HEADERS += mobile/bl_sms.h mobile/messages.h
+SOURCES += mobile/handset.c mobile/bl_voice.c
+MOBILE_HEADERS += mobile/handset.h mobile/bl_voice.h ../../../../include/uapi/linux/bl8000-speech.h
+SOURCES += audio/audio.c audio/card.c audio/pcm.c audio/clip.c
+AUDIO_HEADERS := audio/audio.h
+SOURCES += gpu.c gpu-info.c gpu-frame.c
+JM_UAPI := ../../../../drivers/gpu/mediatek/bl8000/jm/include/uapi/gpu/arm/midgard
+GPU_HEADERS := gpu-chart.h gpu-jm.h $(JM_UAPI)/mali_kbase_ioctl.h $(JM_UAPI)/jm/mali_kbase_jm_ioctl.h
+GPU_HEADERS += $(JM_UAPI)/mali_base_kernel.h $(JM_UAPI)/mali_base_mem_priv.h $(JM_UAPI)/jm/mali_base_jm_kernel.h
+GPU_HEADERS += $(JM_UAPI)/gpu/mali_kbase_gpu_id.h $(JM_UAPI)/gpu/mali_kbase_gpu_coherency.h
+SOURCES += wlan/station.c wlan/lease.c wlan/ipv4.c
+WLAN_HEADERS := wlan/wlan.h
 DRM_HEADERS := $(addprefix ../../../../include/uapi/drm/,drm.h drm_mode.h drm_fourcc.h)
 
 .PHONY: all check
 all: $(OUT)/phone
 
-$(OUT)/phone: $(SOURCES) $(DRM_HEADERS) phone.h press.h pixels.h Makefile
+$(OUT)/phone: $(SOURCES) $(DRM_HEADERS) $(MOBILE_HEADERS) $(AUDIO_HEADERS) $(WLAN_HEADERS) \
+              $(GPU_HEADERS) char-node.h phone.h version.h press.h pixels.h idle_policy.h trial.h Makefile
 	mkdir -p "$(OUT)"
-	$(TARGET_CC) -std=gnu11 -Os $(WARN) $(CFLAGS) -static -s $(SOURCES) $(LDFLAGS) -o "$@"
+	$(TARGET_CC) -std=gnu11 -Os $(WARN) $(KERNEL_CONFIG_FLAGS) $(CFLAGS) -static -s $(SOURCES) $(LDFLAGS) -o "$@"
 
 check: $(OUT)/press-test
 	"$(OUT)/press-test"
 	sh -n init
+	sh -n phone-collect
+	sh -n phone-check
+	python3 -B tests/test_collect.py
 	sh -n usb.sh
 	sh -n ssh.sh
 	bash -n arch-link.sh
 	bash -n build-release.sh
 	python3 -B check_image.py --help >/dev/null
 	python3 -B tests/test_host.py
+	python3 -B tests/test_arch_phone.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_acm_host.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_gpu_chart.py
 	python3 -B tests/test_report.py
+	python3 -B tests/test_idle_report.py
+	python3 -B tests/test_bench_report.py
+	python3 -B tests/test_check_report.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_keypad.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_init.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_usb_diag.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_otg.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_gauge.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_gm30.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_tcpc.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_charge_session.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_charge_port.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_trial.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_trial_hid.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_board_resources.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_monitor.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_idle_registers.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_devices.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_touch_report.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_touch_spi.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_ili.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_legacy_touch.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_legacy_spi.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_iram.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_peripherals.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_display.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_preview.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_panel.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_rate.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_refresh_cmd.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_scanout.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_kms.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_scp.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_nanohub.py
+	HOSTCC="$(HOSTCC)" python3 -B ../../../../scripts/bl8000/check_battery.py
+	HOSTCC="$(HOSTCC)" python3 -B ../../../../scripts/bl8000/check_charger.py
+	HOSTCC="$(HOSTCC)" python3 -B ../../../../scripts/bl8000/check_divider.py
+	HOSTCC="$(HOSTCC)" python3 -B ../../../../scripts/bl8000/check_rails.py
+	HOSTCC="$(HOSTCC)" python3 -B ../../../../scripts/bl8000/check_usb_meter.py
 	python3 -B test_pack.py -v
 
 $(OUT)/press-test: test_press.c press.h Makefile

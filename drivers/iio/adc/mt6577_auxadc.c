@@ -17,6 +17,8 @@
 #include <linux/err.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
+#include <linux/sizes.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
@@ -27,6 +29,8 @@
 /* Register definitions */
 #define MT6577_AUXADC_CON0                    0x00
 #define MT6577_AUXADC_CON1                    0x04
+#define MT6577_AUXADC_CON1_SET                0x08
+#define MT6577_AUXADC_CON1_CLR                0x0c
 #define MT6577_AUXADC_CON2                    0x10
 #define MT6577_AUXADC_STA                     BIT(0)
 
@@ -46,7 +50,46 @@ struct mt6577_auxadc_device {
 	void __iomem *reg_base;
 	struct clk *adc_clk;
 	struct mutex lock;
+	bool calibrated_ip;
+	bool suspended;
+	int gain_error;
+	int offset_error;
 };
+
+/* MT6877 uses "mt6768-auxadc", +197c278[5] -> +197c8c0
+ * { sample_data_cali = true, check_global_idle = false }. See
+ * Image +d4fd8..d5110 and MediaTek ruby mt6577_auxadc.c.
+ * The provider is the read-only atag,devinfo snapshot from LK. */
+static int mt6877_auxadc_calibration(struct device *dev,
+				    struct mt6577_auxadc_device *adc)
+{
+	struct nvmem_device *nv;
+	struct device_node *np = dev->of_node;
+	u32 en, ge, oe, offset;
+	__le32 raw;
+	u32 word;
+	int ret;
+
+	if (of_property_read_u32(np, "mediatek,cali-en-bit", &en) || en != 20 ||
+	    of_property_read_u32(np, "mediatek,cali-ge-bit", &ge) || ge != 10 ||
+	    of_property_read_u32(np, "mediatek,cali-oe-bit", &oe) || oe ||
+	    of_property_read_u32(np, "mediatek,cali-efuse-reg-offset", &offset) ||
+	    offset != 0x1c4)
+		return -EINVAL;
+	nv = nvmem_device_get(dev, "mtk_efuse");
+	if (IS_ERR(nv))
+		return PTR_ERR(nv);
+	ret = nvmem_device_read(nv, offset, sizeof(raw), &raw);
+	nvmem_device_put(nv);
+	if (ret != sizeof(raw))
+		return ret < 0 ? ret : -EIO;
+	word = le32_to_cpu(raw);
+	if (word & BIT(en)) {
+		adc->gain_error = (int)((word >> ge) & 0x3ff) - 512;
+		adc->offset_error = (int)((word >> oe) & 0x3ff) - 512;
+	}
+	return 0;
+}
 
 #define MT6577_AUXADC_CHANNEL(idx) {				    \
 		.type = IIO_VOLTAGE,				    \
@@ -98,8 +141,16 @@ static int mt6577_auxadc_read(struct iio_dev *indio_dev,
 
 	mutex_lock(&adc_dev->lock);
 
-	mt6577_auxadc_mod_reg(adc_dev->reg_base + MT6577_AUXADC_CON1,
-			      0, 1 << chan->channel);
+	if (adc_dev->suspended) {
+		mutex_unlock(&adc_dev->lock);
+		return -EHOSTDOWN;
+	}
+	if (adc_dev->calibrated_ip)
+		writel(BIT(chan->channel),
+		       adc_dev->reg_base + MT6577_AUXADC_CON1_CLR);
+	else
+		mt6577_auxadc_mod_reg(adc_dev->reg_base + MT6577_AUXADC_CON1,
+				      0, 1 << chan->channel);
 
 	/* read channel and make sure old ready bit == 0 */
 	ret = readl_poll_timeout(reg_channel, val,
@@ -114,11 +165,17 @@ static int mt6577_auxadc_read(struct iio_dev *indio_dev,
 	}
 
 	/* set bit to trigger sample */
-	mt6577_auxadc_mod_reg(adc_dev->reg_base + MT6577_AUXADC_CON1,
-			      1 << chan->channel, 0);
+	if (adc_dev->calibrated_ip)
+		writel(BIT(chan->channel),
+		       adc_dev->reg_base + MT6577_AUXADC_CON1_SET);
+	else
+		mt6577_auxadc_mod_reg(adc_dev->reg_base + MT6577_AUXADC_CON1,
+				      1 << chan->channel, 0);
 
 	/* we must delay here for hardware sample channel data */
 	udelay(MT6577_AUXADC_SAMPLE_READY_US);
+	if (adc_dev->calibrated_ip)
+		goto poll_channel;
 
 	/* check MTK_AUXADC_CON2 if auxadc is idle */
 	ret = readl_poll_timeout(adc_dev->reg_base + MT6577_AUXADC_CON2, val,
@@ -131,6 +188,7 @@ static int mt6577_auxadc_read(struct iio_dev *indio_dev,
 		goto err_timeout;
 	}
 
+poll_channel:
 	/* read channel and make sure ready bit == 1 */
 	ret = readl_poll_timeout(reg_channel, val,
 				 ((val & MT6577_AUXADC_RDY0) != 0),
@@ -163,7 +221,13 @@ static int mt6577_auxadc_read_raw(struct iio_dev *indio_dev,
 				  int *val2,
 				  long info)
 {
+	struct mt6577_auxadc_device *adc = iio_priv(indio_dev);
+
 	switch (info) {
+	case IIO_CHAN_INFO_RAW:
+		if (!adc->calibrated_ip)
+			return -EINVAL;
+		/* fall through */
 	case IIO_CHAN_INFO_PROCESSED:
 		*val = mt6577_auxadc_read(indio_dev, chan);
 		if (*val < 0) {
@@ -171,6 +235,12 @@ static int mt6577_auxadc_read_raw(struct iio_dev *indio_dev,
 				"failed to sample data on channel[%d]\n",
 				chan->channel);
 			return *val;
+		}
+		if (adc->calibrated_ip) {
+			*val = 4096 * (*val - adc->offset_error) /
+				(4096 + adc->gain_error);
+			if (info == IIO_CHAN_INFO_PROCESSED)
+				*val = *val * 1500 / 4096;
 		}
 		return IIO_VAL_INT;
 
@@ -198,6 +268,9 @@ static int __maybe_unused mt6577_auxadc_resume(struct device *dev)
 	mt6577_auxadc_mod_reg(adc_dev->reg_base + MT6577_AUXADC_MISC,
 			      MT6577_AUXADC_PDN_EN, 0);
 	mdelay(MT6577_AUXADC_POWER_READY_MS);
+	mutex_lock(&adc_dev->lock);
+	adc_dev->suspended = false;
+	mutex_unlock(&adc_dev->lock);
 
 	return 0;
 }
@@ -207,9 +280,12 @@ static int __maybe_unused mt6577_auxadc_suspend(struct device *dev)
 	struct iio_dev *indio_dev = dev_get_drvdata(dev);
 	struct mt6577_auxadc_device *adc_dev = iio_priv(indio_dev);
 
+	mutex_lock(&adc_dev->lock);
+	adc_dev->suspended = true;
 	mt6577_auxadc_mod_reg(adc_dev->reg_base + MT6577_AUXADC_MISC,
 			      0, MT6577_AUXADC_PDN_EN);
 	clk_disable_unprepare(adc_dev->adc_clk);
+	mutex_unlock(&adc_dev->lock);
 
 	return 0;
 }
@@ -235,6 +311,25 @@ static int mt6577_auxadc_probe(struct platform_device *pdev)
 	indio_dev->num_channels = ARRAY_SIZE(mt6577_auxadc_iio_channels);
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6768-auxadc")) {
+		struct iio_chan_spec *channels;
+		unsigned int i;
+
+		if (!of_machine_is_compatible("mediatek,MT6877") || !res ||
+		    res->start != 0x11001000 || resource_size(res) != SZ_4K)
+			return -ENODEV;
+		ret = mt6877_auxadc_calibration(&pdev->dev, adc_dev);
+		if (ret)
+			return ret;
+		channels = devm_kmemdup(&pdev->dev, mt6577_auxadc_iio_channels,
+				       sizeof(mt6577_auxadc_iio_channels), GFP_KERNEL);
+		if (!channels)
+			return -ENOMEM;
+		for (i = 0; i < indio_dev->num_channels; i++)
+			channels[i].info_mask_separate |= BIT(IIO_CHAN_INFO_RAW);
+		indio_dev->channels = channels;
+		adc_dev->calibrated_ip = true;
+	}
 	adc_dev->reg_base = devm_ioremap_resource(&pdev->dev, res);
 	if (IS_ERR(adc_dev->reg_base)) {
 		dev_err(&pdev->dev, "failed to get auxadc base address\n");
@@ -308,6 +403,7 @@ static const struct of_device_id mt6577_auxadc_of_match[] = {
 	{ .compatible = "mediatek,mt2712-auxadc", },
 	{ .compatible = "mediatek,mt7622-auxadc", },
 	{ .compatible = "mediatek,mt8173-auxadc", },
+	{ .compatible = "mediatek,mt6768-auxadc", },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, mt6577_auxadc_of_match);

@@ -12,6 +12,7 @@
 #include <linux/kernel.h>
 #include <linux/of_device.h>
 #include <linux/pinctrl/consumer.h>
+#include <linux/power/bl8000-power.h>
 #include <linux/seq_file.h>
 #include <linux/uaccess.h>
 
@@ -68,23 +69,39 @@ static int ssusb_port0_switch(struct ssusb_mtk *ssusb,
 	return 0;
 }
 
-static void switch_port_to_host(struct ssusb_mtk *ssusb)
+static int switch_port_to_host(struct ssusb_mtk *ssusb)
 {
 	u32 check_clk = 0;
+	int ret;
 
 	dev_dbg(ssusb->dev, "%s\n", __func__);
 
+	if (IS_ENABLED(CONFIG_BL8000_PORT_LAB) && ssusb->bl8000 &&
+	    !bl8000_vbus_ready())
+		return -ENOLINK;
 	ssusb_port0_switch(ssusb, USB2_PORT, true);
 
 	if (ssusb->otg_switch.is_u3_drd) {
 		ssusb_port0_switch(ssusb, USB3_PORT, true);
 		check_clk = SSUSB_U3_MAC_RST_B_STS;
+	} else if (IS_ENABLED(CONFIG_BL8000_PORT_LAB) && ssusb->bl8000) {
+		/* A USB2-only host still needs the xHCI reset released. */
+		check_clk = SSUSB_XHCI_RST_B_STS;
 	}
 
-	ssusb_check_clocks(ssusb, check_clk);
+	/*
+	 * ID_GROUND just cycled port 0 after the initial host clock
+	 * check and xHCI probe. Do not touch the MAC on a failed poll.
+	 * Other boards keep their existing mailbox behaviour.
+	 */
+	ret = ssusb_check_clocks(ssusb, check_clk);
+	if (IS_ENABLED(CONFIG_BL8000_PORT_LAB) && ssusb->bl8000 &&
+	    (ret || !bl8000_vbus_ready()))
+		return ret ?: -ENOLINK;
 
 	/* after all clocks are stable */
 	toggle_opstate(ssusb);
+	return 0;
 }
 
 static void switch_port_to_device(struct ssusb_mtk *ssusb)
@@ -150,19 +167,22 @@ int ssusb_set_vbus(struct otg_switch_mtk *otg_sx, int is_on)
  * switch to host: -> MTU3_VBUS_OFF --> MTU3_ID_GROUND
  * switch to device: -> MTU3_ID_FLOAT --> MTU3_VBUS_VALID
  */
-void ssusb_set_mailbox(struct otg_switch_mtk *otg_sx,
-	enum mtu3_vbus_id_state status)
+int ssusb_set_mailbox(struct otg_switch_mtk *otg_sx,
+		      enum mtu3_vbus_id_state status)
 {
 	struct ssusb_mtk *ssusb =
 		container_of(otg_sx, struct ssusb_mtk, otg_switch);
 	struct mtu3 *mtu = ssusb->u3d;
 	unsigned long flags;
+	int ret;
 
 	dev_dbg(ssusb->dev, "mailbox state(%d)\n", status);
 
 	switch (status) {
 	case MTU3_ID_GROUND:
-		switch_port_to_host(ssusb);
+		ret = switch_port_to_host(ssusb);
+		if (ret)
+			return ret;
 		ssusb_set_vbus(otg_sx, 1);
 		if (ssusb->noise_still_tr)
 			mtu3_setbits(ssusb->mac_base, U3D_MT6877_USB2_20,
@@ -205,6 +225,7 @@ void ssusb_set_mailbox(struct otg_switch_mtk *otg_sx,
 	default:
 		dev_err(ssusb->dev, "invalid state\n");
 	}
+	return 0;
 }
 
 static void ssusb_id_work(struct work_struct *work)
@@ -365,6 +386,10 @@ static int ssusb_vbus_show(struct seq_file *sf, void *unused)
 	struct ssusb_mtk *ssusb = sf->private;
 	struct otg_switch_mtk *otg_sx = &ssusb->otg_switch;
 
+	if (!otg_sx->vbus) {
+		seq_puts(sf, "no VBUS source regulator\n");
+		return 0;
+	}
 	seq_printf(sf, "vbus state: %s\n(echo on/off)\n",
 		regulator_is_enabled(otg_sx->vbus) ? "on" : "off");
 

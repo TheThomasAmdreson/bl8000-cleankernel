@@ -13,6 +13,7 @@ obj-$(CONFIG_FB_WMT_GE_ROPS)   += wmt_ge_rops.o
 # Hardware specific drivers go first
 obj-$(CONFIG_FB_BL8000_LK)        += bl8000-lk.o bl8000-panel.o bl8000-dsi.o
 obj-$(CONFIG_FB_BL8000_LK)        += bl8000-ovl.o bl8000-bandwidth.o
+obj-$(CONFIG_FB_BL8000_LK)        += bl8000-touch-state.o
 obj-$(CONFIG_FB_AMIGA)            += amifb.o c2p_planar.o
 obj-$(CONFIG_FB_ARC)              += arcfb.o
 obj-$(CONFIG_FB_CLPS711X)	  += clps711x-fb.o

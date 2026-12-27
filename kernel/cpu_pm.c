@@ -20,6 +20,7 @@
 #include <linux/module.h>
 #include <linux/notifier.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/syscore_ops.h>
 
 static ATOMIC_NOTIFIER_HEAD(cpu_pm_notifier_chain);
@@ -181,6 +182,13 @@ static int cpu_pm_suspend(void)
 {
 	int ret;
 
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	/* Each CPU has already entered CPU_PM in the board s2idle path.
+	 * The last CPU owns only the shared part of this transition.
+	 */
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
+		return cpu_cluster_pm_enter();
+#endif
 	ret = cpu_pm_enter();
 	if (ret)
 		return ret;
@@ -192,6 +200,10 @@ static int cpu_pm_suspend(void)
 static void cpu_pm_resume(void)
 {
 	cpu_cluster_pm_exit();
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
+		return;
+#endif
 	cpu_pm_exit();
 }
 

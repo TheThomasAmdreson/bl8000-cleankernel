@@ -15,6 +15,7 @@
 #include <linux/proc_fs.h>
 
 #include "ext4.h"
+#include "bl8000-nv.h"
 #include "ext4_jbd2.h"
 
 typedef enum {
@@ -390,6 +391,14 @@ int ext4_register_sysfs(struct super_block *sb)
 	int err;
 
 	init_completion(&sbi->s_kobj_unregister);
+#ifdef CONFIG_BL8000_NVDATA_RO
+	/* Preserve the reference lifecycle without publishing calibration
+	 * mount parameters or per-filesystem attribute controls. */
+	if (sb->s_type == &bl8000_nv_type) {
+		kobject_init(&sbi->s_kobj, &ext4_sb_ktype);
+		return 0;
+	}
+#endif
 	err = kobject_init_and_add(&sbi->s_kobj, &ext4_sb_ktype, ext4_root,
 				   "%s", sb->s_id);
 	if (err) {
@@ -416,6 +425,10 @@ void ext4_unregister_sysfs(struct super_block *sb)
 {
 	struct ext4_sb_info *sbi = EXT4_SB(sb);
 
+#ifdef CONFIG_BL8000_NVDATA_RO
+	if (sb->s_type == &bl8000_nv_type)
+		return;
+#endif
 	if (sbi->s_proc)
 		remove_proc_subtree(sb->s_id, ext4_proc_root);
 	kobject_del(&sbi->s_kobj);

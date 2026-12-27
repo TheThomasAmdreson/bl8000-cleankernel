@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: GPL-2.0-only
+source "drivers/misc/mediatek/connectivity/connfem/Kconfig"
+source "drivers/misc/mediatek/connectivity/conninfra/Kconfig"
+source "drivers/misc/mediatek/connectivity/wmt/Kconfig"
+
+config BL8000_MD1
+	bool "Blackview BL8000 native MD1 via LK and CCCI"
+	depends on MACH_MT6877 && ARM64 && OF_RESERVED_MEM && NET
+	depends on BL8000_SIM && BL8000_POWER && MT6877_CLKBUF
+	depends on MTK_TINYSYS_SSPM_SUPPORT
+	depends on MEDIATEK_MT6577_AUXADC=y && MTK_DEVINFO
+	depends on REGULATOR_MT6315=y && REGULATOR_MT6359P=y
+	depends on MFD_MT6358=y && MFD_SYSCON && COMMON_CLK_MT6877
+	depends on PM_SLEEP && GPIOLIB && OF_GPIO
+	help
+	  Native MD1 control for MT6877 generation 6297. Only consumes
+	  the verified LK handoff. No mobile service starts at boot.
+	  Explicit preparation and the local CCCI filesystem are required.
+
+if BL8000_MD1
+
+config BL8000_MD_VOICE
+	bool "BL8000 MD1 handset speech control"
+	depends on SND_SOC_MT6877_MT6359 && FW_LOADER=y
+	help
+	  Exclusive channel 4/5 speech control on CCIF. Only the verified
+	  Gen95 RCV-dependent stock parameters are accepted. No audio sample
+	  or raw shared-memory access is provided to the native client.
+
+config MTK_CCCI_DEVICES
+	def_bool y
+
+config MTK_ECCCI_DRIVER
+	def_bool y
+
+config MTK_ECCCI_C2K
+	def_bool y
+
+config MTK_MD1_SUPPORT
+	int
+	default 25
+
+config MTK_MD3_SUPPORT
+	int
+	default 0
+
+config MTK_NET_CCMNI
+	bool "BL8000 MD1 cellular data over DPMAIF"
+	depends on MTK_ECCCI_DRIVER && NETDEVICES && INET
+	help
+	  Register the verified MD1 raw-IP and LAN interfaces. An
+	  explicit SIM data session is still required in userspace.
+
+config BL8000_MD_SCP
+	bool "MD1 shared memory handshake with the MT6877 SCP"
+	depends on MTK_TINYSYS_SCP_SUPPORT && MTK_TINYSYS_SCP_RV_SUPPORT
+	default y
+	help
+	  Advertise the optional SCP mailbox only after its owner reports
+	  a live instance. A mandatory request cannot be silently ignored.
+
+endif

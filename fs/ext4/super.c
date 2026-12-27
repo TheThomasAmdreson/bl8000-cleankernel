@@ -48,6 +48,7 @@
 #include <linux/freezer.h>
 
 #include "ext4.h"
+#include "bl8000-nv.h"
 #include "ext4_extents.h"	/* Needed for trace points definition */
 #include "ext4_jbd2.h"
 #include "xattr.h"
@@ -6207,6 +6208,20 @@ static struct dentry *ext4_mount(struct file_system_type *fs_type, int flags,
 {
 	return mount_bdev(fs_type, flags, dev_name, data, ext4_fill_super);
 }
+
+#ifdef CONFIG_BL8000_NVDATA_RO
+/* A kernel-private mount over an already guarded, read-only bdev.
+ * No option string, journal device or path comes from the caller. */
+int bl8000_nv_fill_super(struct super_block *sb)
+{
+	char options[] = "noload,nodiscard,noinit_itable,errors=remount-ro";
+
+	if (sb->s_type != &bl8000_nv_type || !sb_rdonly(sb) ||
+	    !bdev_read_only(sb->s_bdev) || !(sb->s_flags & SB_KERNMOUNT))
+		return -EROFS;
+	return ext4_fill_super(sb, options, 1);
+}
+#endif
 
 #if !defined(CONFIG_EXT2_FS) && !defined(CONFIG_EXT2_FS_MODULE) && defined(CONFIG_EXT4_USE_FOR_EXT2)
 static inline void register_as_ext2(void)

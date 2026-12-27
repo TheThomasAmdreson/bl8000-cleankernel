@@ -10,6 +10,12 @@ import tempfile
 here = Path(__file__).resolve().parent
 src = here.parents[4]
 kms = (src / 'drivers/gpu/drm/bl8000-kms.c').read_text()
+register = kms[kms.index('static int bl_register('):]
+assert 'allow_fb_modifiers = true' not in register
+assert 'formats, ARRAY_SIZE(formats), NULL, &kms->connector' in ' '.join(register.split())
+fb_create = kms[kms.index('static struct drm_framebuffer *\nbl_fb_create('):
+                kms.index('static enum drm_mode_status\nbl_mode_valid(')]
+assert 'cmd->flags ||' in fb_create and 'cmd->modifier[0] != DRM_FORMAT_MOD_LINEAR' in fb_create
 fb = (src / 'drivers/video/fbdev/bl8000-lk.c').read_text()
 code = (here / 'kms_io.c.in').read_text()
 code = code.replace('/* FRAME */', fb[fb.index('static void bl8000_push_rows('):

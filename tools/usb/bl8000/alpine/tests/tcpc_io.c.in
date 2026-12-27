@@ -1,0 +1,1063 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Exclusive simulation. No access to a physical bus or system device. */
+#include <assert.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <errno.h>
+#include <sys/types.h>
+typedef uint8_t u8;
+typedef uint16_t u16, __le16;
+typedef uint32_t u32, __le32;
+typedef uint64_t u64;
+typedef u32 atomic_t;
+#define ATOMIC_INIT(x) (x)
+#define atomic_inc_return(x) (++*(x))
+#define BIT(n) (1UL<<(n))
+#define __packed __attribute__((packed))
+#define min(a,b) ((a)<(b)?(a):(b))
+#define max(a,b) ((a)>(b)?(a):(b))
+#define cpu_to_le16(v) (v)
+#define le16_to_cpu(v) (v)
+#ifndef ENOTSUPP
+#define ENOTSUPP 524
+#endif
+#ifndef EREMOTEIO
+#define EREMOTEIO 121
+#endif
+#define CAP_SYS_ADMIN 1
+#define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
+#define CONFIG_BL8000_PORT_LAB 1
+#define TYPEC_SOURCE 1
+#define TYPEC_SINK 0
+#define TYPEC_HOST 1
+#define TYPEC_DEVICE 0
+#define NSEC_PER_MSEC 1000000ULL
+#define scnprintf snprintf
+#define PAGE_SIZE 4096
+#define GFP_KERNEL 0
+#define IS_ENABLED(x) 1
+#define dev_err_ratelimited(...) ((void)0)
+#define dev_err(...) ((void)0)
+#define dev_dbg(...) ((void)0)
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,y) ((x)=(y))
+#define __ATTR(name,mode,get,set) {mode}
+#define container_of(p,T,m) ((T*)((char*)(p)-offsetof(T,m)))
+#define to_delayed_work(p) container_of(p,struct delayed_work,work)
+#define sysfs_notify(...) ((void)0)
+#define div_u64(x,y) ((x)/(y))
+#define __pm_stay_awake(w) ((void)0)
+#define __pm_relax(w) ((void)0)
+#define down(x) ((void)0)
+#define up(x) ((void)0)
+#define udelay(n) ((void)0)
+#define dev_get_drvdata(d) ((d)->data)
+#define devm_add_action_or_reset(d,fn,p) 0
+#define wakeup_source_register(d,str) (&ws)
+#define msecs_to_jiffies(ms) (ms)
+
+static u64 now_ms;
+#define ktime_get_boot_ns() (now_ms*NSEC_PER_MSEC)
+#define usleep_range(n,m) (now_ms+=((n)/1000))
+#define msleep(n) (now_ms+=(n))
+static bool privileged=true;
+#define capable(x) (privileged)
+static bool sysfs_streq(const char *buf,const char *key)
+{
+    return !strcmp(buf,key)||(!strncmp(buf,key,strlen(key))&&!strcmp(buf+strlen(key),"\n"));
+}
+static u16 get_unaligned_le16(const void *buf)
+{
+    const u8 *p=buf;return p[0] | ((u16)p[1]<<8);
+}
+static u32 get_unaligned_le32(const void *buf)
+{
+    const u8 *p=buf;return get_unaligned_le16(p)|((u32)get_unaligned_le16(p+2)<<16);
+}
+static void put_unaligned_le16(u16 v,void *buf)
+{
+    u8 *p=buf;p[0]=(u8)v;p[1]=(u8)(v>>8);
+}
+static void put_unaligned_le32(u32 v,void *buf)
+{
+    u8 *p=buf;put_unaligned_le16(v,p);put_unaligned_le16(v>>16,p+2);
+}
+
+/* HEADERS */
+
+struct device_node { int invalid; };
+struct device { void *data;struct device_node *of_node; };
+struct device_attribute {int mode;};
+struct i2c_adapter {int nr;};
+struct i2c_client {struct device dev;struct i2c_adapter *adapter;int addr;};
+struct work_struct {void (*cb)(struct work_struct *);};
+struct delayed_work {struct work_struct work;unsigned ms;bool pending;};
+struct semaphore {int v;};
+struct wakeup_source {int v;};
+static struct wakeup_source ws;
+struct mutex {bool held;};
+struct completion {bool done;};
+struct mt6877_typec {
+    struct device *dev;struct mt6360_tcpc *chip;int port,wq;
+    struct mt6877_cc_sample cc;
+    struct delayed_work debounce,low_power;bool wait_vbus,lpm,norp_pending;
+    enum mt6877_typec_state state;
+};
+typedef int spinlock_t;
+#define spin_lock(l) assert(!(*l)++)
+#define spin_unlock(l) assert(--(*l)==0)
+#define mutex_init(m) ((m)->held=false)
+#define mutex_trylock(m) ((m)->held?0:((m)->held=true))
+#define mutex_unlock(m) ((m)->held=false)
+#define init_completion(c) ((c)->done=false)
+#define reinit_completion(c) ((c)->done=false)
+#define complete(c) ((c)->done=true)
+static bool try_wait_for_completion(struct completion *c){
+    bool done=c->done;c->done=false;return done;
+}
+#define INIT_WORK(w,f) ((w)->cb=(f))
+#define INIT_DELAYED_WORK(w,f) INIT_WORK(&(w)->work,f)
+#define cancel_delayed_work(w) ((w)->pending=false)
+#define cancel_delayed_work_sync(w) cancel_delayed_work(w)
+#define system_unbound_wq 42
+static struct work_struct *delayed;
+static bool defer,fail_queue;
+static int queue_work(int q,struct work_struct *w)
+{
+    if(q==system_unbound_wq && fail_queue)return 0;
+    if(q==system_unbound_wq && defer) {assert(!delayed);delayed=w;}
+    else w->cb(w);
+    return 1;
+}
+static void flush_work(struct work_struct *w)
+{
+    if(delayed==w){delayed=NULL;w->cb(w);}
+}
+static void mod_delayed_work(int q,struct delayed_work *w,unsigned ms)
+{
+    w->pending=true;w->ms=ms;
+}
+
+static struct device_node board;
+static struct i2c_adapter adapter;
+static struct i2c_client client;
+static int puts_count;
+#define of_device_is_compatible(np,s) ((np)==&board)
+#define of_get_child_by_name(np,n) ((np)==&board?&board:NULL)
+#define of_node_put(np) (puts_count++)
+static int of_property_count_u32_elems(struct device_node *np,const char *key)
+{
+    if(!strcmp(key,"mt6360pd,intr_gpio"))return np->invalid==9?2:3;
+    return np->invalid==10?2:1;
+}
+static int of_property_read_u32_index(struct device_node *np,const char *key,
+                                      int idx,u32 *value)
+{
+    if(strcmp(key,"mt6360pd,intr_gpio")||idx<1||idx>2)return -EINVAL;
+    *value=(idx==1?5:0)+(np->invalid==10+idx);
+    return 0;
+}
+static int of_property_read_u32(struct device_node *np,const char *key,u32 *val)
+{
+    static const char *const names[]={"mt-tcpc,role_def","mt6360pd,intr_gpio_num",
+        "pd,vid","pd,pid","pd,source-pdo-size","pd,source-pdo-data",
+        "pd,sink-pdo-size","pd,sink-pdo-data"};
+    static const u32 values[]={5,5,0x29cf,0x6360,1,0x19096,1,0x190c8};
+    for(unsigned i=0;i<ARRAY_SIZE(names);i++){
+        if(!strcmp(key,names[i])){
+            *val=values[i]+(np->invalid==(int)i+1);return 0;
+        }
+    }
+    return -EINVAL;
+}
+static u8 regs[256];
+static int calls,fail_from,fail_to,delay_fifo,late_read;
+static bool fail_clear,fail_tx;
+static int resets,tx_count;
+static unsigned last_type,tx_index;
+static u32 last_word;
+static bool i2c_fail(void) {calls++;return calls>=fail_from && calls<=fail_to;}
+static int i2c_smbus_write_i2c_block_data(struct i2c_client *c,u8 reg,u8 len,const u8 *data)
+{
+    assert(len>1 && len<=32 && reg+len<256);
+    if(i2c_fail())return -EIO;
+    if(reg==TCPC_ALERT||reg==MT6360_MT_INT1){
+        if(fail_clear)return -EIO;
+        for(unsigned i=0;i<len;i++)regs[reg+i]&=~data[i];
+    }else if(reg==TCPC_TX_BYTE_CNT){
+        now_ms+=delay_fifo;
+        assert(data[0]+1==len && (len==3 || len==7));
+        memcpy(regs+reg,data,len);
+    }else{
+        assert(reg==TCPC_ALERT_MASK);
+        memcpy(regs+reg,data,len);
+    }
+    return 0;
+}
+static int i2c_smbus_read_i2c_block_data(struct i2c_client *c,u8 reg,u8 len,u8 *data)
+{
+    assert(len>1 && len<=32 && reg+len<256);
+    if(i2c_fail())return -EIO;
+    memcpy(data,regs+reg,len);
+    return len;
+}
+static int i2c_smbus_write_byte_data(struct i2c_client *c,u8 reg,u8 value)
+{
+    if(i2c_fail())return -EIO;
+    if(reg==TCPC_TRANSMIT){
+        if(value==TCPC_TX_HARD_RESET){resets++;return 0;}
+        assert(value==0x20 || value==0x30);
+        u16 hdr=get_unaligned_le16(regs+TCPC_TX_HDR);
+        assert(!(hdr&(PD_HEADER_PWR_ROLE|PD_HEADER_DATA_ROLE|PD_HEADER_EXT_HDR)));
+        tx_count++;
+        last_type=pd_header_type(hdr);tx_index=pd_header_msgid(hdr);
+        last_word=pd_header_cnt(hdr)?get_unaligned_le32(regs+TCPC_TX_DATA):0;
+        if(fail_tx)return -EIO;
+    }
+    if(reg==TCPC_FAULT_STATUS)regs[reg]&=~value;
+    else regs[reg]=value;
+    return 0;
+}
+static int i2c_smbus_read_byte_data(struct i2c_client *c,u8 reg)
+{
+    if(i2c_fail())return -EIO;
+    if(late_read){now_ms+=late_read;return late_read==1?-ETIMEDOUT:-EIO;}
+    return regs[reg];
+}
+
+/* TCPC */
+static struct mt6360_tcpc chip;
+static bool configured,usb_idle,pm_idle;
+static bool supplying,ready,as_source,as_host,sink,session_pps;
+static int host_starts,host_stops,disables,enable_attempts,release_count;
+static int attempted_high,measurements,contracts,stops,visible;
+static int fault_prepare,fault_enable,fault_check,fault_disable,fault_release;
+static int fault_mux,fault_typec,fault_host,fault_end;
+static int fault_sink_prepare,fault_sink_stop,fault_offer,fault_contract,fault_tick,fault_status;
+static bool stale_soc, fail_probe, probed;
+static u32 owner,next_mv,next_ma;
+static int mt6877_typec_rescan(struct mt6877_typec *tc)
+{
+    int ret=mt6360_read_cc(tc->chip,&tc->cc);
+    if(!ret){
+        tc->state=tc->cc.vbus ? MT6877_ATTACHED_SNK:MT6877_UNATTACHED_SNK;
+        if(!tc->cc.vbus)configured=false;
+    }
+    return ret;
+}
+static int mt6877_port_u3(int port,bool a,bool b){return (a||b)?fault_mux:0;}
+static int mt6877_port_trial(int port,bool src,bool data,bool cc2)
+{
+    if(fault_typec)return fault_typec;
+    visible++;return 0;
+}
+static int mt6877_port_trial_end(int port){if(visible)visible--;return fault_end;}
+static bool bl8000_usb_configured(void){return configured;}
+static int bl8000_usb_idle(void){return usb_idle ? 0:-EBUSY;}
+static int bl8000_power_idle(void){return pm_idle ? 0:-EBUSY;}
+static int bl8000_vbus_prepare(u32 session)
+{
+    assert(session && !owner && !supplying && !sink && usb_idle && pm_idle);
+    assert(!(regs[TCPC_POWER_STATUS]&TCPC_POWER_STATUS_VBUS_PRES));
+    if(fault_prepare)return fault_prepare;
+    owner=session;as_source=true;return 0;
+}
+static int bl8000_vbus_enable(u32 session)
+{
+    assert(session==owner && as_source && !supplying && !sink);
+    assert(regs[TCPC_POWER_STATUS]==0 && regs[MT6360_MT_ST1]==MT6360_VSAFE0V);
+    assert((regs[TCPC_ROLE_CTRL]==9 && regs[TCPC_CC_STATUS]==2) ||
+           (regs[TCPC_ROLE_CTRL]==6 && regs[TCPC_CC_STATUS]==8));
+    enable_attempts++;supplying=true;
+    return fault_enable;
+}
+static int bl8000_vbus_check(u32 session)
+{
+    if(fault_check)return fault_check;
+    assert(session==owner && supplying && as_source);
+    assert(regs[TCPC_POWER_STATUS]&TCPC_POWER_STATUS_VBUS_PRES);
+    ready=true;return 0;
+}
+static int bl8000_vbus_disable(void)
+{
+    disables++;
+    if(fault_disable)return fault_disable;
+    ready=false;supplying=false;return 0;
+}
+static int bl8000_vbus_release(u32 session)
+{
+    assert(owner==session&&!supplying);
+    if(fault_release)return fault_release;
+    release_count++;owner=0;as_source=false;return 0;
+}
+static bool bl8000_vbus_active(void){return supplying;}
+static bool bl8000_vbus_ready(void){return ready;}
+static int bl8000_usb_host(bool enable,bool cc2)
+{
+    if(!enable){
+        assert(disables>0);
+        as_host=false;host_stops++;return 0;
+    }
+    assert(ready && supplying && as_source && !sink);
+    assert(cc2==(regs[TCPC_CC_STATUS]==8));
+    host_starts++;as_host=true;return fault_host;
+}
+static int bl8000_sink_prepare(u32 session)
+{
+    assert(session && !owner && !supplying && !as_host && !sink);
+    if(fault_sink_prepare)return fault_sink_prepare;
+    owner=session;sink=true;return 0;
+}
+static int bl8000_sink_offer(u32 session,u32 lo,u32 hi,u32 max,u32 *mv,u32 *ma)
+{
+    assert(session==owner&&sink&&!supplying&&!as_host&&contracts);
+    assert(lo==6800&&hi==11000&&max==3000);
+    *mv=next_mv;*ma=next_ma;
+    return fault_offer;
+}
+static int bl8000_sink_status(u32 session,u32 mv,u32 ma,u8 flags)
+{
+    assert(session==owner&&sink&&!supplying&&mv&&!(flags&~2));
+    measurements++;return fault_status;
+}
+static bool bl8000_sink_pps_probe_ready(u32 session)
+{
+    assert(session==owner&&sink&&contracts==1&&!session_pps&&!probed);
+    if(fail_probe)return false;
+    probed=true;return true;
+}
+static bool bl8000_sink_pps_ready(u32 session,u32 mv,u32 ma)
+{
+    assert(session==owner&&sink&&mv==next_mv&&ma==next_ma);
+    assert(probed&&contracts>=2);return !stale_soc;
+}
+static int bl8000_sink_contract(u32 session,u32 mv,u32 ma,bool pps)
+{
+    assert(session==owner&&sink&&!supplying);
+    if(pps)assert(measurements&&mv>=6800&&mv<=11000&&ma>=1000&&ma<=3000);
+    else assert(mv==5000&&ma==500);
+    contracts++;session_pps=pps;return fault_contract;
+}
+static int bl8000_sink_tick(u32 session,u32 *mv,u32 *ma)
+{
+    assert(session==owner && sink && !supplying);
+    if(session_pps){*mv=next_mv;*ma=next_ma;}
+    return fault_tick;
+}
+static int bl8000_sink_stop(void)
+{
+    stops++;session_pps=false;return fault_sink_stop;
+}
+static int bl8000_sink_release(u32 session)
+{
+    assert(stops&&session==owner&&!supplying&&!as_host);
+    if(fault_release)return fault_release;
+    release_count++;sink=false;owner=0;return 0;
+}
+static void *devm_kzalloc(struct device *d,size_t n,int g);
+
+/* PORT */
+
+static struct mt6360_trial trial;
+static void *devm_kzalloc(struct device *d,size_t n,int g)
+{
+    assert(n==sizeof(trial));
+    memset(&trial,0,n);
+    return &trial;
+}
+
+static void levels(unsigned cc1,unsigned cc2,bool vbus,bool safe0)
+{
+    regs[TCPC_CC_STATUS]=cc1|(cc2<<2);
+    regs[TCPC_POWER_STATUS]=vbus?TCPC_POWER_STATUS_VBUS_PRES:0;
+    regs[MT6360_MT_ST1]=safe0?MT6360_VSAFE0V:0;
+}
+
+static void start(void)
+{
+    now_ms=10000;
+    memset(regs,0,sizeof(regs));
+    memset(&chip,0,sizeof(chip));
+    memset(&client,0,sizeof(client));
+    chip.client=&client;chip.rp_level=1;chip.tc.chip=&chip;
+    client.dev.data=&chip;client.dev.of_node=&board;client.addr=0x4e;
+    adapter.nr=5;client.adapter=&adapter;chip.ready=chip.attrs=true;
+    chip.view.mode="sink";chip.view.phase=chip.view.last="idle";
+    board.invalid=0;privileged=true;puts_count=0;
+    bl_init(&chip,&board,0x3493);
+    assert(chip.trial==&trial&&trial.enabled&&chip.view.capable);
+    assert(dev_attr_port_command.mode==0200);
+    delayed=NULL;defer=fail_queue=false;
+    calls=fail_from=fail_to=resets=tx_count=0;
+    delay_fifo=late_read=0;
+    last_word=last_type=tx_index=0;
+    fail_tx=fail_clear=stale_soc=fail_probe=probed=false;
+    host_starts=host_stops=disables=enable_attempts=release_count=0;
+    attempted_high=measurements=contracts=stops=visible=0;
+    fault_prepare=fault_enable=fault_check=fault_disable=fault_release=0;
+    fault_mux=fault_typec=fault_host=fault_end=0;
+    fault_sink_prepare=fault_sink_stop=fault_offer=fault_contract=fault_tick=fault_status=0;
+    owner=0;next_mv=8200;next_ma=1000;
+    supplying=ready=as_source=as_host=sink=session_pps=false;
+    configured=true;pm_idle=usb_idle=false;
+    regs[TCPC_ROLE_CTRL]=0x1a;
+    put_unaligned_le16(0x8203,regs+TCPC_ALERT_MASK);
+    levels(1,0,true,false);
+    assert(!mt6877_typec_rescan(&chip.tc));
+}
+
+static int command(const char *s)
+{
+    int ret=port_command_store(&client.dev,NULL,s,strlen(s));
+    return ret<0?ret:0;
+}
+static void alert(u16 bits){put_unaligned_le16(bits,regs+TCPC_ALERT);}
+static void advance(unsigned msec)
+{
+    now_ms+=msec;
+    trial.timer.pending=false;
+    bl_timer(&trial.timer.work);
+}
+static void snapshot(const char *needle)
+{
+    char s[PAGE_SIZE];int before=calls;
+    ssize_t n=port_state_show(&client.dev,NULL,s);
+    assert(n>0&&n<576&&strstr(s,needle)&&before==calls);
+}
+static void gap(const char *cmd)
+{
+    start();assert(!command(cmd));
+    assert(trial.step==BL_DETACH&&!trial.held&&!owner);
+    assert(command(cmd)==-EBUSY);
+    advance(77);
+    assert(trial.step==BL_DETACH && !owner && !enable_attempts);
+    levels(0,0,false,true);advance(1);
+    assert(trial.step==BL_GAP&&!trial.held);
+    advance(110);assert(!trial.held);
+    usb_idle=true;advance(11);assert(!trial.held);
+    pm_idle=true;advance(11);assert(trial.held);
+}
+static void closed(void)
+{
+    levels(0,0,false,true);
+    for(int i=0;i<5&&trial.mode!=BL_SINK;i++)advance(150);
+    assert(trial.mode==BL_SINK && trial.step==BL_IDLE && !trial.held);
+    assert(!owner&&!as_host&&!supplying&&!ready&&!sink&&!visible);
+    assert(regs[TCPC_ROLE_CTRL]==0x1a);
+    assert(get_unaligned_le16(regs+TCPC_ALERT_MASK)==0x8203);
+    assert(!regs[TCPC_RX_DETECT]);
+}
+static void src_candidate(bool otg,bool cc2)
+{
+    gap(otg?"arm-otg":"arm-source");
+    assert(trial.step==BL_RESERVE);
+    advance(15);assert(trial.step==BL_WAIT_RD&&owner&&regs[TCPC_ROLE_CTRL]==5);
+    levels(cc2?0:2,cc2?2:0,false,true);
+    advance(10);assert(trial.step==BL_RD);
+    advance(119);assert(!supplying);
+}
+static void src_enabled(bool otg,bool cc2)
+{
+    src_candidate(otg,cc2);
+    advance(1);
+    assert(trial.step==BL_RISE&&supplying&&!host_starts);
+    levels(cc2?0:2,cc2?2:0,true,false);
+    advance(10);assert(trial.step==BL_VERIFY&&!host_starts);
+    advance(10);
+    if(otg)advance(10);
+    assert(trial.step==BL_ACTIVE && as_host==otg && ready);
+}
+static void test_sources(void)
+{
+    for(int otg=0;otg<2;otg++)for(int pol=0;pol<2;pol++){
+        src_enabled(otg,pol);
+        snapshot(otg?"source=1 host=1":"source=1 host=0");
+        snapshot(otg?"seen=3":"seen=1");
+        advance(205);
+        assert(as_host==otg&&enable_attempts==1);
+        levels(0,0,true,false);alert(TCPC_ALERT_CC_STATUS);advance(1);
+        assert(!supplying&&disables&&trial.step==BL_STOPPING);
+        assert(!host_stops);advance(12);assert(!as_host&&host_stops==otg);
+        assert(owner);closed();
+        assert(release_count==1);
+    }
+    for(int cc=0;cc<16;cc++)for(int power=0;power<4;power++) {
+        gap("arm-otg");advance(10);
+        levels(cc&3,cc>>2,power&1,power&2);
+        advance(1);advance(140);
+        assert(enable_attempts==((cc==2||cc==8)&&power==2));
+        command("stop");closed();
+    }
+
+    src_candidate(true,false);
+    levels(2,0,true,false);advance(1);
+    assert(!enable_attempts);closed();
+
+    src_candidate(true,false);
+    alert(TCPC_ALERT_CC_STATUS);advance(2);assert(!enable_attempts);
+    advance(119);assert(!enable_attempts);advance(1);assert(enable_attempts);
+    advance(300);assert(!supplying&&trial.error==-ETIMEDOUT);closed();
+
+    src_candidate(true,false);fault_enable=-EIO;advance(1);
+    assert(disables&&!supplying&&!host_starts);closed();
+
+    src_candidate(true,true);fault_mux=-EIO;advance(1);
+    assert(!enable_attempts&&!supplying);closed();
+
+    src_candidate(true,false);advance(1);levels(2,0,true,false);
+    fault_check=-EIO;advance(1);advance(1);
+    assert(!supplying&&!host_starts);closed();
+
+    /* The final Rd looks unchanged after a fast replug. The CC edge
+     * must still stop the source, even during its first VBUS rise.
+     */
+    src_candidate(true,false);advance(1);levels(2,0,true,false);
+    alert(TCPC_ALERT_CC_STATUS|TCPC_ALERT_POWER_STATUS);advance(1);
+    assert(trial.error==-ENOLINK&&!supplying&&!host_starts);closed();
+    src_candidate(false,false);advance(1);levels(2,0,true,false);
+    alert(TCPC_ALERT_POWER_STATUS);advance(1);advance(1);
+    assert(trial.step==BL_ACTIVE&&supplying);command("stop");closed();
+
+    src_candidate(true,false);advance(1);levels(2,0,true,false);
+    fault_host=-EIO;advance(1);advance(1);advance(1);
+    assert(!supplying&&host_starts);closed();assert(host_stops==1);
+
+    src_candidate(true,false);advance(1);levels(2,0,true,false);
+    fault_typec=-EIO;advance(1);advance(1);
+    assert(!supplying&&!host_starts);closed();
+
+    src_candidate(true,false);advance(1);levels(2,0,true,false);
+    advance(1);defer=true;advance(1);assert(delayed&&!host_starts);
+    levels(0,0,true,false);advance(1);assert(!supplying&&!host_starts);
+    flush_work(delayed);closed();assert(host_stops&&!host_starts);
+
+    src_candidate(false,false);advance(1);levels(2,0,true,false);
+    defer=true;advance(1);assert(delayed&&!ready);
+    assert(!command("stop"));assert(!supplying);flush_work(delayed);closed();
+
+    src_enabled(true,false);advance(BL_RUN_MS);
+    assert(!supplying);closed();
+
+    src_enabled(true,false);fault_check=-EIO;advance(BL_CHECK_MS);
+    assert(!supplying);closed();
+
+    src_enabled(false,false);fault_disable=-EIO;
+    assert(!command("stop"));assert(supplying&&owner);
+    for(int i=0;i<5;i++)advance(200);
+    assert(trial.step==BL_BLOCKED&&owner);
+    assert(command("arm-otg")==-EBUSY);
+    fault_disable=0;assert(!command("stop"));closed();
+
+    src_enabled(true,false);levels(0,0,false,true);
+    chip.ready=false;bl_shutdown(&chip);
+    assert(!supplying&&!owner&&!as_host&&host_stops);
+
+    src_enabled(false,true);
+    levels(0,0,true,false);
+    advance(1);
+    for(int k=0;k<7;k++)advance(300);
+    assert(!supplying&&trial.step==BL_BLOCKED&&owner);
+    levels(0,0,false,true);
+    advance(251);closed();
+
+    /* TCPC says safe but CHRDET is still asserted. A transport error
+     * must not receive the same passive recovery permission.
+     */
+    for(int residual=0;residual<=1;residual++){
+        src_enabled(false,true);assert(!command("stop"));
+        levels(0,0,false,true);fault_release=residual?1:-EAGAIN;
+        for(int k=0;k<8;k++)advance(300);
+        assert(trial.step==BL_BLOCKED&&owner&&trial.draining==!!residual);
+        int cuts=disables;u64 deadline=trial.due;
+        advance(250);assert(disables==cuts&&deadline==trial.due&&!supplying);
+        fault_release=0;advance(251);
+        if(!residual){assert(trial.step==BL_BLOCKED);assert(!command("stop"));}
+        closed();
+    }
+
+    src_enabled(true,false);fault_disable=-EIO;command("stop");
+    advance(51);assert(supplying&&owner&&!as_host);
+    fault_disable=0;closed();
+
+    gap("arm-source");advance(BL_ACTION_MS+1);
+    assert(!enable_attempts);closed();
+    src_candidate(true,false);advance(1);levels(2,0,true,false);
+    advance(1);advance(BL_ACTION_MS+1);
+    assert(!host_starts&&!supplying);closed();
+    src_enabled(false,false);alert(TCPC_ALERT_FAULT);advance(1);
+    assert(!supplying);closed();
+    src_enabled(true,true);regs[MT6360_MT_INT1]=MT6360_VCONN_SHTGND;
+    alert(MT6360_ALERT_VENDOR);advance(1);assert(!supplying);closed();
+}
+static void test_commands(void)
+{
+    start();snapshot("mode=sink phase=idle");
+    assert(!tx_count&&!host_starts&&!enable_attempts);
+    privileged=false;assert(command("arm-otg")==-EPERM);privileged=true;
+    configured=false;assert(command("arm-source")==-ENOTCONN);configured=true;
+    assert(command("pps")==-EINVAL&&command("otg")==-EINVAL);
+    assert(command("arm-otg\\n")==-EINVAL);
+    assert(command("set-vbus 5000")==-EINVAL);
+    assert(port_command_store(&client.dev,NULL,"stop\0!",6)==-EINVAL);
+    assert(!command("arm-otg\n")&&trial.mode==BL_OTG);
+    advance(BL_ARM_MS);assert(!supplying&&!trial.held&&!owner);
+    snapshot("phase=idle");
+    start();assert(!command("pd"));assert(!command("pd-stop"));assert(!trial.held);
+    start();assert(!command("arm-otg"));
+    assert(command("pd-stop")==-EINVAL && trial.mode==BL_OTG);
+    levels(0,0,false,false);advance(30);advance(300);
+    assert(!trial.held);command("stop");
+    start();assert(!command("arm-source"));
+    levels(0,0,false,true);advance(1);levels(3,0,true,false);advance(100);
+    assert(trial.mode==BL_SINK&&!trial.held&&!enable_attempts);
+    start();assert(!command("arm-otg"));
+    levels(0,0,false,true);advance(1);usb_idle=pm_idle=true;
+    chip.edge_generation++;advance(125);assert(!owner&&trial.step==BL_GAP);
+    advance(119);assert(!owner);advance(1);assert(owner);command("stop");closed();
+    for(int i=1;i<=12;i++){board.invalid=i;assert(!bl_identity(&chip,&board,0x3493));}
+    board.invalid=0;assert(!bl_identity(&chip,&board,0x3492));
+    assert(bl_identity(&chip,&board,0x3493));
+    adapter.nr=4;assert(!bl_identity(&chip,&board,0x3493));
+}
+
+
+/* Construct independent wire vectors with unsigned fields, including
+ * the two high PDO type bits. The production driver never sends an APDO.
+ */
+static u32 wire_pps(u32 mv0,u32 mv1,u32 ma)
+{
+    return 0xc0000000U | ((mv0/100U)<<8) | ((mv1/100U)<<17) | (ma/50U);
+}
+static unsigned rx_id,rev,rp;
+static void send_frame(u16 header,const u8 *bytes,u16 status)
+{
+    unsigned n=pd_header_cnt(header)*4;
+    regs[TCPC_RX_BYTE_CNT]=3+n;
+    regs[TCPC_RX_BUF_FRAME_TYPE]=0;
+    put_unaligned_le16(header,regs+TCPC_RX_HDR);
+    if(n)memcpy(regs+TCPC_RX_DATA,bytes,n);
+    alert(status|TCPC_ALERT_RX_STATUS);
+    advance(1);
+}
+static void reply(u8 type,unsigned count,bool ext,const u8 *bytes)
+{
+    u16 hdr=PD_HEADER(type,TYPEC_SOURCE,TYPEC_HOST,rev,rx_id,count,ext);
+    rx_id=(rx_id+1)&7;
+    send_frame(hdr,bytes,trial.pd.tx_busy?TCPC_ALERT_TX_SUCCESS:0);
+}
+static void pending_sink(bool pps)
+{
+    gap(pps?"arm-pps":"pd");
+    assert(trial.step==BL_WAIT_RP&&regs[TCPC_ROLE_CTRL]==0x1a);
+    rp=3;levels(rp,0,true,false);advance(1);advance(119);
+    assert(!owner&&!tx_count&&!sink);
+    rx_id=0;rev=PD_REV30;
+}
+static void caps(u32 first,u32 pps)
+{
+    u8 bytes[8];
+    put_unaligned_le32(first,bytes);
+    put_unaligned_le32(pps,bytes+4);
+    reply(PD_DATA_SOURCE_CAP,pps?2:1,false,bytes);
+}
+static void sink_caps(bool pps)
+{
+    pending_sink(pps);advance(1);
+    assert(sink&&owner&&trial.step==BL_CAPS&&!supplying);
+    assert(get_unaligned_le16(regs+TCPC_ALERT_MASK)==0x867f);
+    assert(regs[MT6360_CLK_CTRL1]==0xca&&regs[MT6360_CLK_CTRL2]==0x54);
+    assert(regs[TCPC_RX_DETECT]==0x21&&regs[TCPC_MSG_HDR_INFO]==2);
+}
+static void request5(bool pps)
+{
+    sink_caps(pps);
+    caps(PDO_FIXED(5000U,3000U,0),wire_pps(3300U,11000U,3000U));
+    assert(trial.step==BL_ACCEPT&&tx_count==1&&tx_index==0);
+    assert(last_type==PD_DATA_REQUEST&&rdo_index(last_word)==1);
+    assert(rdo_op_current(last_word)==500&&rdo_max_current(last_word)==500);
+}
+static void confirm_pd(void)
+{
+    reply(PD_CTRL_ACCEPT,0,false,NULL);
+    assert(trial.step==BL_PS_RDY);
+    reply(PD_CTRL_PS_RDY,0,false,NULL);
+}
+static void confirm5(bool pps)
+{
+    request5(pps);confirm_pd();
+    assert(contracts==1&&trial.pd.mv==5000&&trial.pd.ma==500);
+    assert(trial.pd.contracted&&!trial.pd.pps);
+    assert(trial.step==(pps?BL_ACCEPT:BL_ACTIVE));
+    if(pps){
+        assert(probed&&!trial.pd.high&&tx_index==1);
+        assert(((last_word>>9)&0x7ff)==250 && (last_word&127)==20);
+        assert(rdo_index(last_word)==2);
+    }
+}
+static void send_status(unsigned mv20,unsigned ma50,unsigned flags);
+static void probe5(void)
+{
+    /* Exercise the future path only inside the virtual partner. */
+    confirm5(true);confirm_pd();
+    assert(trial.pd.ceiling_mv==5000);
+    trial.pd.ceiling_mv=BL_MAX_MV;
+    assert(trial.step==BL_STATUS&&trial.pd.probe&&!trial.pd.high);
+    assert(!session_pps&&!measurements&&contracts==1);
+    snapshot("pd=1 pps=1 mv=5000 ma=1000");
+    send_status(250,9,2);
+    assert(trial.step==BL_ACCEPT && trial.pd.probe_ok);
+    assert(rdo_index(last_word)==1&&rdo_op_current(last_word)==500);
+    confirm_pd();
+    assert(contracts==2&&!trial.pd.pps&&!trial.pd.high&&trial.step==BL_OFFER);
+    snapshot("probe_mv=5000 probe_ma=450");
+}
+static void request_pps(void)
+{
+    probe5();advance(2);
+    assert(last_type==PD_DATA_REQUEST&&rdo_index(last_word)==2);
+    assert(((last_word>>9)&0x7ff)==410 && (last_word&127)==20);
+    assert(tx_index==4&&trial.step==BL_ACCEPT&&trial.pd.high);
+    attempted_high++;
+}
+static void send_status(unsigned mv20,unsigned ma50,unsigned flags)
+{
+    u8 payload[8]={0};
+    put_unaligned_le16(PD_EXT_HDR_CHUNKED|4,payload);
+    put_unaligned_le16(mv20,payload+2);
+    payload[4]=ma50;payload[5]=flags;
+    assert(last_type==PD_CTRL_GET_PPS_STATUS);
+    reply(PD_EXT_PPS_STATUS,2,true,payload);
+}
+static void contract_pps(void)
+{
+    request_pps();confirm_pd();
+    assert(trial.step==BL_STATUS&&measurements==0&&contracts==2);
+    send_status(410,19,2);
+    assert(session_pps&&trial.step==BL_ACTIVE&&contracts==3);
+    assert(measurements==1&&trial.pd.mv==8200&&trial.pd.ma==1000);
+    assert(!resets);
+}
+static void test_pd(void)
+{
+    start();
+    int before=calls;
+    late_read=1;
+    assert(mt6360_read8(&chip,TCPC_CC_STATUS)==-ETIMEDOUT&&calls==before+1);
+    late_read=24;
+    assert(mt6360_read8(&chip,TCPC_CC_STATUS)==-EIO&&calls==before+2);
+    late_read=0;
+    sink_caps(false);delay_fifo=100;
+    caps(PDO_FIXED(5000U,3000U,0),0);
+    assert(trial.error==-ETIMEDOUT&&!tx_count);closed();
+    request5(true);delay_fifo=100;confirm_pd();
+    assert(trial.error==-ETIMEDOUT&&tx_count==1&&!probed);closed();
+    /* Physical Rp first, VBUS between ALERT and POWER_STATUS. */
+    gap("pd");levels(3,0,false,true);alert(TCPC_ALERT_CC_STATUS);advance(1);
+    levels(3,0,true,false);advance(120);
+    assert(trial.rise_pending&&!owner&&trial.step==BL_RP);
+    alert(TCPC_ALERT_POWER_STATUS);advance(1);
+    assert(trial.vbus_seen&&!trial.rise_pending&&trial.step==BL_CAPS&&owner);
+    alert(TCPC_ALERT_POWER_STATUS);advance(1);
+    assert(trial.error==-ENOLINK&&!tx_count);closed();
+    gap("pd");levels(3,0,true,false);advance(1);
+    assert(trial.rise_pending);levels(3,0,false,true);advance(1);
+    assert(trial.error==-ENOLINK&&!owner);closed();
+    pending_sink(true);levels(3,0,false,true);advance(1);
+    assert(trial.error==-ENOLINK&&!owner&&!tx_count);closed();
+    pending_sink(false);alert(TCPC_ALERT_POWER_STATUS);advance(1);
+    assert(trial.error==-ENOLINK&&!owner&&!tx_count);closed();
+    gap("arm-pps");levels(0,0,true,false);advance(1);
+    levels(0,0,false,true);advance(1);
+    assert(trial.error==-ENOLINK&&!owner&&!tx_count);closed();
+    confirm5(false);
+    snapshot("pd=1 pps=0 mv=5000 ma=500 apdo=2");
+    assert(!command("pd-stop"));closed();
+    assert(regs[MT6360_CLK_CTRL1]==0x88&&regs[MT6360_CLK_CTRL2]==0x10);
+    assert((regs[BL_PD_RESET]&2)&&!resets&&!measurements);
+    sink_caps(false);rev=PD_REV20;caps(PDO_FIXED(5000U,500U,0),0);
+    assert(regs[TCPC_TRANSMIT]==0x30);
+    confirm_pd();assert(trial.step==BL_ACTIVE&&!trial.pd.caps.apdo);
+    assert(command("pps")==-EINVAL);
+    assert(!command("stop"));closed();
+    confirm5(false);assert(command("pps")==-EINVAL);assert(trial.mode==BL_PD);
+    assert(trial.step==BL_ACTIVE&&!trial.pd.high&&!probed);command("stop");closed();
+    contract_pps();
+    snapshot("pd=1 pps=1 mv=8200 ma=1000 apdo=2");
+    snapshot("seen=60 peak_mv=8200 peak_ma=1000 req_mv=8200 req_ma=1000");
+    snapshot("ps_ok=1 ps_mv=8200 ps_ma=950 ps_flags=2");
+    snapshot("fixed_ma=3000 pps_cap=candidate apdos=1 apdo_min_mv=3300 apdo_max_mv=11000 apdo_ma=3000");
+    for(int i=0;i<24;i++){
+        advance(510);send_status(410,18,2);
+        if(trial.step==BL_ACCEPT){confirm_pd();send_status(410,18,2);}
+        assert(trial.step==BL_ACTIVE&&!trial.error);
+    }
+    assert(measurements>25&&!resets);
+    assert(!command("stop"));advance(1);
+    assert(stops&&trial.returning&&trial.step==BL_ACCEPT);
+    assert(last_type==PD_DATA_REQUEST&&rdo_index(last_word)==1);
+    assert(rdo_op_current(last_word)==500);
+    confirm_pd();assert(!trial.pd.high&&!resets);closed();
+    contract_pps();assert(!command("stop"));assert(trial.returning);
+    advance(1201);assert(stops&&resets==1&&!session_pps);closed();
+
+    contract_pps();advance(512);next_ma=1250;next_mv=8300;
+    send_status(410,20,0);assert(trial.step==BL_ACCEPT);
+    assert(((last_word>>9)&0x7ff)==415&&(last_word&127)==25);
+    confirm_pd();send_status(415,25,0);assert(contracts==4);
+    advance(BL_RUN_MS);advance(1);assert(trial.returning);
+    confirm_pd();closed();
+
+    contract_pps();advance(512);send_status(410,20,4);
+    assert(stops&&resets==1&&!session_pps);closed();
+    contract_pps();levels(0,0,false,true);alert(TCPC_ALERT_POWER_STATUS);advance(3);
+    assert(stops&&!resets&&!session_pps);closed();
+    contract_pps();alert(TCPC_ALERT_RX_HARD_RST);advance(3);
+    assert(stops&&!resets&&!session_pps);closed();
+
+    request5(true);levels(2,0,true,false);confirm_pd();advance(1);
+    assert(trial.step==BL_TX_OK&&tx_count==1);
+    advance(305);assert(stops&&!resets);closed();
+
+    request_pps();reply(PD_CTRL_REJECT,0,false,NULL);
+    assert(stops&&resets==1&&contracts==2);closed();
+    request_pps();advance(PD_T_SENDER_RESPONSE+1);
+    assert(stops&&resets==1&&contracts==2);closed();
+    request_pps();reply(PD_CTRL_ACCEPT,0,false,NULL);
+    advance(PD_T_PS_TRANSITION+1);
+    assert(stops&&resets==1&&contracts==2);closed();
+    request_pps();reply(PD_CTRL_PS_RDY,0,false,NULL);
+    assert(stops&&resets==1&&contracts==2);closed();
+    request_pps();rx_id=7;reply(PD_CTRL_ACCEPT,0,false,NULL);
+    assert(stops&&resets==1);closed();
+
+    request_pps();confirm_pd();send_status(0xffff,20,2);
+    assert(stops&&resets&&contracts==2);closed();
+    request_pps();confirm_pd();send_status(410,0xff,2);
+    assert(stops&&resets&&contracts==2);closed();
+    request_pps();confirm_pd();send_status(410,19,8);
+    assert(stops&&resets&&contracts==2);closed();
+    for(int test=0;test<3;test++){
+        request_pps();
+        alert(test==0?TCPC_ALERT_TX_FAILED:test==1?TCPC_ALERT_TX_DISCARDED:TCPC_ALERT_RX_BUF_OVF);
+        advance(2);assert(stops&&resets==1);closed();
+    }
+    probe5();trial.job.ret=-EAGAIN;advance(2);
+    assert(stops&&!resets&&tx_count==4);closed();
+    request5(true);fault_contract=-ENODEV;confirm_pd();advance(2);
+    assert(stops&&!resets&&tx_count==1);closed();
+    request5(true);defer=true;confirm_pd();assert(delayed);
+    levels(0,0,false,true);advance(1);assert(stops&&!resets);
+    flush_work(delayed);closed();assert(!measurements&&!contracts);
+    sink_caps(false);advance(300);assert(!tx_count&&stops);closed();
+    sink_caps(true);caps(PDO_FIXED(5000U,490U,0),0);
+    assert(!tx_count&&stops);closed();
+
+    for(int n=0;n<4;n++){
+        sink_caps(true);
+        regs[TCPC_RX_BYTE_CNT]=n==0?255:n==1?2:7;
+        regs[TCPC_RX_BUF_FRAME_TYPE]=n==2?1:0;
+        put_unaligned_le16(n==3?0x1081:0x11a1,regs+TCPC_RX_HDR);
+        alert(TCPC_ALERT_RX_STATUS);advance(1);
+        assert(!tx_count&&stops&&trial.step==BL_STOPPING);closed();
+    }
+    probe5();fail_tx=true;advance(1);
+    assert(tx_count==5&&resets==1&&stops);closed();
+    probe5();trial.job.ma=1051;advance(1);
+    assert(tx_count==4&&!resets&&stops);closed();
+    probe5();stale_soc=true;advance(1);
+    assert(tx_count==4&&!resets&&stops&&!trial.pd.high);closed();
+    contract_pps();advance(510);next_ma=1100;stale_soc=true;send_status(410,18,2);
+    assert(stops&&resets==1&&!session_pps);closed();
+    request5(true);fault_contract=-ENODATA;confirm_pd();
+    assert(stops&&!resets&&tx_count==1);closed();
+    request5(true);fail_probe=true;confirm_pd();
+    assert(stops&&!resets&&tx_count==1&&!trial.pd.high);
+    snapshot("deny=probe-pmu");closed();
+    confirm5(true);confirm_pd();send_status(265,9,2);
+    assert(stops&&resets==1&&tx_count==3&&!trial.pd.high);
+    snapshot("deny=probe-status");snapshot("ps_ok=0");closed();
+    confirm5(true);confirm_pd();send_status(250,11,2);
+    assert(stops&&resets==1&&tx_count==3&&!trial.pd.high);
+    snapshot("deny=probe-status");closed();
+    confirm5(true);confirm_pd();send_status(250,5,10);
+    assert(stops&&resets==1&&!trial.pd.probe_ok);closed();
+    confirm5(true);confirm_pd();send_status(250,5,0);
+    reply(PD_CTRL_REJECT,0,false,NULL);
+    assert(stops&&resets==1&&contracts==1&&!trial.pd.high);closed();
+    confirm5(true);confirm_pd();send_status(250,5,2);
+    trial.pd.ceiling_mv=BL_MAX_MV;
+    fault_offer=-ENODATA;confirm_pd();advance(1);
+    assert(tx_count==4&&!resets&&stops&&!trial.pd.high);
+    snapshot("seen=52 peak_mv=5000 peak_ma=1000");
+    snapshot("deny=preflight");closed();
+    /* Normal user command ends before a potential higher offer. */
+    confirm5(true);confirm_pd();send_status(250,5,2);
+    assert(bl_request(&trial,true,8200,1000)==-EPERM);
+    confirm_pd();
+    assert(trial.step==BL_STOPPING && trial.seen==52 && !trial.error);
+    assert(stops && !resets && tx_count==4 && trial.peak_mv==5000);
+    assert(regs[TCPC_ROLE_CTRL]==BL_ROLE_OPEN);
+    levels(0,0,true,false);
+    for(int k=0;k<6;k++){
+        advance(100);
+        assert(trial.step==BL_STOPPING && trial.draining);
+        assert(regs[TCPC_ROLE_CTRL]==BL_ROLE_OPEN && trial.held);
+    }
+    levels(0,0,false,false);advance(50);
+    assert(trial.step==BL_STOPPING&&trial.draining);
+    closed();assert(!trial.error);
+    sink_caps(true);caps(PDO_FIXED(5000U,1500U,0),0);confirm_pd();
+    snapshot("pps_cap=fixed-only");assert(stops&&tx_count==1);closed();
+    sink_caps(true);
+    caps(PDO_FIXED(5000U,3000U,PDO_FIXED_USB_COMM),wire_pps(3300,11000,3000));
+    confirm_pd();snapshot("pps_cap=usb-comm");assert(tx_count==1);closed();
+    contract_pps();advance(510);fault_tick=-ETIMEDOUT;send_status(410,19,2);
+    assert(stops&&resets&&!session_pps);closed();
+    contract_pps();advance(510);fault_status=-ESTALE;send_status(410,19,2);
+    assert(stops&&resets&&!session_pps);closed();
+    contract_pps();levels(0,0,false,true);chip.ready=false;bl_shutdown(&chip);
+    assert(!owner&&!sink&&!session_pps&&!resets);
+    sink_caps(false);reply(PD_CTRL_SOFT_RESET,0,false,NULL);
+    assert(last_type==PD_CTRL_ACCEPT && tx_index==0);
+    rx_id=0;caps(PDO_FIXED(5000U,1000U,0),0);confirm_pd();
+    assert(trial.step==BL_ACTIVE);
+    reply(PD_CTRL_DR_SWAP,0,false,NULL);assert(last_type==PD_CTRL_NOT_SUPP);
+    reply(PD_CTRL_GET_SINK_CAP,0,false,NULL);
+    assert(last_type==PD_DATA_SINK_CAP && pdo_fixed_voltage(last_word)==5000);
+    assert(!command("stop"));closed();
+}
+static void test_packets(void)
+{
+    struct bl_pd_caps caps={};
+    struct bl_pd_frame f={};
+    u32 rdo=0,ma,mv;
+    u8 flag;
+    f.hdr=PD_HEADER(PD_DATA_SOURCE_CAP,TYPEC_SOURCE,TYPEC_HOST,PD_REV30,0,2,0);
+    put_unaligned_le32(PDO_FIXED(5000U,3000U,0),f.bytes);
+    put_unaligned_le32(wire_pps(3300U,11000U,3000U),f.bytes+4);
+    assert(!bl_pd_source_caps(&f,&caps)&&caps.apdo==2);
+    for(u32 v=0;v<=20000;v++){
+        int ok=bl_pd_rdo(&caps,true,v,1000,&rdo);
+        assert((!ok)==(v==5000 || (v>=6800&&v<=11000&&!(v%20))));
+        if(!ok)assert((((rdo>>9)&0x7ff)*20)==v);
+    }
+    for(u32 i=0;i<=6000;i++){
+        int ok=bl_pd_rdo(&caps,true,8500,i,&rdo);
+        assert((!ok)==(i>=1000&&i<=3000&&!(i%50)));
+        ok=bl_pd_rdo(&caps,true,5000,i,&rdo);
+        assert((!ok)==(i==1000));
+    }
+    for(u32 v=0;v<256;v++){
+        put_unaligned_le32(wire_pps(v*100U,11000U,3000U),f.bytes+4);
+        int ok=bl_pd_source_caps(&f,&caps);
+        assert((!ok&&caps.apdo==2)==(v>=1&&v<=50));
+        put_unaligned_le32(wire_pps(3300U,v*100U,3000U),f.bytes+4);
+        ok=bl_pd_source_caps(&f,&caps);
+        assert((!ok&&caps.apdo==2)==(v>=110));
+    }
+    for(u32 i=0;i<128;i++){
+        put_unaligned_le32(wire_pps(3300U,11000U,i*50U),f.bytes+4);
+        int ok=bl_pd_source_caps(&f,&caps);
+        assert((!ok&&caps.apdo==2)==(i>=20&&i<=100));
+        if(!ok&&caps.apdo)assert(caps.max_ma<=3000);
+    }
+    for(int i=0;i<3;i++){
+        u32 x=i==0?PDO_FIXED_DUAL_ROLE:i==1?PDO_FIXED_USB_COMM:0;
+        u32 p=i==2?BIT(27):0;
+        put_unaligned_le32(PDO_FIXED(5000U,3000U,x),f.bytes);
+        put_unaligned_le32(wire_pps(3300U,11000U,3000U)|p,f.bytes+4);
+        assert(!bl_pd_source_caps(&f,&caps)&&!caps.apdo);
+    }
+    f.hdr=PD_HEADER(PD_EXT_PPS_STATUS,TYPEC_SOURCE,TYPEC_HOST,PD_REV30,1,2,1);
+    put_unaligned_le16(PD_EXT_HDR_CHUNKED|4,f.bytes);
+    put_unaligned_le16(425,f.bytes+2);
+    f.bytes[4]=20;f.bytes[6]=f.bytes[7]=0;
+    for(u32 i=0;i<256;i++){
+        f.bytes[5]=i;
+        assert((!bl_pd_status(&f,&mv,&ma,&flag))==(i==0||i==2));
+    }
+    f.bytes[5]=0;
+    for(u32 sz=0;sz<65536;sz++){
+        put_unaligned_le16(sz,f.bytes);
+        assert((!bl_pd_status(&f,&mv,&ma,&flag))==(sz==0x8004));
+    }
+    struct bl_pd pd={0};
+    assert(bl_pd_order(&pd,&f)==1&&bl_pd_order(&pd,&f)==0);
+    f.bytes[2]++;
+    assert(bl_pd_order(&pd,&f)==-EPROTO);
+}
+/* Sweep the real register helper call sequence. At each position lose
+ * all five transport attempts or the one-shot W1C/TRANSMIT strobe.
+ */
+static unsigned bus_sequence(int fault,bool pd)
+{
+    start();
+    calls=0;rx_id=0;rev=PD_REV30;
+    fail_from=fault;
+    fail_to=fault?fault+4:0;
+    int ret=command(pd?"arm-pps":"arm-otg");
+    if(pd&&!ret)trial.pd.ceiling_mv=BL_MAX_MV;
+    usb_idle=pm_idle=true;
+    levels(0,0,false,true);
+    for(int k=0;k<32 && !ret && trial.mode!=BL_SINK && !bl_halting(&trial);k++){
+        if(trial.step==BL_ACTIVE)break;
+        switch(trial.step){
+        case BL_DETACH:
+        case BL_GAP:
+        case BL_RESERVE:advance(121);break;
+        case BL_WAIT_RD:
+        case BL_RD:levels(2,0,false,true);advance(121);break;
+        case BL_RISE:levels(2,0,true,false);advance(1);break;
+        case BL_VERIFY:
+        case BL_START_HOST:advance(10);break;
+        case BL_WAIT_RP:
+        case BL_RP:levels(0,3,true,false);advance(121);break;
+        case BL_CAPS:caps(PDO_FIXED(5000U,1000U,0),wire_pps(3300,11000,3000));break;
+        case BL_ACCEPT:reply(PD_CTRL_ACCEPT,0,false,NULL);break;
+        case BL_PS_RDY:reply(PD_CTRL_PS_RDY,0,false,NULL);break;
+        case BL_STATUS:if(trial.pd.probe)send_status(250,8,2);else send_status(410,18,2);break;
+        default:advance(1);break;
+        }
+    }
+    int n=calls;
+    if(fault) {
+        assert(n>=fault);
+        /* Disable first, and let the deferred stop remove the host
+         * that may still be finishing its own asynchronous probe.
+         */
+        assert(!session_pps&&!supplying);
+        if(as_host)assert(disables&&trial.step==BL_STOPPING);
+        assert(ret || trial.error<0);
+    }else{
+        assert(trial.step==BL_ACTIVE);
+        assert(pd?session_pps:as_host);
+    }
+    fail_from=fail_to=0;
+    assert(!command("stop"));
+    closed();
+    return n;
+}
+
+static void test_bus_errors(void)
+{
+    unsigned source=bus_sequence(0,false),pd=bus_sequence(0,true);
+    for(unsigned n=1;n<=source;n++)bus_sequence(n,false);
+    for(unsigned n=1;n<=pd;n++)bus_sequence(n,true);
+    printf("MT6360 bus faults: %u source and %u PD positions passed.\n",source,pd);
+}
+
+int main(void)
+{
+    test_commands();
+    test_sources();
+    test_pd();
+    test_packets();
+    test_bus_errors();
+    puts("MT6360 Type-C: physical detach, Rd, OTG, PD 5 V, APDO, PPS_Status, deadlines and fault cleanup passed.");
+    return 0;
+}

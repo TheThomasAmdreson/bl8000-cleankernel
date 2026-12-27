@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config MTK_BL8000_CONNINFRA
+	bool "BL8000 MT6877 Wi-Fi connectivity domain"
+	depends on ARM64 && MACH_MT6877 && OF_RESERVED_MEM && PM_SLEEP
+	depends on COMMON_CLK_MT6877 && PINCTRL_MT6877 && MT6877_CLKBUF
+	depends on GPIOLIB && OF_GPIO && MFD_SYSCON
+	depends on REGULATOR_MT6359P=y && MEDIATEK_EMI
+	depends on CRYPTO=y
+	select CRYPTO_SHA256
+	help
+	  Board-only clock, regulator, A-die and EMI handoff for the
+	  built-in WLAN driver. The domain is not started at probe.
+	  Do not combine this with another owner of the connectivity
+	  power domain. The other radios and Android diagnostic nodes
+	  are not provided.

@@ -12,10 +12,13 @@
  * GNU General Public License for more details.
  */
 
+#include <linux/atomic.h>
 #include <linux/clk.h>
+#include <linux/dma-mapping.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/module.h>
@@ -76,6 +79,7 @@
 #define MT8173_SPI_MAX_PAD_SEL 3
 
 #define MTK_SPI_PAUSE_INT_STATUS 0x2
+#define MTK_SPI_FINISH_INT_STATUS 0x1
 
 #define MTK_SPI_IDLE 0
 #define MTK_SPI_PAUSED 1
@@ -103,6 +107,14 @@ struct mtk_spi {
 	struct scatterlist *tx_sgl, *rx_sgl;
 	u32 tx_sgl_len, rx_sgl_len;
 	const struct mtk_spi_compatible *dev_comp;
+	int irq;
+	atomic_t irq_armed;
+};
+
+static const struct mtk_spi_compatible mt6765_compat = {
+	.need_pad_sel = true,
+	.must_tx = true,
+	.enhance_timing = true,
 };
 
 static const struct mtk_spi_compatible mtk_common_compat;
@@ -133,6 +145,7 @@ static const struct mtk_chip_config mtk_default_chip_info = {
 };
 
 static const struct of_device_id mtk_spi_of_match[] = {
+	{ .compatible = "mediatek,mt6765-spi", .data = &mt6765_compat },
 	{ .compatible = "mediatek,mt2701-spi",
 		.data = (void *)&mtk_common_compat,
 	},
@@ -240,17 +253,80 @@ static int mtk_spi_prepare_message(struct spi_master *master,
 	return 0;
 }
 
+/* Only the BL8000 SPI1 instance uses a normally masked, dedicated IRQ.
+ * The controller holds no transfer or DMA mapping once the core wakes.
+ */
+static void mt6765_forget(struct mtk_spi *mdata)
+{
+	mdata->cur_transfer = NULL;
+	mdata->tx_sgl = NULL;
+	mdata->rx_sgl = NULL;
+	mdata->tx_sgl_len = 0;
+	mdata->rx_sgl_len = 0;
+	mdata->xfer_len = 0;
+	mdata->num_xfered = 0;
+}
+
+static void mtk_spi_complete(struct spi_master *master)
+{
+	struct mtk_spi *mdata = spi_master_get_devdata(master);
+
+	if (mdata->dev_comp == &mt6765_compat) {
+		if (!atomic_xchg(&mdata->irq_armed, 0))
+			return;
+		disable_irq_nosync(mdata->irq);
+		mt6765_forget(mdata);
+	}
+	spi_finalize_current_transfer(master);
+}
+
+/* The SPI core deasserts CS before handle_err and unmaps SG afterwards.
+ * On timeout drain the handler before touching the controller or freeing
+ * the transfer. If the handler won, it already owns the disable.
+ */
+static void mt6765_drain(struct mtk_spi *mdata)
+{
+	if (atomic_xchg(&mdata->irq_armed, 0))
+		disable_irq(mdata->irq);
+	else
+		synchronize_irq(mdata->irq);
+	mt6765_forget(mdata);
+}
+
+static void mt6765_handle_err(struct spi_master *master,
+			      struct spi_message *msg)
+{
+	struct mtk_spi *mdata = spi_master_get_devdata(master);
+	u32 cmd;
+
+	mt6765_drain(mdata);
+	cmd = readl(mdata->base + SPI_CMD_REG);
+	cmd &= ~(SPI_CMD_TX_DMA | SPI_CMD_RX_DMA | SPI_CMD_FINISH_IE |
+		 SPI_CMD_PAUSE_IE | SPI_CMD_PAUSE_EN | SPI_CMD_ACT |
+		 SPI_CMD_RESUME);
+	writel(cmd, mdata->base + SPI_CMD_REG);
+	mtk_spi_reset(mdata);
+	readl(mdata->base + SPI_STATUS0_REG);
+	mdata->state = MTK_SPI_IDLE;
+}
+
 static void mtk_spi_set_cs(struct spi_device *spi, bool enable)
 {
 	u32 reg_val;
 	struct mtk_spi *mdata = spi_master_get_devdata(spi->master);
 
+	/* enable here is the raw level of this active-low CS. */
+	if (enable && mdata->dev_comp == &mt6765_compat)
+		mt6765_drain(mdata);
 	reg_val = readl(mdata->base + SPI_CMD_REG);
 	if (!enable) {
 		reg_val |= SPI_CMD_PAUSE_EN;
 		writel(reg_val, mdata->base + SPI_CMD_REG);
 	} else {
 		reg_val &= ~SPI_CMD_PAUSE_EN;
+		if (mdata->dev_comp == &mt6765_compat)
+			reg_val &= ~(SPI_CMD_TX_DMA | SPI_CMD_RX_DMA |
+				     SPI_CMD_ACT | SPI_CMD_RESUME);
 		writel(reg_val, mdata->base + SPI_CMD_REG);
 		mdata->state = MTK_SPI_IDLE;
 		mtk_spi_reset(mdata);
@@ -371,6 +447,11 @@ static void mtk_spi_setup_dma_addr(struct spi_master *master,
 {
 	struct mtk_spi *mdata = spi_master_get_devdata(master);
 
+	if (mdata->dev_comp == &mt6765_compat) {
+		writel(upper_32_bits(xfer->tx_dma), mdata->base + 0x2c);
+		if (mdata->rx_sgl)
+			writel(upper_32_bits(xfer->rx_dma), mdata->base + 0x30);
+	}
 	if (mdata->tx_sgl)
 		writel(xfer->tx_dma, mdata->base + SPI_TX_SRC_REG);
 	if (mdata->rx_sgl)
@@ -391,10 +472,10 @@ static int mtk_spi_fifo_transfer(struct spi_master *master,
 	mtk_spi_prepare_transfer(master, xfer);
 	mtk_spi_setup_packet(master);
 
-	cnt = xfer->len / 4;
+	cnt = mdata->xfer_len / 4;
 	iowrite32_rep(mdata->base + SPI_TX_DATA_REG, xfer->tx_buf, cnt);
 
-	remainder = xfer->len % 4;
+	remainder = mdata->xfer_len % 4;
 	if (remainder > 0) {
 		reg_val = 0;
 		memcpy(&reg_val, xfer->tx_buf + (cnt * 4), remainder);
@@ -455,10 +536,25 @@ static int mtk_spi_transfer_one(struct spi_master *master,
 				struct spi_device *spi,
 				struct spi_transfer *xfer)
 {
+	struct mtk_spi *mdata = spi_master_get_devdata(master);
+	int ret;
+
+	if (mdata->dev_comp == &mt6765_compat) {
+		/* Do not arm a previous pending event for a new packet. */
+		if (atomic_read(&mdata->irq_armed))
+			return -EBUSY;
+		readl(mdata->base + SPI_STATUS0_REG);
+	}
 	if (master->can_dma(master, spi, xfer))
-		return mtk_spi_dma_transfer(master, spi, xfer);
+		ret = mtk_spi_dma_transfer(master, spi, xfer);
 	else
-		return mtk_spi_fifo_transfer(master, spi, xfer);
+		ret = mtk_spi_fifo_transfer(master, spi, xfer);
+	if (ret > 0 && mdata->dev_comp == &mt6765_compat) {
+		/* Publish all descriptor state before unmasking the IRQ. */
+		atomic_set_release(&mdata->irq_armed, 1);
+		enable_irq(mdata->irq);
+	}
+	return ret;
 }
 
 static bool mtk_spi_can_dma(struct spi_master *master,
@@ -489,9 +585,18 @@ static irqreturn_t mtk_spi_interrupt(int irq, void *dev_id)
 	u32 cmd, reg_val, cnt, remainder, len;
 	struct spi_master *master = dev_id;
 	struct mtk_spi *mdata = spi_master_get_devdata(master);
-	struct spi_transfer *trans = mdata->cur_transfer;
+	struct spi_transfer *trans;
 
+	if (mdata->dev_comp == &mt6765_compat &&
+	    !atomic_read_acquire(&mdata->irq_armed))
+		return IRQ_HANDLED;
+	trans = mdata->cur_transfer;
 	reg_val = readl(mdata->base + SPI_STATUS0_REG);
+	if (!trans || !master->cur_msg ||
+	    (mdata->dev_comp == &mt6765_compat &&
+	     !(reg_val & (MTK_SPI_PAUSE_INT_STATUS |
+			  MTK_SPI_FINISH_INT_STATUS))))
+		return IRQ_HANDLED;
 	if (reg_val & MTK_SPI_PAUSE_INT_STATUS)
 		mdata->state = MTK_SPI_PAUSED;
 	else
@@ -515,7 +620,7 @@ static irqreturn_t mtk_spi_interrupt(int irq, void *dev_id)
 
 		mdata->num_xfered += mdata->xfer_len;
 		if (mdata->num_xfered == trans->len) {
-			spi_finalize_current_transfer(master);
+			mtk_spi_complete(master);
 			return IRQ_HANDLED;
 		}
 
@@ -568,7 +673,7 @@ static irqreturn_t mtk_spi_interrupt(int irq, void *dev_id)
 		cmd &= ~SPI_CMD_RX_DMA;
 		writel(cmd, mdata->base + SPI_CMD_REG);
 
-		spi_finalize_current_transfer(master);
+		mtk_spi_complete(master);
 		return IRQ_HANDLED;
 	}
 
@@ -613,6 +718,20 @@ static int mtk_spi_probe(struct platform_device *pdev)
 
 	mdata = spi_master_get_devdata(master);
 	mdata->dev_comp = of_id->data;
+	if (mdata->dev_comp == &mt6765_compat) {
+		struct device_node *node = of_find_node_by_path("/spi1@11010000");
+		bool match = node && node == pdev->dev.of_node;
+
+		of_node_put(node);
+		if (!of_machine_is_compatible("mediatek,MT6877") ||
+		    !match) {
+			ret = -ENODEV;
+			goto err_put_master;
+		}
+		ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(36));
+		if (ret)
+			goto err_put_master;
+	}
 	if (mdata->dev_comp->must_tx)
 		master->flags = SPI_MASTER_MUST_TX;
 
@@ -672,8 +791,16 @@ static int mtk_spi_probe(struct platform_device *pdev)
 	if (!pdev->dev.dma_mask)
 		pdev->dev.dma_mask = &pdev->dev.coherent_dma_mask;
 
+	if (mdata->dev_comp == &mt6765_compat) {
+		mdata->irq = irq;
+		atomic_set(&mdata->irq_armed, 0);
+		master->handle_err = mt6765_handle_err;
+		irq_set_status_flags(irq, IRQ_NOAUTOEN);
+	}
 	ret = devm_request_irq(&pdev->dev, irq, mtk_spi_interrupt,
 			       IRQF_TRIGGER_NONE, dev_name(&pdev->dev), master);
+	if (mdata->dev_comp == &mt6765_compat)
+		irq_clear_status_flags(irq, IRQ_NOAUTOEN);
 	if (ret) {
 		dev_err(&pdev->dev, "failed to register irq (%d)\n", ret);
 		goto err_put_master;

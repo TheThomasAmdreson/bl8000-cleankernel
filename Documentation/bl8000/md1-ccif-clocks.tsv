@@ -1,0 +1,9 @@
+image_index	name	image_offset	string_offset	ruby_index	dt_index	dt_clock_id	start_seq	stop_seq
+0	infra-ccif-ap	0x1dd57d8	0x18c4967	0	0	33	2	0
+1	infra-ccif-md	0x1dd57e8	0x171efb3	1	1	35	3	1
+2	infra-ccif1-ap	0x1dd57f8	0x18c4975	2	2	27	4	2
+3	infra-ccif1-md	0x1dd5808	0x183e019	3	3	28	5	3
+4	infra-ccif4-md	0x1dd5818	0x183e028	6	6	59	6	4
+5	infra-ccif5-md	0x1dd5828	0x18177c1	7	7	54	7	5
+6	infra-ccif2-ap	0x1dd5838	0x18d7546	4	4	55	0	-
+7	infra-ccif2-md	0x1dd5848	0x16e5588	5	5	56	1	-

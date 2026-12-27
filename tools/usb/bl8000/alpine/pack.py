@@ -17,6 +17,10 @@ import tempfile
 import zlib
 from dataclasses import dataclass, replace
 
+import stock_material
+import station_packages
+import gpu_material
+
 
 BASE_SHA256 = "029ecb36eb58751788119ff1a9ed40654fd0229d79b44774d6c826021b72fcab"
 BASE_PARTS = (
@@ -39,6 +43,28 @@ PAGE = 2048
 USB_MODES = ("ncm", "ecm", "acm")
 CONSOLE = b" console=tty0 consoleblank=0 fbcon=font:SUN12x22"
 ASSETS = Path(__file__).resolve().parent
+TOUCH_NAME = "bl8000-ili.bin"
+TOUCH_PATH = "lib/firmware/" + TOUCH_NAME
+TOUCH_SHA256 = "81c2008154821a569a6cc80fb841aee38270c678bd5662ed1b46db9d27e1583d"
+TOUCH_SIZE = 0x16200
+
+
+def check_touch(data):
+    require(len(data) == TOUCH_SIZE and hashlib.sha256(data).hexdigest() == TOUCH_SHA256,
+            "wrong BL8000 Ilitek payload (expected 90624 bytes from the verified stock Image)")
+    return data
+
+
+def touch_payload(base):
+    # Support the kit layout and a local directory alongside the original donor.
+    opt = os.environ.get("BL8000_ILI_FIRMWARE")
+    if opt:
+        path = Path(opt)
+    else:
+        require(isinstance(base, Path), "set BL8000_ILI_FIRMWARE for an in-memory donor")
+        path = (base if base.is_dir() else base.parent) / TOUCH_NAME
+    require(path.is_file(), f"missing {path}, supply the BL8000-0.6 kit or set BL8000_ILI_FIRMWARE")
+    return check_touch(read(path, TOUCH_SIZE))
 
 
 def require(condition, message):
@@ -224,7 +250,7 @@ def ssh_programs(directory):
                 yield path, archive.extractfile(item).read()
 
 
-def populate(nodes, phone, usb, key, apks, assets):
+def populate(nodes, phone, usb, key, apks, assets, touch, vendor_img=None, factory_image=None):
     check_phone(phone)
     require(usb in USB_MODES, "invalid USB mode")
     next_ino = max(n.ino for n in nodes.values()) + 1
@@ -261,6 +287,20 @@ def populate(nodes, phone, usb, key, apks, assets):
         nodes[path] = replace(base, data=base.data + record)
     add("home/lab", mode=0o700, kind=stat.S_IFDIR, owner=2200)
     add("sbin/phone", phone)
+    if touch is not None:
+        for path in ("lib", "lib/firmware"):
+            parent = nodes.get(path)
+            require(parent and stat.S_ISDIR(parent.mode) and parent.uid == parent.gid == 0
+                    and not parent.mode & 0o022, f"unsafe /{path}")
+        add(TOUCH_PATH, check_touch(touch), 0o600)
+    # Only the immutable manufacturer payloads from a checked local
+    # vendor.img. No scan of $PWD, phone partitions or calibration inputs.
+    for path, data in stock_material.payloads(vendor_img).items():
+        add(path, data, 0o600)
+    if factory_image is not None:
+        add(gpu_material.PATH, gpu_material.payload(factory_image), 0o600)
+    add("sbin/phone-collect", read(assets / "phone-collect", 65536))
+    add("sbin/phone-check", read(assets / "phone-check", 65536))
     add("etc/mdev.conf", read(assets / "mdev.conf", 65536), 0o644)
     for script in ("usb.sh", "ssh.sh"):
         add("lib/bl8000/" + script, read(assets / script, 65536))
@@ -270,6 +310,11 @@ def populate(nodes, phone, usb, key, apks, assets):
     add("etc/ssh/sshd_config", read(assets / "sshd_config", 65536), 0o600)
     for path, data in ssh_programs(apks):
         add(path, data)
+    if vendor_img is not None:
+        for path, data, mode in station_packages.files(apks, read):
+            add(path, data, mode)
+        add(station_packages.HOOK, station_packages.TARGET, 0o777, stat.S_IFLNK)
+    station_packages.verify(nodes, vendor_img is not None)
     for name, mode, device in (("console", 0o600, (5, 1)), ("null", 0o666, (1, 3)),
                                ("kmsg", 0o600, (1, 11))):
         add("dev/" + name, mode=mode, kind=stat.S_IFCHR, device=device)
@@ -293,19 +338,23 @@ def donor(base):
 
 
 def assemble(base, kernel, phone, apks, usb="ncm", key=None, assets=ASSETS,
-             keep_overlay=False):
+             keep_overlay=False, manual_iram=False, usb2_only=False, vendor_img=None,
+             factory_image=None):
     header, ramdisk, dtb = donor(base)
     original = header[64:576].rstrip(b"\0")
     args = original + CONSOLE
     if keep_overlay:
         args += b" bl8000.keep_overlay=1"
+    if usb2_only:
+        args += b" bl8000.usb2_only=1"
     require(len(args) < 512 and not any(header[608:1632]),
             "unexpected command line capacity")
     # Retain bootopt and its LK parsing position. No other header flags change.
     header = header[:64] + args.ljust(512, b"\0") + header[576:]
     compressed = kernel_gzip(kernel)
     nodes = parse_newc(gunzip(ramdisk))
-    populate(nodes, phone, usb, key, apks, assets)
+    populate(nodes, phone, usb, key, apks, assets,
+             None if manual_iram else touch_payload(base), vendor_img, factory_image)
     archive = write_newc(nodes)
     require(parse_newc(archive) == nodes, "newc verification failed")
     return join_boot(header, compressed, gzip.compress(archive, mtime=0), dtb)
@@ -327,15 +376,21 @@ def main():
     parser.add_argument("--apks", required=True, type=Path, help="directory with the pinned APKs")
     parser.add_argument("--out", required=True, type=Path, help="new boot image (must not exist)")
     parser.add_argument("--usb", choices=USB_MODES, default="ncm")
+    parser.add_argument("--manual-iram", action="store_true", help="separate PID-bound kernel only")
+    parser.add_argument("--usb2-only", action="store_true", help="BL8000 high-speed comparison profile")
     parser.add_argument("--keep-overlay", action="store_true",
                         help="diagnostic control with the LK composition left in place")
     parser.add_argument("--authorized-key", type=Path, help="one lab Ed25519 public key")
+    parser.add_argument("--vendor-img", type=Path, help="original BL8000 manufacturer files only")
+    parser.add_argument("--factory-image", type=Path, help="stock raw ARM64 vendor-4.19.Image for Mali")
     args = parser.parse_args()
     try:
         data = assemble(args.base, read(args.kernel, SLOT_SIZE),
                         read(args.phone, SLOT_SIZE), args.apks, args.usb,
                         read(args.authorized_key, 8192) if args.authorized_key else None,
-                        keep_overlay=args.keep_overlay)
+                        keep_overlay=args.keep_overlay, manual_iram=args.manual_iram,
+                        usb2_only=args.usb2_only, vendor_img=args.vendor_img,
+                        factory_image=args.factory_image)
         publish(args.out, data)
         print(f"{hashlib.sha256(data).hexdigest()}  {args.out}")
     except (ValueError, OSError, zlib.error, tarfile.TarError) as exc:

@@ -21,6 +21,11 @@ void mt6877_port_unregister(struct mt6877_tcpc_port *port);
 int mt6877_port_u3(struct mt6877_tcpc_port *port, bool cc1, bool cc2);
 int mt6877_port_report(struct mt6877_tcpc_port *port,
 			const struct mt6877_tcpc_state *state);
+#ifdef CONFIG_BL8000_PORT_LAB
+int mt6877_port_trial(struct mt6877_tcpc_port *port, bool source,
+		      bool data, bool cc2);
+int mt6877_port_trial_end(struct mt6877_tcpc_port *port);
+#endif
 
 /* CC codes are the raw two-bit Rp values in TCPCI CC_STATUS. */
 struct mt6877_cc_sample {
@@ -58,6 +63,7 @@ struct mt6877_typec {
 };
 
 int mt6360_read_cc(struct mt6360_tcpc *chip, struct mt6877_cc_sample *cc);
+int mt6360_tcpc_suspend_ready(struct device *dev);
 int mt6360_set_rd(struct mt6360_tcpc *chip);
 int mt6360_set_polarity(struct mt6360_tcpc *chip, bool cc2);
 int mt6360_set_low_power_mode(struct mt6360_tcpc *chip, bool enable);

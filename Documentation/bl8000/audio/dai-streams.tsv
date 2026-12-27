@@ -1,0 +1,59 @@
+table	offset	dai_name	id	ops	capture	capture_formats	capture_rates	capture_channels	playback	playback_formats	playback_rates	playback_channels
+mt6359_dai_driver	0x1ea5460	mt6359-snd-codec-aif1	0	mt6359_codec_dai_ops	AIF1 Capture	0x3ffc	0x14aa	1..2	AIF1 Playback	0x3ffc	0x14fe	1..2
+mt6359_dai_driver	0x1ea5568	mt6359-snd-codec-aif2	1	mt6359_codec_dai_ops	AIF2 Capture	0x3ffc	0xaa	1..2	AIF2 Playback	0x3ffc	0x14fe	1..2
+mt6359_dai_driver	0x1ea5670	mt6359-snd-codec-vow	2	mt6359_codec_dai_vow_ops	VOW Capture	0x3ffc	0x8	1..2		0x0	0x0	0..0
+mt6877_memif_dai_driver	0x1ea69f8	DL1	0	mt6877_memif_dai_ops		0x0	0x0	0..0	DL1	0x444	0x1efe	1..2
+mt6877_memif_dai_driver	0x1ea6b00	DL12	1	mt6877_memif_dai_ops		0x0	0x0	0..0	DL12	0x444	0x1efe	1..2
+mt6877_memif_dai_driver	0x1ea6c08	DL2	2	mt6877_memif_dai_ops		0x0	0x0	0..0	DL2	0x444	0x1efe	1..2
+mt6877_memif_dai_driver	0x1ea6d10	DL3	3	mt6877_memif_dai_ops		0x0	0x0	0..0	DL3	0x444	0x1efe	1..2
+mt6877_memif_dai_driver	0x1ea6e18	DL4	4	mt6877_memif_dai_ops		0x0	0x0	0..0	DL4	0x444	0x1efe	1..2
+mt6877_memif_dai_driver	0x1ea6f20	DL5	5	mt6877_memif_dai_ops		0x0	0x0	0..0	DL5	0x444	0x1efe	1..2
+mt6877_memif_dai_driver	0x1ea7028	DL6	6	mt6877_memif_dai_ops		0x0	0x0	0..0	DL6	0x444	0x1efe	1..2
+mt6877_memif_dai_driver	0x1ea7130	DL7	7	mt6877_memif_dai_ops		0x0	0x0	0..0	DL7	0x444	0x1efe	1..2
+mt6877_memif_dai_driver	0x1ea7238	DL8	8	mt6877_memif_dai_ops		0x0	0x0	0..0	DL8	0x444	0x1efe	1..2
+mt6877_memif_dai_driver	0x1ea7340	DL9	9	mt6877_memif_dai_ops		0x0	0x0	0..0	DL9	0x444	0x1efe	1..2
+mt6877_memif_dai_driver	0x1ea7448	UL1	13	mt6877_memif_dai_ops	UL1	0x444	0x1efe	1..4		0x0	0x0	0..0
+mt6877_memif_dai_driver	0x1ea7550	UL2	19	mt6877_memif_dai_ops	UL2	0x444	0x1efe	1..2		0x0	0x0	0..0
+mt6877_memif_dai_driver	0x1ea7658	UL3	14	mt6877_memif_dai_ops	UL3	0x444	0x1efe	1..2		0x0	0x0	0..0
+mt6877_memif_dai_driver	0x1ea7760	UL4	20	mt6877_memif_dai_ops	UL4	0x444	0x1efe	1..2		0x0	0x0	0..0
+mt6877_memif_dai_driver	0x1ea7868	UL5	15	mt6877_memif_dai_ops	UL5	0x444	0x1efe	1..2		0x0	0x0	0..0
+mt6877_memif_dai_driver	0x1ea7970	UL6	16	mt6877_memif_dai_ops	UL6	0x444	0x1efe	1..2		0x0	0x0	0..0
+mt6877_memif_dai_driver	0x1ea7a78	UL7	17	mt6877_memif_dai_ops	UL7	0x444	0x1efe	1..2		0x0	0x0	0..0
+mt6877_memif_dai_driver	0x1ea7b80	UL8	18	mt6877_memif_dai_ops	UL8	0x444	0x1efe	1..2		0x0	0x0	0..0
+mt6877_memif_dai_driver	0x1ea7c88	UL_MONO_1	12	mt6877_memif_dai_ops	UL_MONO_1	0x444	0xaa	1..2		0x0	0x0	0..0
+mt6877_memif_dai_driver	0x1ea7d90	UL_MONO_2	10	mt6877_memif_dai_ops	UL_MONO_2	0x444	0xaa	1..2		0x0	0x0	0..0
+mt6877_memif_dai_driver	0x1ea7e98	UL_MONO_3	11	mt6877_memif_dai_ops	UL_MONO_3	0x444	0xaa	1..2		0x0	0x0	0..0
+mtk_dai_adda_driver	0x1eabe28	ADDA	21	mtk_dai_adda_ops	ADDA Capture	0x444	0x14aa	1..2	ADDA Playback	0x444	0x14fe	1..2
+mtk_dai_adda_driver	0x1eabf30	ADDA_CH34	22	mtk_dai_adda_ops	ADDA CH34 Capture	0x444	0x14aa	1..2	ADDA CH34 Playback	0x444	0x14fe	1..2
+mtk_dai_adda_driver	0x1eac038	AP_DMIC	23	mtk_dai_adda_ops	AP DMIC Capture	0x444	0x14aa	1..2		0x0	0x0	0..0
+mtk_dai_adda_driver	0x1eac140	AP_DMIC_CH34	24	mtk_dai_adda_ops	AP DMIC CH34 Capture	0x444	0x14aa	1..2		0x0	0x0	0..0
+mtk_dai_i2s_driver	0x1ead8d8	CONNSYS_I2S	26	mtk_dai_connsys_i2s_ops	Connsys I2S	0x444	0xc0	1..2		0x0	0x0	0..0
+mtk_dai_i2s_driver	0x1ead9e0	I2S0	27	mtk_dai_i2s_ops	I2S0	0x444	0x1efe	1..2		0x0	0x0	0..0
+mtk_dai_i2s_driver	0x1eadae8	I2S1	28	mtk_dai_i2s_ops		0x0	0x0	0..0	I2S1	0x444	0x1efe	1..2
+mtk_dai_i2s_driver	0x1eadbf0	I2S2	29	mtk_dai_i2s_ops	I2S2	0x444	0x1efe	1..2		0x0	0x0	0..0
+mtk_dai_i2s_driver	0x1eadcf8	I2S3	30	mtk_dai_i2s_ops		0x0	0x0	0..0	I2S3	0x444	0x1efe	1..2
+mtk_dai_i2s_driver	0x1eade00	I2S5	31	mtk_dai_i2s_ops		0x0	0x0	0..0	I2S5	0x444	0x1efe	1..2
+mtk_dai_i2s_driver	0x1eadf08	I2S6	32	mtk_dai_i2s_ops	I2S6	0x444	0x1efe	1..2		0x0	0x0	0..0
+mtk_dai_i2s_driver	0x1eae010	I2S7	33	mtk_dai_i2s_ops		0x0	0x0	0..0	I2S7	0x444	0x1efe	1..2
+mtk_dai_i2s_driver	0x1eae118	I2S8	34	mtk_dai_i2s_ops	I2S8	0x444	0x1efe	1..2		0x0	0x0	0..0
+mtk_dai_i2s_driver	0x1eae220	I2S9	35	mtk_dai_i2s_ops		0x0	0x0	0..0	I2S9	0x444	0x1efe	1..2
+mtk_dai_gain_driver	0x1eaf360	HW Gain 1	36	mtk_dai_gain_ops	HW Gain 1 Out	0x444	0x1efe	1..2	HW Gain 1 In	0x444	0x1efe	1..2
+mtk_dai_gain_driver	0x1eaf468	HW Gain 2	37	mtk_dai_gain_ops	HW Gain 2 Out	0x444	0x1efe	1..2	HW Gain 2 In	0x444	0x1efe	1..2
+mtk_dai_src_driver	0x1eaf640	HW_SRC_1	38	mtk_dai_src_ops	HW_SRC_1_Out	0x444	0x1efe	1..2	HW_SRC_1_In	0x444	0x1efe	1..2
+mtk_dai_src_driver	0x1eaf748	HW_SRC_2	39	mtk_dai_src_ops	HW_SRC_2_Out	0x444	0x1efe	1..2	HW_SRC_2_In	0x444	0x1efe	1..2
+mtk_dai_pcm_driver	0x1eafc08	PCM 1	40	mtk_dai_pcm_ops	PCM 1 Capture	0x444	0xaa	1..2	PCM 1 Playback	0x444	0xaa	1..2
+mtk_dai_pcm_driver	0x1eafd10	PCM 2	41	mtk_dai_pcm_ops	PCM 2 Capture	0x444	0xaa	1..2	PCM 2 Playback	0x444	0xaa	1..2
+mtk_dai_hostless_driver	0x1eaff50	Hostless LPBK DAI	42	mtk_dai_hostless_ops	Hostless LPBK UL	0x444	0x1efe	1..2	Hostless LPBK DL	0x444	0x1efe	1..2
+mtk_dai_hostless_driver	0x1eb0058	Hostless FM DAI	43	mtk_dai_hostless_ops	Hostless FM UL	0x444	0x1efe	1..2	Hostless FM DL	0x444	0x1efe	1..2
+mtk_dai_hostless_driver	0x1eb0160	Hostless Speech DAI	46	mtk_dai_hostless_ops	Hostless Speech UL	0x444	0x1efe	1..2	Hostless Speech DL	0x444	0x1efe	1..2
+mtk_dai_hostless_driver	0x1eb0268	Hostless_Sph_Echo_Ref_DAI	47	mtk_dai_hostless_ops	Hostless_Sph_Echo_Ref_UL	0x444	0x1efe	1..2	Hostless_Sph_Echo_Ref_DL	0x444	0x1efe	1..2
+mtk_dai_hostless_driver	0x1eb0370	Hostless_Spk_Init_DAI	48	mtk_dai_hostless_ops	Hostless_Spk_Init_UL	0x444	0x1efe	1..2	Hostless_Spk_Init_DL	0x444	0x1efe	1..2
+mtk_dai_hostless_driver	0x1eb0478	Hostless_ADDA_DL_I2S_OUT DAI	49	mtk_dai_hostless_ops		0x0	0x0	0..0	Hostless_ADDA_DL_I2S_OUT DL	0x444	0x1efe	1..2
+mtk_dai_hostless_driver	0x1eb0580	Hostless_SRC_1_DAI	50	mtk_dai_hostless_ops	Hostless_SRC_1_UL	0x444	0x1efe	1..2	Hostless_SRC_1_DL	0x444	0x1efe	1..2
+mtk_dai_hostless_driver	0x1eb0688	Hostless_SRC_Bargein_DAI	51	mtk_dai_hostless_ops	Hostless_SRC_Bargein_UL	0x444	0x1efe	1..2	Hostless_SRC_Bargein_DL	0x444	0x1efe	1..2
+mtk_dai_hostless_driver	0x1eb0790	Hostless_UL1 DAI	52	mtk_dai_hostless_ops	Hostless_UL1 UL	0x444	0x1efe	1..4		0x0	0x0	0..0
+mtk_dai_hostless_driver	0x1eb0898	Hostless_UL2 DAI	53	mtk_dai_hostless_ops	Hostless_UL2 UL	0x444	0x1efe	1..4		0x0	0x0	0..0
+mtk_dai_hostless_driver	0x1eb09a0	Hostless_UL3 DAI	54	mtk_dai_hostless_ops	Hostless_UL3 UL	0x444	0x1efe	1..2		0x0	0x0	0..0
+mtk_dai_hostless_driver	0x1eb0aa8	Hostless_UL6 DAI	55	mtk_dai_hostless_ops	Hostless_UL6 UL	0x444	0x1efe	1..2		0x0	0x0	0..0
+mtk_dai_hostless_driver	0x1eb0bb0	Hostless HW Gain AAudio DAI	44	mtk_dai_hostless_ops	Hostless HW Gain AAudio In	0x444	0x1efe	1..2		0x0	0x0	0..0
+mtk_dai_hostless_driver	0x1eb0cb8	Hostless SRC AAudio DAI	45	mtk_dai_hostless_ops	Hostless SRC AAudio UL	0x444	0x1efe	1..2	Hostless SRC AAudio DL	0x444	0x1efe	1..2

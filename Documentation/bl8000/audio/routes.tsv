@@ -1,0 +1,965 @@
+table	image_offset	sink	control	source	conditional_target	ruby_path	ruby_line	same_position
+mt6877_mt6359_routes	0x197dc98	Ext_Speaker_Amp		LINEOUT L		sound/soc/mediatek/mt6877/mt6877-mt6359.c	232	1
+mt6877_mt6359_routes	0x197dcb8	Ext_Speaker_Amp		Headphone L Ext Spk Amp		sound/soc/mediatek/mt6877/mt6877-mt6359.c	233	1
+mt6877_mt6359_routes	0x197dcd8	Ext_Speaker_Amp		Headphone R Ext Spk Amp		sound/soc/mediatek/mt6877/mt6877-mt6359.c	234	1
+mt6359_dapm_routes	0x1ac26a8	AIFTX_Supply		CLK_BUF		sound/soc/codecs/mt6359.c	4213	1
+mt6359_dapm_routes	0x1ac26c8	AIFTX_Supply		vaud18		sound/soc/codecs/mt6359.c		0
+mt6359_dapm_routes	0x1ac26e8	AIFTX_Supply		AUDGLB		sound/soc/codecs/mt6359.c	4215	1
+mt6359_dapm_routes	0x1ac2708	AIFTX_Supply		CLKSQ Audio		sound/soc/codecs/mt6359.c	4216	1
+mt6359_dapm_routes	0x1ac2728	AIFTX_Supply		AUD_CK		sound/soc/codecs/mt6359.c	4218	1
+mt6359_dapm_routes	0x1ac2748	AIFTX_Supply		AUDIF_CK		sound/soc/codecs/mt6359.c	4219	1
+mt6359_dapm_routes	0x1ac2768	AIFTX_Supply		AUDIO_TOP_AFE_CTL		sound/soc/codecs/mt6359.c	4221	1
+mt6359_dapm_routes	0x1ac2788	AIFTX_Supply		AUDIO_TOP_PWR_CLK		sound/soc/codecs/mt6359.c	4222	1
+mt6359_dapm_routes	0x1ac27a8	AIFTX_Supply		AUDIO_TOP_PDN_RESERVED		sound/soc/codecs/mt6359.c	4223	1
+mt6359_dapm_routes	0x1ac27c8	AIFTX_Supply		AUDIO_TOP_I2S_DL		sound/soc/codecs/mt6359.c	4224	1
+mt6359_dapm_routes	0x1ac27e8	AIFTX_Supply		AUDIO_TOP_ADC_CTL		sound/soc/codecs/mt6359.c	4229	1
+mt6359_dapm_routes	0x1ac2808	AIFTX_Supply		AUDIO_TOP_ADDA6_ADC_CTL		sound/soc/codecs/mt6359.c	4230	1
+mt6359_dapm_routes	0x1ac2828	AIFTX_Supply		AFE_ON		sound/soc/codecs/mt6359.c	4232	1
+mt6359_dapm_routes	0x1ac2848	AIF1TX		AIF Out Mux		sound/soc/codecs/mt6359.c	4235	1
+mt6359_dapm_routes	0x1ac2868	AIF1TX		AIFTX_Supply		sound/soc/codecs/mt6359.c	4236	1
+mt6359_dapm_routes	0x1ac2888	AIF1TX		UL_GPIO		sound/soc/codecs/mt6359.c	4237	1
+mt6359_dapm_routes	0x1ac28a8	AIF1TX		MTKAIF_TX		sound/soc/codecs/mt6359.c	4238	1
+mt6359_dapm_routes	0x1ac28c8	AIF2TX		AIF2 Out Mux		sound/soc/codecs/mt6359.c	4240	1
+mt6359_dapm_routes	0x1ac28e8	AIF2TX		AIFTX_Supply		sound/soc/codecs/mt6359.c	4241	1
+mt6359_dapm_routes	0x1ac2908	AIF2TX		UL_GPIO		sound/soc/codecs/mt6359.c	4242	1
+mt6359_dapm_routes	0x1ac2928	AIF2TX		MTKAIF_TX		sound/soc/codecs/mt6359.c	4243	1
+mt6359_dapm_routes	0x1ac2948	AIF Out Mux	Normal Path	MISO0_MUX		sound/soc/codecs/mt6359.c	4245	1
+mt6359_dapm_routes	0x1ac2968	AIF Out Mux	Normal Path	MISO1_MUX		sound/soc/codecs/mt6359.c	4246	1
+mt6359_dapm_routes	0x1ac2988	AIF2 Out Mux	Normal Path	MISO2_MUX		sound/soc/codecs/mt6359.c	4248	1
+mt6359_dapm_routes	0x1ac29a8	MISO0_MUX	UL1_CH1	UL_SRC_MUX		sound/soc/codecs/mt6359.c	4250	1
+mt6359_dapm_routes	0x1ac29c8	MISO0_MUX	UL1_CH2	UL_SRC_MUX		sound/soc/codecs/mt6359.c	4251	1
+mt6359_dapm_routes	0x1ac29e8	MISO0_MUX	UL2_CH1	UL2_SRC_MUX		sound/soc/codecs/mt6359.c	4252	1
+mt6359_dapm_routes	0x1ac2a08	MISO0_MUX	UL2_CH2	UL2_SRC_MUX		sound/soc/codecs/mt6359.c	4253	1
+mt6359_dapm_routes	0x1ac2a28	MISO1_MUX	UL1_CH1	UL_SRC_MUX		sound/soc/codecs/mt6359.c	4255	1
+mt6359_dapm_routes	0x1ac2a48	MISO1_MUX	UL1_CH2	UL_SRC_MUX		sound/soc/codecs/mt6359.c	4256	1
+mt6359_dapm_routes	0x1ac2a68	MISO1_MUX	UL2_CH1	UL2_SRC_MUX		sound/soc/codecs/mt6359.c	4257	1
+mt6359_dapm_routes	0x1ac2a88	MISO1_MUX	UL2_CH2	UL2_SRC_MUX		sound/soc/codecs/mt6359.c	4258	1
+mt6359_dapm_routes	0x1ac2aa8	MISO2_MUX	UL1_CH1	UL_SRC_MUX		sound/soc/codecs/mt6359.c	4260	1
+mt6359_dapm_routes	0x1ac2ac8	MISO2_MUX	UL1_CH2	UL_SRC_MUX		sound/soc/codecs/mt6359.c	4261	1
+mt6359_dapm_routes	0x1ac2ae8	MISO2_MUX	UL2_CH1	UL2_SRC_MUX		sound/soc/codecs/mt6359.c	4262	1
+mt6359_dapm_routes	0x1ac2b08	MISO2_MUX	UL2_CH2	UL2_SRC_MUX		sound/soc/codecs/mt6359.c	4263	1
+mt6359_dapm_routes	0x1ac2b28	UL_SRC_MUX	AMIC	ADC_L		sound/soc/codecs/mt6359.c	4265	1
+mt6359_dapm_routes	0x1ac2b48	UL_SRC_MUX	AMIC	ADC_R		sound/soc/codecs/mt6359.c	4266	1
+mt6359_dapm_routes	0x1ac2b68	UL_SRC_MUX	DMIC	DMIC0_MUX		sound/soc/codecs/mt6359.c	4267	1
+mt6359_dapm_routes	0x1ac2b88	UL_SRC_MUX	DMIC	DMIC1_MUX		sound/soc/codecs/mt6359.c	4268	1
+mt6359_dapm_routes	0x1ac2ba8	UL_SRC_MUX		UL_SRC		sound/soc/codecs/mt6359.c	4270	1
+mt6359_dapm_routes	0x1ac2bc8	UL2_SRC_MUX	AMIC	ADC_3		sound/soc/codecs/mt6359.c	4271	1
+mt6359_dapm_routes	0x1ac2be8	UL2_SRC_MUX	DMIC	DMIC2_MUX		sound/soc/codecs/mt6359.c	4272	1
+mt6359_dapm_routes	0x1ac2c08	UL2_SRC_MUX		UL_SRC_34		sound/soc/codecs/mt6359.c	4273	1
+mt6359_dapm_routes	0x1ac2c28	DMIC0_MUX	DMIC_DATA0	AIN0_DMIC		sound/soc/codecs/mt6359.c	4275	1
+mt6359_dapm_routes	0x1ac2c48	DMIC0_MUX	DMIC_DATA1_L	AIN2_DMIC		sound/soc/codecs/mt6359.c	4276	1
+mt6359_dapm_routes	0x1ac2c68	DMIC0_MUX	DMIC_DATA1_L_1	AIN2_DMIC		sound/soc/codecs/mt6359.c	4277	1
+mt6359_dapm_routes	0x1ac2c88	DMIC0_MUX	DMIC_DATA1_R	AIN3_DMIC		sound/soc/codecs/mt6359.c	4278	1
+mt6359_dapm_routes	0x1ac2ca8	DMIC1_MUX	DMIC_DATA0	AIN0_DMIC		sound/soc/codecs/mt6359.c	4279	1
+mt6359_dapm_routes	0x1ac2cc8	DMIC1_MUX	DMIC_DATA1_L	AIN2_DMIC		sound/soc/codecs/mt6359.c	4280	1
+mt6359_dapm_routes	0x1ac2ce8	DMIC1_MUX	DMIC_DATA1_L_1	AIN2_DMIC		sound/soc/codecs/mt6359.c	4281	1
+mt6359_dapm_routes	0x1ac2d08	DMIC1_MUX	DMIC_DATA1_R	AIN3_DMIC		sound/soc/codecs/mt6359.c	4282	1
+mt6359_dapm_routes	0x1ac2d28	DMIC2_MUX	DMIC_DATA0	AIN0_DMIC		sound/soc/codecs/mt6359.c	4283	1
+mt6359_dapm_routes	0x1ac2d48	DMIC2_MUX	DMIC_DATA1_L	AIN2_DMIC		sound/soc/codecs/mt6359.c	4284	1
+mt6359_dapm_routes	0x1ac2d68	DMIC2_MUX	DMIC_DATA1_L_1	AIN2_DMIC		sound/soc/codecs/mt6359.c	4285	1
+mt6359_dapm_routes	0x1ac2d88	DMIC2_MUX	DMIC_DATA1_R	AIN3_DMIC		sound/soc/codecs/mt6359.c	4286	1
+mt6359_dapm_routes	0x1ac2da8	DMIC0_MUX		UL_SRC_DMIC		sound/soc/codecs/mt6359.c	4288	1
+mt6359_dapm_routes	0x1ac2dc8	DMIC1_MUX		UL_SRC_DMIC		sound/soc/codecs/mt6359.c	4289	1
+mt6359_dapm_routes	0x1ac2de8	DMIC2_MUX		UL_SRC_34_DMIC		sound/soc/codecs/mt6359.c	4290	1
+mt6359_dapm_routes	0x1ac2e08	AIN0_DMIC		DMIC_0		sound/soc/codecs/mt6359.c	4292	1
+mt6359_dapm_routes	0x1ac2e28	AIN2_DMIC		DMIC_1		sound/soc/codecs/mt6359.c	4293	1
+mt6359_dapm_routes	0x1ac2e48	AIN3_DMIC		DMIC_1		sound/soc/codecs/mt6359.c	4294	1
+mt6359_dapm_routes	0x1ac2e68	AIN2_DMIC		MIC_BIAS_2		sound/soc/codecs/mt6359.c	4296	1
+mt6359_dapm_routes	0x1ac2e88	AIN3_DMIC		MIC_BIAS_2		sound/soc/codecs/mt6359.c	4297	1
+mt6359_dapm_routes	0x1ac2ea8	ADC_L		ADC_L_Mux		sound/soc/codecs/mt6359.c	4299	1
+mt6359_dapm_routes	0x1ac2ec8	ADC_L		ADC_CLKGEN		sound/soc/codecs/mt6359.c	4300	1
+mt6359_dapm_routes	0x1ac2ee8	ADC_L		ADC_L_EN		sound/soc/codecs/mt6359.c	4301	1
+mt6359_dapm_routes	0x1ac2f08	ADC_R		ADC_R_Mux		sound/soc/codecs/mt6359.c	4302	1
+mt6359_dapm_routes	0x1ac2f28	ADC_R		ADC_CLKGEN		sound/soc/codecs/mt6359.c	4303	1
+mt6359_dapm_routes	0x1ac2f48	ADC_R		ADC_R_EN		sound/soc/codecs/mt6359.c	4304	1
+mt6359_dapm_routes	0x1ac2f68	ADC_R		ADC_L_EN		sound/soc/codecs/mt6359.c	4309	1
+mt6359_dapm_routes	0x1ac2f88	ADC_3		ADC_3_Mux		sound/soc/codecs/mt6359.c	4310	1
+mt6359_dapm_routes	0x1ac2fa8	ADC_3		ADC_CLKGEN		sound/soc/codecs/mt6359.c	4311	1
+mt6359_dapm_routes	0x1ac2fc8	ADC_3		ADC_3_EN		sound/soc/codecs/mt6359.c	4312	1
+mt6359_dapm_routes	0x1ac2fe8	ADC_L_Mux	Left Preamplifier	PGA_L		sound/soc/codecs/mt6359.c	4314	1
+mt6359_dapm_routes	0x1ac3008	ADC_R_Mux	Right Preamplifier	PGA_R		sound/soc/codecs/mt6359.c	4316	1
+mt6359_dapm_routes	0x1ac3028	ADC_3_Mux	Preamplifier	PGA_3		sound/soc/codecs/mt6359.c	4318	1
+mt6359_dapm_routes	0x1ac3048	PGA_L		PGA_L_Mux		sound/soc/codecs/mt6359.c	4320	1
+mt6359_dapm_routes	0x1ac3068	PGA_L		PGA_L_EN		sound/soc/codecs/mt6359.c	4321	1
+mt6359_dapm_routes	0x1ac3088	PGA_R		PGA_R_Mux		sound/soc/codecs/mt6359.c	4323	1
+mt6359_dapm_routes	0x1ac30a8	PGA_R		PGA_R_EN		sound/soc/codecs/mt6359.c	4324	1
+mt6359_dapm_routes	0x1ac30c8	PGA_3		PGA_3_Mux		sound/soc/codecs/mt6359.c	4326	1
+mt6359_dapm_routes	0x1ac30e8	PGA_3		PGA_3_EN		sound/soc/codecs/mt6359.c	4327	1
+mt6359_dapm_routes	0x1ac3108	PGA_L		DCC_CLK	0x11d8364	sound/soc/codecs/mt6359.c	4329	1
+mt6359_dapm_routes	0x1ac3128	PGA_R		DCC_CLK	0x11d8364	sound/soc/codecs/mt6359.c	4330	1
+mt6359_dapm_routes	0x1ac3148	PGA_3		DCC_CLK	0x11d8364	sound/soc/codecs/mt6359.c	4331	1
+mt6359_dapm_routes	0x1ac3168	PGA_L_Mux	AIN0	AIN0		sound/soc/codecs/mt6359.c	4333	1
+mt6359_dapm_routes	0x1ac3188	PGA_L_Mux	AIN1	AIN1		sound/soc/codecs/mt6359.c	4334	1
+mt6359_dapm_routes	0x1ac31a8	PGA_R_Mux	AIN0	AIN0		sound/soc/codecs/mt6359.c	4336	1
+mt6359_dapm_routes	0x1ac31c8	PGA_R_Mux	AIN2	AIN2		sound/soc/codecs/mt6359.c	4337	1
+mt6359_dapm_routes	0x1ac31e8	PGA_R_Mux	AIN3	AIN3		sound/soc/codecs/mt6359.c	4338	1
+mt6359_dapm_routes	0x1ac3208	PGA_3_Mux	AIN2	AIN2		sound/soc/codecs/mt6359.c	4340	1
+mt6359_dapm_routes	0x1ac3228	PGA_3_Mux	AIN3	AIN3		sound/soc/codecs/mt6359.c	4341	1
+mt6359_dapm_routes	0x1ac3248	AIN0		MIC_BIAS_0		sound/soc/codecs/mt6359.c	4343	1
+mt6359_dapm_routes	0x1ac3268	AIN1		MIC_BIAS_1		sound/soc/codecs/mt6359.c	4344	1
+mt6359_dapm_routes	0x1ac3288	AIN2		MIC_BIAS_0		sound/soc/codecs/mt6359.c	4345	1
+mt6359_dapm_routes	0x1ac32a8	AIN2		MIC_BIAS_2		sound/soc/codecs/mt6359.c	4346	1
+mt6359_dapm_routes	0x1ac32c8	AIN3		MIC_BIAS_2		sound/soc/codecs/mt6359.c	4347	1
+mt6359_dapm_routes	0x1ac32e8	DL Power Supply		CLK_BUF		sound/soc/codecs/mt6359.c	4350	1
+mt6359_dapm_routes	0x1ac3308	DL Power Supply		vaud18		sound/soc/codecs/mt6359.c		0
+mt6359_dapm_routes	0x1ac3328	DL Power Supply		AUDGLB		sound/soc/codecs/mt6359.c	4352	1
+mt6359_dapm_routes	0x1ac3348	DL Power Supply		CLKSQ Audio		sound/soc/codecs/mt6359.c	4353	1
+mt6359_dapm_routes	0x1ac3368	DL Power Supply		AUDDEC_CLK		sound/soc/codecs/mt6359.c	4354	1
+mt6359_dapm_routes	0x1ac3388	DL Power Supply		AUDNCP_CK		sound/soc/codecs/mt6359.c	4356	1
+mt6359_dapm_routes	0x1ac33a8	DL Power Supply		ZCD13M_CK		sound/soc/codecs/mt6359.c	4357	1
+mt6359_dapm_routes	0x1ac33c8	DL Power Supply		AUD_CK		sound/soc/codecs/mt6359.c	4358	1
+mt6359_dapm_routes	0x1ac33e8	DL Power Supply		AUDIF_CK		sound/soc/codecs/mt6359.c	4359	1
+mt6359_dapm_routes	0x1ac3408	DL Power Supply		ESD_RESIST		sound/soc/codecs/mt6359.c	4361	1
+mt6359_dapm_routes	0x1ac3428	DL Power Supply		LDO		sound/soc/codecs/mt6359.c	4362	1
+mt6359_dapm_routes	0x1ac3448	DL Power Supply		LDO_REMOTE		sound/soc/codecs/mt6359.c	4363	1
+mt6359_dapm_routes	0x1ac3468	DL Power Supply		NV_REGULATOR		sound/soc/codecs/mt6359.c	4364	1
+mt6359_dapm_routes	0x1ac3488	DL Power Supply		IBIST		sound/soc/codecs/mt6359.c	4365	1
+mt6359_dapm_routes	0x1ac34a8	DL Digital Clock		AUDIO_TOP_AFE_CTL		sound/soc/codecs/mt6359.c	4368	1
+mt6359_dapm_routes	0x1ac34c8	DL Digital Clock		AUDIO_TOP_DAC_CTL		sound/soc/codecs/mt6359.c	4369	1
+mt6359_dapm_routes	0x1ac34e8	DL Digital Clock		AUDIO_TOP_PWR_CLK		sound/soc/codecs/mt6359.c	4370	1
+mt6359_dapm_routes	0x1ac3508	DL Digital Clock		AUDIO_TOP_PDN_RESERVED		sound/soc/codecs/mt6359.c	4371	1
+mt6359_dapm_routes	0x1ac3528	DL Digital Clock		SDM_FIFO_CLK		sound/soc/codecs/mt6359.c	4373	1
+mt6359_dapm_routes	0x1ac3548	DL Digital Clock		NCP		sound/soc/codecs/mt6359.c	4374	1
+mt6359_dapm_routes	0x1ac3568	DL Digital Clock		AFE_ON		sound/soc/codecs/mt6359.c	4376	1
+mt6359_dapm_routes	0x1ac3588	DL Digital Clock		AFE_DL_SRC		sound/soc/codecs/mt6359.c	4377	1
+mt6359_dapm_routes	0x1ac35a8	DL Digital Clock CH_1_2		DL Digital Clock		sound/soc/codecs/mt6359.c	4379	1
+mt6359_dapm_routes	0x1ac35c8	DL Digital Clock CH_1_2		SDM		sound/soc/codecs/mt6359.c	4380	1
+mt6359_dapm_routes	0x1ac35e8	DL Digital Clock CH_3		DL Digital Clock		sound/soc/codecs/mt6359.c	4382	1
+mt6359_dapm_routes	0x1ac3608	DL Digital Clock CH_3		SDM_3RD		sound/soc/codecs/mt6359.c	4383	1
+mt6359_dapm_routes	0x1ac3628	AIF_RX		DL Digital Clock CH_1_2		sound/soc/codecs/mt6359.c	4385	1
+mt6359_dapm_routes	0x1ac3648	AIF_RX		DL_GPIO		sound/soc/codecs/mt6359.c	4386	1
+mt6359_dapm_routes	0x1ac3668	AIF2_RX		DL Digital Clock CH_3		sound/soc/codecs/mt6359.c	4388	1
+mt6359_dapm_routes	0x1ac3688	AIF2_RX		DL_GPIO		sound/soc/codecs/mt6359.c	4389	1
+mt6359_dapm_routes	0x1ac36a8	DAC In Mux	Normal Path	AIF_RX		sound/soc/codecs/mt6359.c	4392	1
+mt6359_dapm_routes	0x1ac36c8	DAC In Mux	Sgen	SGEN DL		sound/soc/codecs/mt6359.c	4394	1
+mt6359_dapm_routes	0x1ac36e8	SGEN DL		SGEN DL SRC		sound/soc/codecs/mt6359.c	4395	1
+mt6359_dapm_routes	0x1ac3708	SGEN DL		SGEN MUTE		sound/soc/codecs/mt6359.c	4396	1
+mt6359_dapm_routes	0x1ac3728	SGEN DL		SGEN DL Enable		sound/soc/codecs/mt6359.c	4397	1
+mt6359_dapm_routes	0x1ac3748	SGEN DL		DL Digital Clock CH_1_2		sound/soc/codecs/mt6359.c	4398	1
+mt6359_dapm_routes	0x1ac3768	SGEN DL		DL Digital Clock CH_3		sound/soc/codecs/mt6359.c	4399	1
+mt6359_dapm_routes	0x1ac3788	SGEN DL		AUDIO_TOP_PDN_AFE_TESTMODEL		sound/soc/codecs/mt6359.c	4400	1
+mt6359_dapm_routes	0x1ac37a8	DACL		DAC In Mux		sound/soc/codecs/mt6359.c	4402	1
+mt6359_dapm_routes	0x1ac37c8	DACL		DL Power Supply		sound/soc/codecs/mt6359.c	4403	1
+mt6359_dapm_routes	0x1ac37e8	DACR		DAC In Mux		sound/soc/codecs/mt6359.c	4405	1
+mt6359_dapm_routes	0x1ac3808	DACR		DL Power Supply		sound/soc/codecs/mt6359.c	4406	1
+mt6359_dapm_routes	0x1ac3828	DAC In Mux	Normal Path	AIF2_RX		sound/soc/codecs/mt6359.c	4409	1
+mt6359_dapm_routes	0x1ac3848	DAC_3RD		DAC In Mux		sound/soc/codecs/mt6359.c	4410	1
+mt6359_dapm_routes	0x1ac3868	DAC_3RD		DL Power Supply		sound/soc/codecs/mt6359.c	4411	1
+mt6359_dapm_routes	0x1ac3888	LOL Mux	Playback	DAC_3RD		sound/soc/codecs/mt6359.c	4414	1
+mt6359_dapm_routes	0x1ac38a8	LOL Mux	Playback_L_DAC	DACL		sound/soc/codecs/mt6359.c	4415	1
+mt6359_dapm_routes	0x1ac38c8	LINEOUT L		LOL Mux		sound/soc/codecs/mt6359.c	4416	1
+mt6359_dapm_routes	0x1ac38e8	HP_Supply		HP_PULL_DOWN		sound/soc/codecs/mt6359.c	4419	1
+mt6359_dapm_routes	0x1ac3908	HP_Supply		HP_MUTE		sound/soc/codecs/mt6359.c	4420	1
+mt6359_dapm_routes	0x1ac3928	HP_Supply		HP_DAMP		sound/soc/codecs/mt6359.c	4421	1
+mt6359_dapm_routes	0x1ac3948	HP_Supply		HP_ANA_TRIM		sound/soc/codecs/mt6359.c	4422	1
+mt6359_dapm_routes	0x1ac3968	HPL Mux		HP_Supply		sound/soc/codecs/mt6359.c	4423	1
+mt6359_dapm_routes	0x1ac3988	HPR Mux		HP_Supply		sound/soc/codecs/mt6359.c	4424	1
+mt6359_dapm_routes	0x1ac39a8	HPL Mux	Audio Playback	DACL		sound/soc/codecs/mt6359.c	4426	1
+mt6359_dapm_routes	0x1ac39c8	HPR Mux	Audio Playback	DACR		sound/soc/codecs/mt6359.c	4427	1
+mt6359_dapm_routes	0x1ac39e8	HPL Mux	HP Impedance	DACL		sound/soc/codecs/mt6359.c	4428	1
+mt6359_dapm_routes	0x1ac3a08	HPR Mux	HP Impedance	DACR		sound/soc/codecs/mt6359.c	4429	1
+mt6359_dapm_routes	0x1ac3a28	HPL Mux	LoudSPK Playback	DACL		sound/soc/codecs/mt6359.c	4430	1
+mt6359_dapm_routes	0x1ac3a48	HPR Mux	LoudSPK Playback	DACR		sound/soc/codecs/mt6359.c	4431	1
+mt6359_dapm_routes	0x1ac3a68	Headphone L		HPL Mux		sound/soc/codecs/mt6359.c	4433	1
+mt6359_dapm_routes	0x1ac3a88	Headphone R		HPR Mux		sound/soc/codecs/mt6359.c	4434	1
+mt6359_dapm_routes	0x1ac3aa8	Headphone L Ext Spk Amp		HPL Mux		sound/soc/codecs/mt6359.c	4435	1
+mt6359_dapm_routes	0x1ac3ac8	Headphone R Ext Spk Amp		HPR Mux		sound/soc/codecs/mt6359.c	4436	1
+mt6359_dapm_routes	0x1ac3ae8	RCV Mux	Voice Playback	DACL		sound/soc/codecs/mt6359.c	4439	1
+mt6359_dapm_routes	0x1ac3b08	Receiver		RCV Mux		sound/soc/codecs/mt6359.c	4440	1
+mt6359_dapm_routes	0x1ac3b28	VOW TX		VOW_UL_SRC_MUX		sound/soc/codecs/mt6359.c	4443	1
+mt6359_dapm_routes	0x1ac3b48	VOW TX		CLK_BUF		sound/soc/codecs/mt6359.c	4444	1
+mt6359_dapm_routes	0x1ac3b68	VOW TX		vaud18		sound/soc/codecs/mt6359.c		0
+mt6359_dapm_routes	0x1ac3b88	VOW TX		AUDGLB		sound/soc/codecs/mt6359.c	4446	1
+mt6359_dapm_routes	0x1ac3ba8	VOW TX		AUDGLB_VOW	0x11d8388	sound/soc/codecs/mt6359.c	4447	1
+mt6359_dapm_routes	0x1ac3bc8	VOW TX		AUD_CK	0x11d8388	sound/soc/codecs/mt6359.c	4448	1
+mt6359_dapm_routes	0x1ac3be8	VOW TX		VOW_AUD_LPW	0x11d8388	sound/soc/codecs/mt6359.c	4449	1
+mt6359_dapm_routes	0x1ac3c08	VOW TX		VOW_CLK		sound/soc/codecs/mt6359.c	4450	1
+mt6359_dapm_routes	0x1ac3c28	VOW TX		AUD_VOW		sound/soc/codecs/mt6359.c	4451	1
+mt6359_dapm_routes	0x1ac3c48	VOW TX		VOW_DIG_CFG		sound/soc/codecs/mt6359.c	4452	1
+mt6359_dapm_routes	0x1ac3c68	VOW TX		VOW_PERIODIC_CFG	0x11d8370	sound/soc/codecs/mt6359.c	4453	1
+mt6359_dapm_routes	0x1ac3c88	VOW_UL_SRC_MUX	AMIC	VOW_AMIC0_MUX		sound/soc/codecs/mt6359.c	4454	1
+mt6359_dapm_routes	0x1ac3ca8	VOW_UL_SRC_MUX	AMIC	VOW_AMIC1_MUX		sound/soc/codecs/mt6359.c	4455	1
+mt6359_dapm_routes	0x1ac3cc8	VOW_UL_SRC_MUX	DMIC	DMIC0_MUX		sound/soc/codecs/mt6359.c	4456	1
+mt6359_dapm_routes	0x1ac3ce8	VOW_UL_SRC_MUX	DMIC	DMIC1_MUX		sound/soc/codecs/mt6359.c	4457	1
+mt6359_dapm_routes	0x1ac3d08	VOW_AMIC0_MUX	ADC_L	ADC_L		sound/soc/codecs/mt6359.c	4458	1
+mt6359_dapm_routes	0x1ac3d28	VOW_AMIC0_MUX	ADC_R	ADC_R		sound/soc/codecs/mt6359.c	4459	1
+mt6359_dapm_routes	0x1ac3d48	VOW_AMIC0_MUX	ADC_T	ADC_3		sound/soc/codecs/mt6359.c	4460	1
+mt6359_dapm_routes	0x1ac3d68	VOW_AMIC1_MUX	ADC_L	ADC_L		sound/soc/codecs/mt6359.c	4461	1
+mt6359_dapm_routes	0x1ac3d88	VOW_AMIC1_MUX	ADC_R	ADC_R		sound/soc/codecs/mt6359.c	4462	1
+mt6359_dapm_routes	0x1ac3da8	VOW_AMIC1_MUX	ADC_T	ADC_3		sound/soc/codecs/mt6359.c	4463	1
+mt6877_memif_routes	0x1ad38c0	UL1		UL1_CH1		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1829	1
+mt6877_memif_routes	0x1ad38e0	UL1		UL1_CH2		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1830	1
+mt6877_memif_routes	0x1ad3900	UL1		UL1_CH3		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1831	1
+mt6877_memif_routes	0x1ad3920	UL1		UL1_CH4		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1832	1
+mt6877_memif_routes	0x1ad3940	UL1_CH1	ADDA_UL_CH1	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1833	1
+mt6877_memif_routes	0x1ad3960	UL1_CH1	ADDA_UL_CH2	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1834	1
+mt6877_memif_routes	0x1ad3980	UL1_CH1	ADDA_UL_CH3	ADDA_CH34_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1835	1
+mt6877_memif_routes	0x1ad39a0	UL1_CH2	ADDA_UL_CH1	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1836	1
+mt6877_memif_routes	0x1ad39c0	UL1_CH2	ADDA_UL_CH2	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1837	1
+mt6877_memif_routes	0x1ad39e0	UL1_CH2	ADDA_UL_CH3	ADDA_CH34_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1838	1
+mt6877_memif_routes	0x1ad3a00	UL1_CH2	ADDA_UL_CH4	ADDA_CH34_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1839	1
+mt6877_memif_routes	0x1ad3a20	UL1_CH3	ADDA_UL_CH1	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1840	1
+mt6877_memif_routes	0x1ad3a40	UL1_CH3	ADDA_UL_CH2	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1841	1
+mt6877_memif_routes	0x1ad3a60	UL1_CH3	ADDA_UL_CH3	ADDA_CH34_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1842	1
+mt6877_memif_routes	0x1ad3a80	UL1_CH4	ADDA_UL_CH1	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1843	1
+mt6877_memif_routes	0x1ad3aa0	UL1_CH4	ADDA_UL_CH2	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1844	1
+mt6877_memif_routes	0x1ad3ac0	UL1_CH4	ADDA_UL_CH3	ADDA_CH34_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1845	1
+mt6877_memif_routes	0x1ad3ae0	UL1_CH4	ADDA_UL_CH4	ADDA_CH34_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1846	1
+mt6877_memif_routes	0x1ad3b00	UL2		UL2_CH1		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1848	1
+mt6877_memif_routes	0x1ad3b20	UL2		UL2_CH2		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1849	1
+mt6877_memif_routes	0x1ad3b40	UL2_CH1	DL1_CH1	Hostless_UL2 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1852	1
+mt6877_memif_routes	0x1ad3b60	UL2_CH2	DL1_CH2	Hostless_UL2 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1853	1
+mt6877_memif_routes	0x1ad3b80	UL2_CH1	DL12_CH1	Hostless_UL2 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1854	1
+mt6877_memif_routes	0x1ad3ba0	UL2_CH2	DL12_CH2	Hostless_UL2 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1855	1
+mt6877_memif_routes	0x1ad3bc0	UL2_CH1	DL6_CH1	Hostless_UL2 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1856	1
+mt6877_memif_routes	0x1ad3be0	UL2_CH2	DL6_CH2	Hostless_UL2 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1857	1
+mt6877_memif_routes	0x1ad3c00	UL2_CH1	DL2_CH1	Hostless_UL2 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1858	1
+mt6877_memif_routes	0x1ad3c20	UL2_CH2	DL2_CH2	Hostless_UL2 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1859	1
+mt6877_memif_routes	0x1ad3c40	UL2_CH1	DL3_CH1	Hostless_UL2 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1860	1
+mt6877_memif_routes	0x1ad3c60	UL2_CH2	DL3_CH2	Hostless_UL2 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1861	1
+mt6877_memif_routes	0x1ad3c80	UL2_CH1	DL4_CH1	Hostless_UL2 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1862	1
+mt6877_memif_routes	0x1ad3ca0	UL2_CH2	DL4_CH2	Hostless_UL2 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1863	1
+mt6877_memif_routes	0x1ad3cc0	UL2_CH1	DL5_CH1	Hostless_UL2 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1864	1
+mt6877_memif_routes	0x1ad3ce0	UL2_CH2	DL5_CH2	Hostless_UL2 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1865	1
+mt6877_memif_routes	0x1ad3d00	UL2_CH1	DL7_CH1	Hostless_UL2 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1866	1
+mt6877_memif_routes	0x1ad3d20	UL2_CH2	DL7_CH2	Hostless_UL2 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1867	1
+mt6877_memif_routes	0x1ad3d40	Hostless_UL2 UL		UL2_VIRTUAL_INPUT		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1869	1
+mt6877_memif_routes	0x1ad3d60	UL2_CH1	I2S0_CH1	I2S0		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1871	1
+mt6877_memif_routes	0x1ad3d80	UL2_CH2	I2S0_CH2	I2S0		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1872	1
+mt6877_memif_routes	0x1ad3da0	UL2_CH1	I2S2_CH1	I2S2		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1873	1
+mt6877_memif_routes	0x1ad3dc0	UL2_CH2	I2S2_CH2	I2S2		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1874	1
+mt6877_memif_routes	0x1ad3de0	UL2_CH1	PCM_1_CAP_CH1	PCM 1 Capture		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1876	1
+mt6877_memif_routes	0x1ad3e00	UL2_CH2	PCM_1_CAP_CH1	PCM 1 Capture		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1877	1
+mt6877_memif_routes	0x1ad3e20	UL2_CH1	PCM_2_CAP_CH1	PCM 2 Capture		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1878	1
+mt6877_memif_routes	0x1ad3e40	UL2_CH2	PCM_2_CAP_CH1	PCM 2 Capture		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1879	1
+mt6877_memif_routes	0x1ad3e60	UL_MONO_1		UL_MONO_1_CH1		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1881	1
+mt6877_memif_routes	0x1ad3e80	UL_MONO_1_CH1	PCM_1_CAP_CH1	PCM 1 Capture		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1882	1
+mt6877_memif_routes	0x1ad3ea0	UL_MONO_1_CH1	PCM_2_CAP_CH1	PCM 2 Capture		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1883	1
+mt6877_memif_routes	0x1ad3ec0	UL_MONO_2		UL_MONO_2_CH1		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1885	1
+mt6877_memif_routes	0x1ad3ee0	UL_MONO_2_CH1	ADDA_UL_CH1	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1886	1
+mt6877_memif_routes	0x1ad3f00	UL_MONO_3		UL_MONO_3_CH1		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1888	1
+mt6877_memif_routes	0x1ad3f20	UL_MONO_3_CH1	ADDA_UL_CH1	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1889	1
+mt6877_memif_routes	0x1ad3f40	UL2_CH1	CONNSYS_I2S_CH1	Connsys I2S		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1891	1
+mt6877_memif_routes	0x1ad3f60	UL2_CH2	CONNSYS_I2S_CH2	Connsys I2S		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1892	1
+mt6877_memif_routes	0x1ad3f80	UL2_CH1	SRC_1_OUT_CH1	HW_SRC_1_Out		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1894	1
+mt6877_memif_routes	0x1ad3fa0	UL2_CH2	SRC_1_OUT_CH2	HW_SRC_1_Out		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1895	1
+mt6877_memif_routes	0x1ad3fc0	UL3		UL3_CH1		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1897	1
+mt6877_memif_routes	0x1ad3fe0	UL3		UL3_CH2		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1898	1
+mt6877_memif_routes	0x1ad4000	UL3_CH1	CONNSYS_I2S_CH1	Connsys I2S		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1899	1
+mt6877_memif_routes	0x1ad4020	UL3_CH2	CONNSYS_I2S_CH2	Connsys I2S		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1900	1
+mt6877_memif_routes	0x1ad4040	UL4		UL4_CH1		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1902	1
+mt6877_memif_routes	0x1ad4060	UL4		UL4_CH2		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1903	1
+mt6877_memif_routes	0x1ad4080	UL4		UL4_TINYCONN_CH1_MUX		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1904	1
+mt6877_memif_routes	0x1ad40a0	UL4		UL4_TINYCONN_CH2_MUX		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1905	1
+mt6877_memif_routes	0x1ad40c0	UL4_CH1	ADDA_UL_CH1	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1906	1
+mt6877_memif_routes	0x1ad40e0	UL4_CH2	ADDA_UL_CH2	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1907	1
+mt6877_memif_routes	0x1ad4100	UL4_CH1	I2S0_CH1	I2S0		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1908	1
+mt6877_memif_routes	0x1ad4120	UL4_CH2	I2S0_CH2	I2S0		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1909	1
+mt6877_memif_routes	0x1ad4140	UL4_TINYCONN_CH1_MUX	I2S0_CH1	I2S0		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1910	1
+mt6877_memif_routes	0x1ad4160	UL4_TINYCONN_CH2_MUX	I2S0_CH2	I2S0		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1911	1
+mt6877_memif_routes	0x1ad4180	UL5		UL5_CH1		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1913	1
+mt6877_memif_routes	0x1ad41a0	UL5		UL5_CH2		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1914	1
+mt6877_memif_routes	0x1ad41c0	UL5_CH1	ADDA_UL_CH1	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1915	1
+mt6877_memif_routes	0x1ad41e0	UL5_CH2	ADDA_UL_CH2	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1916	1
+mt6877_memif_routes	0x1ad4200	UL6		UL6_CH1		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1918	1
+mt6877_memif_routes	0x1ad4220	UL6		UL6_CH2		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1919	1
+mt6877_memif_routes	0x1ad4240	UL6_CH1	ADDA_UL_CH1	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1921	1
+mt6877_memif_routes	0x1ad4260	UL6_CH2	ADDA_UL_CH2	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1922	1
+mt6877_memif_routes	0x1ad4280	UL6_CH1	DL1_CH1	Hostless_UL6 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1923	1
+mt6877_memif_routes	0x1ad42a0	UL6_CH2	DL1_CH2	Hostless_UL6 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1924	1
+mt6877_memif_routes	0x1ad42c0	UL6_CH1	DL2_CH1	Hostless_UL6 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1925	1
+mt6877_memif_routes	0x1ad42e0	UL6_CH2	DL2_CH2	Hostless_UL6 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1926	1
+mt6877_memif_routes	0x1ad4300	UL6_CH1	DL12_CH1	Hostless_UL6 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1927	1
+mt6877_memif_routes	0x1ad4320	UL6_CH2	DL12_CH2	Hostless_UL6 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1928	1
+mt6877_memif_routes	0x1ad4340	UL6_CH1	DL6_CH1	Hostless_UL6 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1929	1
+mt6877_memif_routes	0x1ad4360	UL6_CH2	DL6_CH2	Hostless_UL6 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1930	1
+mt6877_memif_routes	0x1ad4380	UL6_CH1	DL3_CH1	Hostless_UL6 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1931	1
+mt6877_memif_routes	0x1ad43a0	UL6_CH2	DL3_CH2	Hostless_UL6 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1932	1
+mt6877_memif_routes	0x1ad43c0	UL6_CH1	DL4_CH1	Hostless_UL6 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1933	1
+mt6877_memif_routes	0x1ad43e0	UL6_CH2	DL4_CH2	Hostless_UL6 UL		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1934	1
+mt6877_memif_routes	0x1ad4400	Hostless_UL6 UL		UL6_VIRTUAL_INPUT		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1935	1
+mt6877_memif_routes	0x1ad4420	UL6_CH1	PCM_1_CAP_CH1	PCM 1 Capture		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1936	1
+mt6877_memif_routes	0x1ad4440	UL6_CH2	PCM_1_CAP_CH1	PCM 1 Capture		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1937	1
+mt6877_memif_routes	0x1ad4460	UL6_CH1	PCM_2_CAP_CH1	PCM 2 Capture		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1938	1
+mt6877_memif_routes	0x1ad4480	UL6_CH2	PCM_2_CAP_CH1	PCM 2 Capture		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1939	1
+mt6877_memif_routes	0x1ad44a0	UL6_CH1	GAIN1_OUT_CH1	HW Gain 1 Out		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1940	1
+mt6877_memif_routes	0x1ad44c0	UL6_CH2	GAIN1_OUT_CH2	HW Gain 1 Out		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1941	1
+mt6877_memif_routes	0x1ad44e0	UL7		UL7_CH1		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1943	1
+mt6877_memif_routes	0x1ad4500	UL7		UL7_CH2		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1944	1
+mt6877_memif_routes	0x1ad4520	UL7_CH1	ADDA_UL_CH1	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1945	1
+mt6877_memif_routes	0x1ad4540	UL7_CH2	ADDA_UL_CH2	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1946	1
+mt6877_memif_routes	0x1ad4560	UL7_CH1	HW_GAIN2_OUT_CH1	HW Gain 2 Out		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1947	1
+mt6877_memif_routes	0x1ad4580	UL7_CH2	HW_GAIN2_OUT_CH2	HW Gain 2 Out		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1948	1
+mt6877_memif_routes	0x1ad45a0	UL7_CH1	HW_SRC_2_OUT_CH1	HW_SRC_2_Out		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1949	1
+mt6877_memif_routes	0x1ad45c0	UL7_CH2	HW_SRC_2_OUT_CH2	HW_SRC_2_Out		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1950	1
+mt6877_memif_routes	0x1ad45e0	UL8		UL8_CH1		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1952	1
+mt6877_memif_routes	0x1ad4600	UL8		UL8_CH2		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1953	1
+mt6877_memif_routes	0x1ad4620	UL8_CH1	ADDA_UL_CH1	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1954	1
+mt6877_memif_routes	0x1ad4640	UL8_CH2	ADDA_UL_CH2	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1955	1
+mt6877_memif_routes	0x1ad4660	DSP_DL	DSP_DL1	DL1		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1957	1
+mt6877_memif_routes	0x1ad4680	DSP_DL	DSP_DL2	DL2		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1958	1
+mt6877_memif_routes	0x1ad46a0	DSP_DL	DSP_DL12	DL12		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1959	1
+mt6877_memif_routes	0x1ad46c0	DSP_DL	DSP_DL6	DL6		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1960	1
+mt6877_memif_routes	0x1ad46e0	DSP_DL	DSP_DL3	DL3		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1961	1
+mt6877_memif_routes	0x1ad4700	DSP_DL	DSP_DL4	DL4		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1962	1
+mt6877_memif_routes	0x1ad4720	HW_GAIN2_IN_CH1	ADDA_UL_CH1	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1964	1
+mt6877_memif_routes	0x1ad4740	HW_GAIN2_IN_CH2	ADDA_UL_CH2	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	1965	1
+mtk_dai_pcm_routes	0x1aec088	PCM 1 Playback		PCM_1_PB_CH1		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	229	1
+mtk_dai_pcm_routes	0x1aec0a8	PCM 1 Playback		PCM_1_PB_CH2		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	230	1
+mtk_dai_pcm_routes	0x1aec0c8	PCM 1 Playback		PCM_1_PB_CH4		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	231	1
+mtk_dai_pcm_routes	0x1aec0e8	PCM 2 Playback		PCM_2_PB_CH1		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	232	1
+mtk_dai_pcm_routes	0x1aec108	PCM 2 Playback		PCM_2_PB_CH2		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	233	1
+mtk_dai_pcm_routes	0x1aec128	PCM 2 Playback		PCM_2_PB_CH3		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	234	1
+mtk_dai_pcm_routes	0x1aec148	PCM 2 Playback		PCM_2_PB_CH4		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	235	1
+mtk_dai_pcm_routes	0x1aec168	PCM 2 Playback		PCM_2_PB_CH5		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	236	1
+mtk_dai_pcm_routes	0x1aec188	PCM 1 Playback		PCM_1_EN		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	238	1
+mtk_dai_pcm_routes	0x1aec1a8	PCM 2 Playback		PCM_2_EN		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	239	1
+mtk_dai_pcm_routes	0x1aec1c8	PCM 1 Capture		PCM_1_EN		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	240	1
+mtk_dai_pcm_routes	0x1aec1e8	PCM 2 Capture		PCM_2_EN		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	241	1
+mtk_dai_pcm_routes	0x1aec208	AFE_TO_MD1		PCM 2 Playback		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	243	1
+mtk_dai_pcm_routes	0x1aec228	AFE_TO_MD2		PCM 1 Playback		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	244	1
+mtk_dai_pcm_routes	0x1aec248	PCM 2 Capture		MD1_TO_AFE		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	245	1
+mtk_dai_pcm_routes	0x1aec268	PCM 1 Capture		MD2_TO_AFE		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	246	1
+mtk_dai_pcm_routes	0x1aec288	PCM_1_PB_CH1	DL2_CH1	DL2		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	248	1
+mtk_dai_pcm_routes	0x1aec2a8	PCM_1_PB_CH2	DL2_CH2	DL2		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	249	1
+mtk_dai_pcm_routes	0x1aec2c8	PCM_1_PB_CH4	DL1_CH1	DL1		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	250	1
+mtk_dai_pcm_routes	0x1aec2e8	PCM_2_PB_CH1	DL2_CH1	DL2		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	251	1
+mtk_dai_pcm_routes	0x1aec308	PCM_2_PB_CH2	DL2_CH2	DL2		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	252	1
+mtk_dai_pcm_routes	0x1aec328	PCM_2_PB_CH4	DL1_CH1	DL1		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	253	1
+mtk_dai_pcm_routes	0x1aec348	PCM_1_PB_CH1	DL4_CH1	DL4		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	255	1
+mtk_dai_pcm_routes	0x1aec368	PCM_1_PB_CH2	DL4_CH2	DL4		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	256	1
+mtk_dai_pcm_routes	0x1aec388	PCM_1_PB_CH4	DL4_CH1	DL4		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	257	1
+mtk_dai_pcm_routes	0x1aec3a8	PCM_2_PB_CH1	DL4_CH1	DL4		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	258	1
+mtk_dai_pcm_routes	0x1aec3c8	PCM_2_PB_CH2	DL4_CH2	DL4		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	259	1
+mtk_dai_pcm_routes	0x1aec3e8	PCM_2_PB_CH4	DL4_CH1	DL4		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	260	1
+mtk_dai_pcm_routes	0x1aec408	PCM_1_PB_CH4	I2S0_CH1	I2S0		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	261	1
+mtk_dai_pcm_routes	0x1aec428	PCM_2_PB_CH4	I2S2_CH1	I2S2		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	262	1
+mtk_dai_pcm_routes	0x1aec448	PCM_2_PB_CH5	DL1_CH2	DL1		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	263	1
+mtk_dai_pcm_routes	0x1aec468	PCM_2_PB_CH5	DL4_CH2	DL4		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	264	1
+mtk_dai_pcm_routes	0x1aec488	PCM_2_PB_CH5	I2S0_CH2	I2S0		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	265	1
+mtk_dai_pcm_routes	0x1aec4a8	PCM_2_PB_CH5	I2S2_CH2	I2S2		sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	266	1
+mtk_dai_hostless_routes	0x1aee1b0	ADDA_DL_CH1	ADDA_UL_CH1	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	25	1
+mtk_dai_hostless_routes	0x1aee1d0	ADDA_DL_CH1	ADDA_UL_CH2	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	26	1
+mtk_dai_hostless_routes	0x1aee1f0	ADDA_DL_CH1	ADDA_UL_CH3	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	27	1
+mtk_dai_hostless_routes	0x1aee210	ADDA_DL_CH2	ADDA_UL_CH1	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	28	1
+mtk_dai_hostless_routes	0x1aee230	ADDA_DL_CH2	ADDA_UL_CH2	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	29	1
+mtk_dai_hostless_routes	0x1aee250	ADDA_DL_CH2	ADDA_UL_CH3	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	30	1
+mtk_dai_hostless_routes	0x1aee270	ADDA_DL_CH3	ADDA_UL_CH1	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	31	1
+mtk_dai_hostless_routes	0x1aee290	ADDA_DL_CH3	ADDA_UL_CH2	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	32	1
+mtk_dai_hostless_routes	0x1aee2b0	ADDA_DL_CH3	ADDA_UL_CH3	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	33	1
+mtk_dai_hostless_routes	0x1aee2d0	ADDA_DL_CH4	ADDA_UL_CH1	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	34	1
+mtk_dai_hostless_routes	0x1aee2f0	ADDA_DL_CH4	ADDA_UL_CH2	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	35	1
+mtk_dai_hostless_routes	0x1aee310	ADDA_DL_CH4	ADDA_UL_CH3	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	36	1
+mtk_dai_hostless_routes	0x1aee330	I2S1_CH1	ADDA_UL_CH1	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	37	1
+mtk_dai_hostless_routes	0x1aee350	I2S1_CH2	ADDA_UL_CH2	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	38	1
+mtk_dai_hostless_routes	0x1aee370	I2S3_CH1	ADDA_UL_CH1	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	39	1
+mtk_dai_hostless_routes	0x1aee390	I2S3_CH1	ADDA_UL_CH2	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	40	1
+mtk_dai_hostless_routes	0x1aee3b0	I2S3_CH1	ADDA_UL_CH3	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	41	1
+mtk_dai_hostless_routes	0x1aee3d0	I2S3_CH2	ADDA_UL_CH1	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	42	1
+mtk_dai_hostless_routes	0x1aee3f0	I2S3_CH2	ADDA_UL_CH2	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	43	1
+mtk_dai_hostless_routes	0x1aee410	I2S3_CH2	ADDA_UL_CH3	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	44	1
+mtk_dai_hostless_routes	0x1aee430	I2S5_CH1	ADDA_UL_CH1	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	45	1
+mtk_dai_hostless_routes	0x1aee450	I2S5_CH2	ADDA_UL_CH2	Hostless LPBK DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	46	1
+mtk_dai_hostless_routes	0x1aee470	Hostless LPBK UL		ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	47	1
+mtk_dai_hostless_routes	0x1aee490	Hostless LPBK UL		ADDA_CH34_UL_Mux		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	48	1
+mtk_dai_hostless_routes	0x1aee4b0	ADDA_DL_CH1	PCM_1_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	51	1
+mtk_dai_hostless_routes	0x1aee4d0	ADDA_DL_CH2	PCM_1_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	52	1
+mtk_dai_hostless_routes	0x1aee4f0	ADDA_DL_CH2	PCM_1_CAP_CH2	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	53	1
+mtk_dai_hostless_routes	0x1aee510	ADDA_DL_CH1	PCM_2_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	54	1
+mtk_dai_hostless_routes	0x1aee530	ADDA_DL_CH2	PCM_2_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	55	1
+mtk_dai_hostless_routes	0x1aee550	ADDA_DL_CH2	PCM_2_CAP_CH2	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	56	1
+mtk_dai_hostless_routes	0x1aee570	ADDA_DL_CH3	PCM_1_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	57	1
+mtk_dai_hostless_routes	0x1aee590	ADDA_DL_CH4	PCM_1_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	58	1
+mtk_dai_hostless_routes	0x1aee5b0	ADDA_DL_CH4	PCM_1_CAP_CH2	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	59	1
+mtk_dai_hostless_routes	0x1aee5d0	ADDA_DL_CH3	PCM_2_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	60	1
+mtk_dai_hostless_routes	0x1aee5f0	ADDA_DL_CH4	PCM_2_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	61	1
+mtk_dai_hostless_routes	0x1aee610	ADDA_DL_CH4	PCM_2_CAP_CH2	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	62	1
+mtk_dai_hostless_routes	0x1aee630	I2S1_CH1	PCM_1_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	63	1
+mtk_dai_hostless_routes	0x1aee650	I2S1_CH2	PCM_1_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	64	1
+mtk_dai_hostless_routes	0x1aee670	I2S1_CH2	PCM_1_CAP_CH2	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	65	1
+mtk_dai_hostless_routes	0x1aee690	I2S1_CH1	PCM_2_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	66	1
+mtk_dai_hostless_routes	0x1aee6b0	I2S1_CH2	PCM_2_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	67	1
+mtk_dai_hostless_routes	0x1aee6d0	I2S1_CH2	PCM_2_CAP_CH2	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	68	1
+mtk_dai_hostless_routes	0x1aee6f0	I2S3_CH1	PCM_1_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	69	1
+mtk_dai_hostless_routes	0x1aee710	I2S3_CH2	PCM_1_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	70	1
+mtk_dai_hostless_routes	0x1aee730	I2S3_CH2	PCM_1_CAP_CH2	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	71	1
+mtk_dai_hostless_routes	0x1aee750	I2S3_CH1	PCM_2_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	72	1
+mtk_dai_hostless_routes	0x1aee770	I2S3_CH2	PCM_2_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	73	1
+mtk_dai_hostless_routes	0x1aee790	I2S3_CH2	PCM_2_CAP_CH2	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	74	1
+mtk_dai_hostless_routes	0x1aee7b0	I2S5_CH1	PCM_1_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	75	1
+mtk_dai_hostless_routes	0x1aee7d0	I2S5_CH2	PCM_1_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	76	1
+mtk_dai_hostless_routes	0x1aee7f0	I2S5_CH2	PCM_1_CAP_CH2	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	77	1
+mtk_dai_hostless_routes	0x1aee810	I2S5_CH1	PCM_2_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	78	1
+mtk_dai_hostless_routes	0x1aee830	I2S5_CH2	PCM_2_CAP_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	79	1
+mtk_dai_hostless_routes	0x1aee850	I2S5_CH2	PCM_2_CAP_CH2	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	80	1
+mtk_dai_hostless_routes	0x1aee870	PCM_1_PB_CH1	ADDA_UL_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	81	1
+mtk_dai_hostless_routes	0x1aee890	PCM_1_PB_CH2	ADDA_UL_CH2	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	82	1
+mtk_dai_hostless_routes	0x1aee8b0	PCM_2_PB_CH1	ADDA_UL_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	83	1
+mtk_dai_hostless_routes	0x1aee8d0	PCM_2_PB_CH1	ADDA_UL_CH2	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	84	1
+mtk_dai_hostless_routes	0x1aee8f0	PCM_2_PB_CH1	ADDA_UL_CH3	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	85	1
+mtk_dai_hostless_routes	0x1aee910	PCM_2_PB_CH2	ADDA_UL_CH1	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	86	1
+mtk_dai_hostless_routes	0x1aee930	PCM_2_PB_CH2	ADDA_UL_CH2	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	87	1
+mtk_dai_hostless_routes	0x1aee950	PCM_2_PB_CH2	ADDA_UL_CH3	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	88	1
+mtk_dai_hostless_routes	0x1aee970	PCM_2_PB_CH3	ADDA_UL_CH3	Hostless Speech DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	89	1
+mtk_dai_hostless_routes	0x1aee990	Hostless Speech UL		PCM 1 Capture		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	91	1
+mtk_dai_hostless_routes	0x1aee9b0	Hostless Speech UL		PCM 2 Capture		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	92	1
+mtk_dai_hostless_routes	0x1aee9d0	Hostless Speech UL		ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	93	1
+mtk_dai_hostless_routes	0x1aee9f0	Hostless Speech UL		ADDA_CH34_UL_Mux		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	94	1
+mtk_dai_hostless_routes	0x1aeea10	PCM_1_PB_CH4	I2S0_CH1	Hostless_Sph_Echo_Ref_DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	97	1
+mtk_dai_hostless_routes	0x1aeea30	PCM_1_PB_CH4	I2S0_CH2	Hostless_Sph_Echo_Ref_DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	98	1
+mtk_dai_hostless_routes	0x1aeea50	PCM_1_PB_CH4	I2S2_CH1	Hostless_Sph_Echo_Ref_DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	99	1
+mtk_dai_hostless_routes	0x1aeea70	PCM_1_PB_CH4	I2S2_CH2	Hostless_Sph_Echo_Ref_DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	100	1
+mtk_dai_hostless_routes	0x1aeea90	PCM_2_PB_CH4	I2S0_CH1	Hostless_Sph_Echo_Ref_DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	102	1
+mtk_dai_hostless_routes	0x1aeeab0	PCM_2_PB_CH4	I2S0_CH2	Hostless_Sph_Echo_Ref_DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	103	1
+mtk_dai_hostless_routes	0x1aeead0	PCM_2_PB_CH4	I2S2_CH1	Hostless_Sph_Echo_Ref_DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	104	1
+mtk_dai_hostless_routes	0x1aeeaf0	PCM_2_PB_CH4	I2S2_CH2	Hostless_Sph_Echo_Ref_DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	105	1
+mtk_dai_hostless_routes	0x1aeeb10	PCM_2_PB_CH5	I2S0_CH2	Hostless_Sph_Echo_Ref_DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	106	1
+mtk_dai_hostless_routes	0x1aeeb30	PCM_2_PB_CH5	I2S2_CH2	Hostless_Sph_Echo_Ref_DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	107	1
+mtk_dai_hostless_routes	0x1aeeb50	Hostless_Sph_Echo_Ref_UL		I2S0		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	109	1
+mtk_dai_hostless_routes	0x1aeeb70	Hostless_Sph_Echo_Ref_UL		I2S2		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	110	1
+mtk_dai_hostless_routes	0x1aeeb90	I2S1		Hostless_Spk_Init_DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	113	1
+mtk_dai_hostless_routes	0x1aeebb0	I2S3		Hostless_Spk_Init_DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	114	1
+mtk_dai_hostless_routes	0x1aeebd0	I2S5		Hostless_Spk_Init_DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	115	1
+mtk_dai_hostless_routes	0x1aeebf0	Hostless FM UL		Connsys I2S		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	119	1
+mtk_dai_hostless_routes	0x1aeec10	HW_GAIN1_IN_CH1	CONNSYS_I2S_CH1	Hostless FM DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	121	1
+mtk_dai_hostless_routes	0x1aeec30	HW_GAIN1_IN_CH2	CONNSYS_I2S_CH2	Hostless FM DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	122	1
+mtk_dai_hostless_routes	0x1aeec50	Hostless FM UL		HW Gain 1 Out		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	124	1
+mtk_dai_hostless_routes	0x1aeec70	ADDA_DL_CH1	GAIN1_OUT_CH1	Hostless FM DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	126	1
+mtk_dai_hostless_routes	0x1aeec90	ADDA_DL_CH2	GAIN1_OUT_CH2	Hostless FM DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	127	1
+mtk_dai_hostless_routes	0x1aeecb0	ADDA_DL_CH3	GAIN1_OUT_CH1	Hostless FM DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	128	1
+mtk_dai_hostless_routes	0x1aeecd0	ADDA_DL_CH4	GAIN1_OUT_CH2	Hostless FM DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	129	1
+mtk_dai_hostless_routes	0x1aeecf0	I2S3_CH1	GAIN1_OUT_CH1	Hostless FM DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	131	1
+mtk_dai_hostless_routes	0x1aeed10	I2S3_CH2	GAIN1_OUT_CH2	Hostless FM DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	132	1
+mtk_dai_hostless_routes	0x1aeed30	I2S1_CH1	GAIN1_OUT_CH1	Hostless FM DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	134	1
+mtk_dai_hostless_routes	0x1aeed50	I2S1_CH2	GAIN1_OUT_CH2	Hostless FM DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	135	1
+mtk_dai_hostless_routes	0x1aeed70	I2S5_CH1	GAIN1_OUT_CH1	Hostless FM DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	137	1
+mtk_dai_hostless_routes	0x1aeed90	I2S5_CH2	GAIN1_OUT_CH2	Hostless FM DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	138	1
+mtk_dai_hostless_routes	0x1aeedb0	ADDA Playback		Hostless_ADDA_DL_I2S_OUT DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	141	1
+mtk_dai_hostless_routes	0x1aeedd0	I2S1		Hostless_ADDA_DL_I2S_OUT DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	142	1
+mtk_dai_hostless_routes	0x1aeedf0	I2S3		Hostless_ADDA_DL_I2S_OUT DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	143	1
+mtk_dai_hostless_routes	0x1aeee10	I2S5		Hostless_ADDA_DL_I2S_OUT DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	144	1
+mtk_dai_hostless_routes	0x1aeee30	ADDA_DL_CH1	SRC_1_OUT_CH1	Hostless_SRC_1_DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	147	1
+mtk_dai_hostless_routes	0x1aeee50	ADDA_DL_CH2	SRC_1_OUT_CH2	Hostless_SRC_1_DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	148	1
+mtk_dai_hostless_routes	0x1aeee70	Hostless_SRC_1_UL		HW_SRC_1_Out		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	149	1
+mtk_dai_hostless_routes	0x1aeee90	HW_SRC_1_IN_CH1	I2S0_CH1	Hostless_SRC_Bargein_DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	152	1
+mtk_dai_hostless_routes	0x1aeeeb0	HW_SRC_1_IN_CH2	I2S0_CH2	Hostless_SRC_Bargein_DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	153	1
+mtk_dai_hostless_routes	0x1aeeed0	Hostless_SRC_Bargein_UL		I2S0		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	154	1
+mtk_dai_hostless_routes	0x1aeeef0	Hostless HW Gain AAudio In		HW Gain 2 In		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	157	1
+mtk_dai_hostless_routes	0x1aeef10	Hostless SRC AAudio UL		HW Gain 2 Out		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	158	1
+mtk_dai_hostless_routes	0x1aeef30	HW_SRC_2_IN_CH1	HW_GAIN2_OUT_CH1	Hostless SRC AAudio DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	159	1
+mtk_dai_hostless_routes	0x1aeef50	HW_SRC_2_IN_CH2	HW_GAIN2_OUT_CH2	Hostless SRC AAudio DL		sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	160	1
+mtk_dai_adda_routes	0x1ad8d40	ADDA_DL_CH1	DL1_CH1	DL1		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1145	1
+mtk_dai_adda_routes	0x1ad8d60	ADDA_DL_CH2	DL1_CH1	DL1		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1146	1
+mtk_dai_adda_routes	0x1ad8d80	ADDA_DL_CH2	DL1_CH2	DL1		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1147	1
+mtk_dai_adda_routes	0x1ad8da0	ADDA_DL_CH1	DL12_CH1	DL12		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1149	1
+mtk_dai_adda_routes	0x1ad8dc0	ADDA_DL_CH2	DL12_CH2	DL12		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1150	1
+mtk_dai_adda_routes	0x1ad8de0	ADDA_DL_CH1	DL6_CH1	DL6		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1152	1
+mtk_dai_adda_routes	0x1ad8e00	ADDA_DL_CH2	DL6_CH2	DL6		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1153	1
+mtk_dai_adda_routes	0x1ad8e20	ADDA_DL_CH1	DL7_CH1	DL7		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1155	1
+mtk_dai_adda_routes	0x1ad8e40	ADDA_DL_CH2	DL7_CH2	DL7		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1156	1
+mtk_dai_adda_routes	0x1ad8e60	ADDA_DL_CH1	DL8_CH1	DL8		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1158	1
+mtk_dai_adda_routes	0x1ad8e80	ADDA_DL_CH2	DL8_CH2	DL8		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1159	1
+mtk_dai_adda_routes	0x1ad8ea0	ADDA_DL_CH1	DL2_CH1	DL2		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1161	1
+mtk_dai_adda_routes	0x1ad8ec0	ADDA_DL_CH2	DL2_CH1	DL2		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1162	1
+mtk_dai_adda_routes	0x1ad8ee0	ADDA_DL_CH2	DL2_CH2	DL2		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1163	1
+mtk_dai_adda_routes	0x1ad8f00	ADDA_DL_CH1	DL3_CH1	DL3		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1165	1
+mtk_dai_adda_routes	0x1ad8f20	ADDA_DL_CH2	DL3_CH1	DL3		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1166	1
+mtk_dai_adda_routes	0x1ad8f40	ADDA_DL_CH2	DL3_CH2	DL3		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1167	1
+mtk_dai_adda_routes	0x1ad8f60	ADDA_DL_CH1	DL4_CH1	DL4		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1169	1
+mtk_dai_adda_routes	0x1ad8f80	ADDA_DL_CH2	DL4_CH2	DL4		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1170	1
+mtk_dai_adda_routes	0x1ad8fa0	ADDA_DL_CH1	DL5_CH1	DL5		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1172	1
+mtk_dai_adda_routes	0x1ad8fc0	ADDA_DL_CH2	DL5_CH2	DL5		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1173	1
+mtk_dai_adda_routes	0x1ad8fe0	ADDA Playback		ADDA_DL_CH1		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1175	1
+mtk_dai_adda_routes	0x1ad9000	ADDA Playback		ADDA_DL_CH2		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1176	1
+mtk_dai_adda_routes	0x1ad9020	ADDA Playback		ADDA Enable		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1178	1
+mtk_dai_adda_routes	0x1ad9040	ADDA Playback		ADDA Playback Enable		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1179	1
+mtk_dai_adda_routes	0x1ad9060	ADDA_DL_CH3	DL1_CH1	DL1		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1181	1
+mtk_dai_adda_routes	0x1ad9080	ADDA_DL_CH4	DL1_CH1	DL1		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1182	1
+mtk_dai_adda_routes	0x1ad90a0	ADDA_DL_CH4	DL1_CH2	DL1		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1183	1
+mtk_dai_adda_routes	0x1ad90c0	ADDA_DL_CH3	DL12_CH1	DL12		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1185	1
+mtk_dai_adda_routes	0x1ad90e0	ADDA_DL_CH4	DL12_CH2	DL12		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1186	1
+mtk_dai_adda_routes	0x1ad9100	ADDA_DL_CH3	DL6_CH1	DL6		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1188	1
+mtk_dai_adda_routes	0x1ad9120	ADDA_DL_CH4	DL6_CH2	DL6		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1189	1
+mtk_dai_adda_routes	0x1ad9140	ADDA_DL_CH3	DL2_CH1	DL2		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1191	1
+mtk_dai_adda_routes	0x1ad9160	ADDA_DL_CH4	DL2_CH1	DL2		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1192	1
+mtk_dai_adda_routes	0x1ad9180	ADDA_DL_CH4	DL2_CH2	DL2		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1193	1
+mtk_dai_adda_routes	0x1ad91a0	ADDA_DL_CH3	DL3_CH1	DL3		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1195	1
+mtk_dai_adda_routes	0x1ad91c0	ADDA_DL_CH4	DL3_CH1	DL3		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1196	1
+mtk_dai_adda_routes	0x1ad91e0	ADDA_DL_CH4	DL3_CH2	DL3		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1197	1
+mtk_dai_adda_routes	0x1ad9200	ADDA_DL_CH3	DL4_CH1	DL4		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1199	1
+mtk_dai_adda_routes	0x1ad9220	ADDA_DL_CH4	DL4_CH2	DL4		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1200	1
+mtk_dai_adda_routes	0x1ad9240	ADDA_DL_CH3	DL5_CH1	DL5		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1202	1
+mtk_dai_adda_routes	0x1ad9260	ADDA_DL_CH4	DL5_CH2	DL5		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1203	1
+mtk_dai_adda_routes	0x1ad9280	ADDA CH34 Playback		ADDA_DL_CH3		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1205	1
+mtk_dai_adda_routes	0x1ad92a0	ADDA CH34 Playback		ADDA_DL_CH4		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1206	1
+mtk_dai_adda_routes	0x1ad92c0	ADDA CH34 Playback		ADDA Enable		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1208	1
+mtk_dai_adda_routes	0x1ad92e0	ADDA CH34 Playback		ADDA CH34 Playback Enable		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1209	1
+mtk_dai_adda_routes	0x1ad9300	ADDA_UL_Mux	MTKAIF	ADDA Capture		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1212	1
+mtk_dai_adda_routes	0x1ad9320	ADDA_UL_Mux	AP_DMIC	AP DMIC Capture		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1213	1
+mtk_dai_adda_routes	0x1ad9340	ADDA_CH34_UL_Mux	MTKAIF	ADDA CH34 Capture		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1215	1
+mtk_dai_adda_routes	0x1ad9360	ADDA_CH34_UL_Mux	AP_DMIC	AP DMIC CH34 Capture		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1216	1
+mtk_dai_adda_routes	0x1ad9380	ADDA Capture		ADDA Enable		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1218	1
+mtk_dai_adda_routes	0x1ad93a0	ADDA Capture		ADDA Capture Enable		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1219	1
+mtk_dai_adda_routes	0x1ad93c0	ADDA Capture		AUD_PAD_TOP		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1220	1
+mtk_dai_adda_routes	0x1ad93e0	ADDA Capture		ADDA_MTKAIF_CFG		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1221	1
+mtk_dai_adda_routes	0x1ad9400	AP DMIC Capture		ADDA Enable		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1223	1
+mtk_dai_adda_routes	0x1ad9420	AP DMIC Capture		ADDA Capture Enable		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1224	1
+mtk_dai_adda_routes	0x1ad9440	AP DMIC Capture		ADDA_FIFO		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1225	1
+mtk_dai_adda_routes	0x1ad9460	AP DMIC Capture		AP_DMIC_EN		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1226	1
+mtk_dai_adda_routes	0x1ad9480	ADDA CH34 Capture		ADDA Enable		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1228	1
+mtk_dai_adda_routes	0x1ad94a0	ADDA CH34 Capture		ADDA CH34 Capture Enable		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1229	1
+mtk_dai_adda_routes	0x1ad94c0	ADDA CH34 Capture		AUD_PAD_TOP		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1230	1
+mtk_dai_adda_routes	0x1ad94e0	ADDA CH34 Capture		ADDA6_MTKAIF_CFG		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1231	1
+mtk_dai_adda_routes	0x1ad9500	AP DMIC CH34 Capture		ADDA Enable		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1233	1
+mtk_dai_adda_routes	0x1ad9520	AP DMIC CH34 Capture		ADDA CH34 Capture Enable		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1234	1
+mtk_dai_adda_routes	0x1ad9540	AP DMIC CH34 Capture		ADDA_CH34_FIFO		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1235	1
+mtk_dai_adda_routes	0x1ad9560	AP DMIC CH34 Capture		AP_DMIC_CH34_EN		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1236	1
+mtk_dai_adda_routes	0x1ad9580	AP DMIC Capture		AP_DMIC_INPUT		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1238	1
+mtk_dai_adda_routes	0x1ad95a0	AP DMIC CH34 Capture		AP_DMIC_CH34_INPUT		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1239	1
+mtk_dai_adda_routes	0x1ad95c0	STF_ADDA_MUX	ADDA	ADDA_UL_Mux		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1242	1
+mtk_dai_adda_routes	0x1ad95e0	STF_ADDA_MUX	ADDA6	ADDA_CH34_UL_Mux		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1243	1
+mtk_dai_adda_routes	0x1ad9600	STF_O19O20_MUX	ADDA_ADDA6	STF_ADDA_MUX		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1245	1
+mtk_dai_adda_routes	0x1ad9620	STF_O19O20_MUX	O19O20	STF_CH1		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1246	1
+mtk_dai_adda_routes	0x1ad9640	STF_O19O20_MUX	O19O20	STF_CH2		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1247	1
+mtk_dai_adda_routes	0x1ad9660	Sidetone Filter	Switch	STF_O19O20_MUX		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1249	1
+mtk_dai_adda_routes	0x1ad9680	STF_OUTPUT		Sidetone Filter		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1250	1
+mtk_dai_adda_routes	0x1ad96a0	ADDA Playback		Sidetone Filter		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1251	1
+mtk_dai_adda_routes	0x1ad96c0	ADDA CH34 Playback		Sidetone Filter		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1252	1
+mtk_dai_adda_routes	0x1ad96e0	ADDA Playback		aud_dac_clk		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1255	1
+mtk_dai_adda_routes	0x1ad9700	ADDA Playback		aud_dac_predis_clk		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1256	1
+mtk_dai_adda_routes	0x1ad9720	ADDA Playback		aud_dac_hires_clk	0x11d8384	sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1257	1
+mtk_dai_adda_routes	0x1ad9740	ADDA CH34 Playback		aud_3rd_dac_clk		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1259	1
+mtk_dai_adda_routes	0x1ad9760	ADDA CH34 Playback		aud_3rd_dac_predis_clk		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1260	1
+mtk_dai_adda_routes	0x1ad9780	ADDA CH34 Playback		aud_3rd_dac_hires_clk	0x11d8384	sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1261	1
+mtk_dai_adda_routes	0x1ad97a0	ADDA Capture Enable		aud_adc_clk		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1264	1
+mtk_dai_adda_routes	0x1ad97c0	ADDA Capture Enable		aud_adc_hires_clk	0x11d838c	sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1265	1
+mtk_dai_adda_routes	0x1ad97e0	ADDA CH34 Capture Enable		aud_adda6_adc_clk		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1267	1
+mtk_dai_adda_routes	0x1ad9800	ADDA CH34 Capture Enable		aud_adda6_adc_hires_clk	0x11d838c	sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1268	1
+mtk_dai_adda_routes	0x1ad9820	top_mux_audio_h		APLL2		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1272	1
+mtk_dai_adda_routes	0x1ad9840	aud_dac_hires_clk		top_mux_audio_h		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1274	1
+mtk_dai_adda_routes	0x1ad9860	aud_3rd_dac_hires_clk		top_mux_audio_h		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1275	1
+mtk_dai_adda_routes	0x1ad9880	aud_adc_hires_clk		top_mux_audio_h		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1276	1
+mtk_dai_adda_routes	0x1ad98a0	aud_adda6_adc_hires_clk		top_mux_audio_h		sound/soc/mediatek/mt6877/mt6877-dai-adda.c	1277	1
+mtk_dai_i2s_routes	0x1ade798	Connsys I2S		CONNSYS		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1075	1
+mtk_dai_i2s_routes	0x1ade7b8	I2S0		I2S0_EN		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1078	1
+mtk_dai_i2s_routes	0x1ade7d8	I2S0		I2S1_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1079	1
+mtk_dai_i2s_routes	0x1ade7f8	I2S0		I2S2_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1080	1
+mtk_dai_i2s_routes	0x1ade818	I2S0		I2S3_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1081	1
+mtk_dai_i2s_routes	0x1ade838	I2S0		I2S5_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1082	1
+mtk_dai_i2s_routes	0x1ade858	I2S0		I2S6_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1083	1
+mtk_dai_i2s_routes	0x1ade878	I2S0		I2S7_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1084	1
+mtk_dai_i2s_routes	0x1ade898	I2S0		I2S8_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1085	1
+mtk_dai_i2s_routes	0x1ade8b8	I2S0		I2S9_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1086	1
+mtk_dai_i2s_routes	0x1ade8d8	I2S0		I2S0_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1088	1
+mtk_dai_i2s_routes	0x1ade8f8	I2S0		I2S1_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1089	1
+mtk_dai_i2s_routes	0x1ade918	I2S0		I2S2_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1090	1
+mtk_dai_i2s_routes	0x1ade938	I2S0		I2S3_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1091	1
+mtk_dai_i2s_routes	0x1ade958	I2S0		I2S5_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1092	1
+mtk_dai_i2s_routes	0x1ade978	I2S0		I2S6_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1093	1
+mtk_dai_i2s_routes	0x1ade998	I2S0		I2S7_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1094	1
+mtk_dai_i2s_routes	0x1ade9b8	I2S0		I2S8_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1095	1
+mtk_dai_i2s_routes	0x1ade9d8	I2S0		I2S9_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1096	1
+mtk_dai_i2s_routes	0x1ade9f8	I2S0_HD_EN		APLL1	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1097	1
+mtk_dai_i2s_routes	0x1adea18	I2S0_HD_EN		APLL2	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1098	1
+mtk_dai_i2s_routes	0x1adea38	I2S0		I2S0_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1100	1
+mtk_dai_i2s_routes	0x1adea58	I2S0		I2S1_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1101	1
+mtk_dai_i2s_routes	0x1adea78	I2S0		I2S2_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1102	1
+mtk_dai_i2s_routes	0x1adea98	I2S0		I2S3_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1103	1
+mtk_dai_i2s_routes	0x1adeab8	I2S0		I2S5_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1104	1
+mtk_dai_i2s_routes	0x1adead8	I2S0		I2S6_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1105	1
+mtk_dai_i2s_routes	0x1adeaf8	I2S0		I2S7_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1106	1
+mtk_dai_i2s_routes	0x1adeb18	I2S0		I2S8_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1107	1
+mtk_dai_i2s_routes	0x1adeb38	I2S0		I2S9_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1108	1
+mtk_dai_i2s_routes	0x1adeb58	I2S0_MCLK_EN		APLL1	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1109	1
+mtk_dai_i2s_routes	0x1adeb78	I2S0_MCLK_EN		APLL2	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1110	1
+mtk_dai_i2s_routes	0x1adeb98	I2S1_CH1	DL1_CH1	DL1		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1113	1
+mtk_dai_i2s_routes	0x1adebb8	I2S1_CH2	DL1_CH2	DL1		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1114	1
+mtk_dai_i2s_routes	0x1adebd8	I2S1_TINYCONN_CH1_MUX	DL1_CH1	DL1		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1115	1
+mtk_dai_i2s_routes	0x1adebf8	I2S1_TINYCONN_CH2_MUX	DL1_CH2	DL1		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1116	1
+mtk_dai_i2s_routes	0x1adec18	I2S1_CH1	DL2_CH1	DL2		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1118	1
+mtk_dai_i2s_routes	0x1adec38	I2S1_CH2	DL2_CH2	DL2		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1119	1
+mtk_dai_i2s_routes	0x1adec58	I2S1_TINYCONN_CH1_MUX	DL2_CH1	DL2		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1120	1
+mtk_dai_i2s_routes	0x1adec78	I2S1_TINYCONN_CH2_MUX	DL2_CH2	DL2		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1121	1
+mtk_dai_i2s_routes	0x1adec98	I2S1_CH1	DL3_CH1	DL3		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1123	1
+mtk_dai_i2s_routes	0x1adecb8	I2S1_CH2	DL3_CH2	DL3		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1124	1
+mtk_dai_i2s_routes	0x1adecd8	I2S1_TINYCONN_CH1_MUX	DL3_CH1	DL3		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1125	1
+mtk_dai_i2s_routes	0x1adecf8	I2S1_TINYCONN_CH2_MUX	DL3_CH2	DL3		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1126	1
+mtk_dai_i2s_routes	0x1aded18	I2S1_CH1	DL12_CH1	DL12		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1128	1
+mtk_dai_i2s_routes	0x1aded38	I2S1_CH2	DL12_CH2	DL12		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1129	1
+mtk_dai_i2s_routes	0x1aded58	I2S1_TINYCONN_CH1_MUX	DL12_CH1	DL12		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1130	1
+mtk_dai_i2s_routes	0x1aded78	I2S1_TINYCONN_CH2_MUX	DL12_CH2	DL12		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1131	1
+mtk_dai_i2s_routes	0x1aded98	I2S1_CH1	DL6_CH1	DL6		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1133	1
+mtk_dai_i2s_routes	0x1adedb8	I2S1_CH2	DL6_CH2	DL6		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1134	1
+mtk_dai_i2s_routes	0x1adedd8	I2S1_CH1	DL4_CH1	DL4		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1136	1
+mtk_dai_i2s_routes	0x1adedf8	I2S1_CH2	DL4_CH2	DL4		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1137	1
+mtk_dai_i2s_routes	0x1adee18	I2S1_CH1	DL5_CH1	DL5		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1139	1
+mtk_dai_i2s_routes	0x1adee38	I2S1_CH2	DL5_CH2	DL5		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1140	1
+mtk_dai_i2s_routes	0x1adee58	I2S1_CH1	DL8_CH1	DL8		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1142	1
+mtk_dai_i2s_routes	0x1adee78	I2S1_CH2	DL8_CH2	DL8		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1143	1
+mtk_dai_i2s_routes	0x1adee98	I2S1		I2S1_CH1		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1145	1
+mtk_dai_i2s_routes	0x1adeeb8	I2S1		I2S1_CH2		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1146	1
+mtk_dai_i2s_routes	0x1adeed8	I2S1		I2S3_TINYCONN_CH1_MUX		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1147	1
+mtk_dai_i2s_routes	0x1adeef8	I2S1		I2S3_TINYCONN_CH2_MUX		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1148	1
+mtk_dai_i2s_routes	0x1adef18	I2S1		I2S0_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1150	1
+mtk_dai_i2s_routes	0x1adef38	I2S1		I2S1_EN		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1151	1
+mtk_dai_i2s_routes	0x1adef58	I2S1		I2S2_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1152	1
+mtk_dai_i2s_routes	0x1adef78	I2S1		I2S3_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1153	1
+mtk_dai_i2s_routes	0x1adef98	I2S1		I2S5_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1154	1
+mtk_dai_i2s_routes	0x1adefb8	I2S1		I2S6_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1155	1
+mtk_dai_i2s_routes	0x1adefd8	I2S1		I2S7_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1156	1
+mtk_dai_i2s_routes	0x1adeff8	I2S1		I2S8_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1157	1
+mtk_dai_i2s_routes	0x1adf018	I2S1		I2S9_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1158	1
+mtk_dai_i2s_routes	0x1adf038	I2S1		I2S0_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1160	1
+mtk_dai_i2s_routes	0x1adf058	I2S1		I2S1_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1161	1
+mtk_dai_i2s_routes	0x1adf078	I2S1		I2S2_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1162	1
+mtk_dai_i2s_routes	0x1adf098	I2S1		I2S3_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1163	1
+mtk_dai_i2s_routes	0x1adf0b8	I2S1		I2S5_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1164	1
+mtk_dai_i2s_routes	0x1adf0d8	I2S1		I2S6_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1165	1
+mtk_dai_i2s_routes	0x1adf0f8	I2S1		I2S7_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1166	1
+mtk_dai_i2s_routes	0x1adf118	I2S1		I2S8_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1167	1
+mtk_dai_i2s_routes	0x1adf138	I2S1		I2S9_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1168	1
+mtk_dai_i2s_routes	0x1adf158	I2S1_HD_EN		APLL1	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1169	1
+mtk_dai_i2s_routes	0x1adf178	I2S1_HD_EN		APLL2	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1170	1
+mtk_dai_i2s_routes	0x1adf198	I2S1		I2S0_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1172	1
+mtk_dai_i2s_routes	0x1adf1b8	I2S1		I2S1_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1173	1
+mtk_dai_i2s_routes	0x1adf1d8	I2S1		I2S2_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1174	1
+mtk_dai_i2s_routes	0x1adf1f8	I2S1		I2S3_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1175	1
+mtk_dai_i2s_routes	0x1adf218	I2S1		I2S5_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1176	1
+mtk_dai_i2s_routes	0x1adf238	I2S1		I2S6_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1177	1
+mtk_dai_i2s_routes	0x1adf258	I2S1		I2S7_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1178	1
+mtk_dai_i2s_routes	0x1adf278	I2S1		I2S8_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1179	1
+mtk_dai_i2s_routes	0x1adf298	I2S1		I2S9_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1180	1
+mtk_dai_i2s_routes	0x1adf2b8	I2S1_MCLK_EN		APLL1	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1181	1
+mtk_dai_i2s_routes	0x1adf2d8	I2S1_MCLK_EN		APLL2	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1182	1
+mtk_dai_i2s_routes	0x1adf2f8	I2S2		I2S0_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1185	1
+mtk_dai_i2s_routes	0x1adf318	I2S2		I2S1_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1186	1
+mtk_dai_i2s_routes	0x1adf338	I2S2		I2S2_EN		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1187	1
+mtk_dai_i2s_routes	0x1adf358	I2S2		I2S3_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1188	1
+mtk_dai_i2s_routes	0x1adf378	I2S2		I2S5_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1189	1
+mtk_dai_i2s_routes	0x1adf398	I2S2		I2S6_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1190	1
+mtk_dai_i2s_routes	0x1adf3b8	I2S2		I2S7_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1191	1
+mtk_dai_i2s_routes	0x1adf3d8	I2S2		I2S8_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1192	1
+mtk_dai_i2s_routes	0x1adf3f8	I2S2		I2S9_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1193	1
+mtk_dai_i2s_routes	0x1adf418	I2S2		I2S0_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1195	1
+mtk_dai_i2s_routes	0x1adf438	I2S2		I2S1_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1196	1
+mtk_dai_i2s_routes	0x1adf458	I2S2		I2S2_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1197	1
+mtk_dai_i2s_routes	0x1adf478	I2S2		I2S3_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1198	1
+mtk_dai_i2s_routes	0x1adf498	I2S2		I2S5_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1199	1
+mtk_dai_i2s_routes	0x1adf4b8	I2S2		I2S6_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1200	1
+mtk_dai_i2s_routes	0x1adf4d8	I2S2		I2S7_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1201	1
+mtk_dai_i2s_routes	0x1adf4f8	I2S2		I2S8_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1202	1
+mtk_dai_i2s_routes	0x1adf518	I2S2		I2S9_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1203	1
+mtk_dai_i2s_routes	0x1adf538	I2S2_HD_EN		APLL1	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1204	1
+mtk_dai_i2s_routes	0x1adf558	I2S2_HD_EN		APLL2	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1205	1
+mtk_dai_i2s_routes	0x1adf578	I2S2		I2S0_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1207	1
+mtk_dai_i2s_routes	0x1adf598	I2S2		I2S1_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1208	1
+mtk_dai_i2s_routes	0x1adf5b8	I2S2		I2S2_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1209	1
+mtk_dai_i2s_routes	0x1adf5d8	I2S2		I2S3_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1210	1
+mtk_dai_i2s_routes	0x1adf5f8	I2S2		I2S5_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1211	1
+mtk_dai_i2s_routes	0x1adf618	I2S2		I2S6_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1212	1
+mtk_dai_i2s_routes	0x1adf638	I2S2		I2S7_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1213	1
+mtk_dai_i2s_routes	0x1adf658	I2S2		I2S8_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1214	1
+mtk_dai_i2s_routes	0x1adf678	I2S2		I2S9_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1215	1
+mtk_dai_i2s_routes	0x1adf698	I2S2_MCLK_EN		APLL1	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1216	1
+mtk_dai_i2s_routes	0x1adf6b8	I2S2_MCLK_EN		APLL2	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1217	1
+mtk_dai_i2s_routes	0x1adf6d8	I2S3_CH1	DL1_CH1	DL1		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1220	1
+mtk_dai_i2s_routes	0x1adf6f8	I2S3_CH2	DL1_CH2	DL1		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1221	1
+mtk_dai_i2s_routes	0x1adf718	I2S3_TINYCONN_CH1_MUX	DL1_CH1	DL1		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1222	1
+mtk_dai_i2s_routes	0x1adf738	I2S3_TINYCONN_CH2_MUX	DL1_CH2	DL1		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1223	1
+mtk_dai_i2s_routes	0x1adf758	I2S3_CH1	DL2_CH1	DL2		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1225	1
+mtk_dai_i2s_routes	0x1adf778	I2S3_CH2	DL2_CH2	DL2		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1226	1
+mtk_dai_i2s_routes	0x1adf798	I2S3_TINYCONN_CH1_MUX	DL2_CH1	DL2		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1227	1
+mtk_dai_i2s_routes	0x1adf7b8	I2S3_TINYCONN_CH2_MUX	DL2_CH2	DL2		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1228	1
+mtk_dai_i2s_routes	0x1adf7d8	I2S3_CH1	DL3_CH1	DL3		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1230	1
+mtk_dai_i2s_routes	0x1adf7f8	I2S3_CH2	DL3_CH2	DL3		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1231	1
+mtk_dai_i2s_routes	0x1adf818	I2S3_TINYCONN_CH1_MUX	DL3_CH1	DL3		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1232	1
+mtk_dai_i2s_routes	0x1adf838	I2S3_TINYCONN_CH2_MUX	DL3_CH2	DL3		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1233	1
+mtk_dai_i2s_routes	0x1adf858	I2S3_CH1	DL12_CH1	DL12		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1235	1
+mtk_dai_i2s_routes	0x1adf878	I2S3_CH2	DL12_CH2	DL12		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1236	1
+mtk_dai_i2s_routes	0x1adf898	I2S3_TINYCONN_CH1_MUX	DL12_CH1	DL12		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1237	1
+mtk_dai_i2s_routes	0x1adf8b8	I2S3_TINYCONN_CH2_MUX	DL12_CH2	DL12		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1238	1
+mtk_dai_i2s_routes	0x1adf8d8	I2S3_CH1	DL6_CH1	DL6		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1240	1
+mtk_dai_i2s_routes	0x1adf8f8	I2S3_CH2	DL6_CH2	DL6		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1241	1
+mtk_dai_i2s_routes	0x1adf918	I2S3_CH1	DL4_CH1	DL4		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1243	1
+mtk_dai_i2s_routes	0x1adf938	I2S3_CH2	DL4_CH2	DL4		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1244	1
+mtk_dai_i2s_routes	0x1adf958	I2S3_CH1	DL5_CH1	DL5		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1246	1
+mtk_dai_i2s_routes	0x1adf978	I2S3_CH2	DL5_CH2	DL5		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1247	1
+mtk_dai_i2s_routes	0x1adf998	I2S3_CH1	DL7_CH1	DL7		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1249	1
+mtk_dai_i2s_routes	0x1adf9b8	I2S3_CH2	DL7_CH2	DL7		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1250	1
+mtk_dai_i2s_routes	0x1adf9d8	I2S3_CH1	DL8_CH1	DL8		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1252	1
+mtk_dai_i2s_routes	0x1adf9f8	I2S3_CH2	DL8_CH2	DL8		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1253	1
+mtk_dai_i2s_routes	0x1adfa18	I2S3		I2S3_CH1		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1255	1
+mtk_dai_i2s_routes	0x1adfa38	I2S3		I2S3_CH2		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1256	1
+mtk_dai_i2s_routes	0x1adfa58	I2S3		I2S3_TINYCONN_CH1_MUX		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1257	1
+mtk_dai_i2s_routes	0x1adfa78	I2S3		I2S3_TINYCONN_CH2_MUX		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1258	1
+mtk_dai_i2s_routes	0x1adfa98	I2S3		I2S0_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1260	1
+mtk_dai_i2s_routes	0x1adfab8	I2S3		I2S1_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1261	1
+mtk_dai_i2s_routes	0x1adfad8	I2S3		I2S2_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1262	1
+mtk_dai_i2s_routes	0x1adfaf8	I2S3		I2S3_EN		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1263	1
+mtk_dai_i2s_routes	0x1adfb18	I2S3		I2S5_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1264	1
+mtk_dai_i2s_routes	0x1adfb38	I2S3		I2S6_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1265	1
+mtk_dai_i2s_routes	0x1adfb58	I2S3		I2S7_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1266	1
+mtk_dai_i2s_routes	0x1adfb78	I2S3		I2S8_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1267	1
+mtk_dai_i2s_routes	0x1adfb98	I2S3		I2S9_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1268	1
+mtk_dai_i2s_routes	0x1adfbb8	I2S3		I2S0_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1270	1
+mtk_dai_i2s_routes	0x1adfbd8	I2S3		I2S1_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1271	1
+mtk_dai_i2s_routes	0x1adfbf8	I2S3		I2S2_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1272	1
+mtk_dai_i2s_routes	0x1adfc18	I2S3		I2S3_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1273	1
+mtk_dai_i2s_routes	0x1adfc38	I2S3		I2S5_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1274	1
+mtk_dai_i2s_routes	0x1adfc58	I2S3		I2S6_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1275	1
+mtk_dai_i2s_routes	0x1adfc78	I2S3		I2S7_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1276	1
+mtk_dai_i2s_routes	0x1adfc98	I2S3		I2S8_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1277	1
+mtk_dai_i2s_routes	0x1adfcb8	I2S3		I2S9_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1278	1
+mtk_dai_i2s_routes	0x1adfcd8	I2S3_HD_EN		APLL1	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1279	1
+mtk_dai_i2s_routes	0x1adfcf8	I2S3_HD_EN		APLL2	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1280	1
+mtk_dai_i2s_routes	0x1adfd18	I2S3		I2S0_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1282	1
+mtk_dai_i2s_routes	0x1adfd38	I2S3		I2S1_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1283	1
+mtk_dai_i2s_routes	0x1adfd58	I2S3		I2S2_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1284	1
+mtk_dai_i2s_routes	0x1adfd78	I2S3		I2S3_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1285	1
+mtk_dai_i2s_routes	0x1adfd98	I2S3		I2S5_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1286	1
+mtk_dai_i2s_routes	0x1adfdb8	I2S3		I2S6_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1287	1
+mtk_dai_i2s_routes	0x1adfdd8	I2S3		I2S7_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1288	1
+mtk_dai_i2s_routes	0x1adfdf8	I2S3		I2S8_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1289	1
+mtk_dai_i2s_routes	0x1adfe18	I2S3		I2S9_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1290	1
+mtk_dai_i2s_routes	0x1adfe38	I2S3_MCLK_EN		APLL1	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1291	1
+mtk_dai_i2s_routes	0x1adfe58	I2S3_MCLK_EN		APLL2	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1292	1
+mtk_dai_i2s_routes	0x1adfe78	I2S5_CH1	DL1_CH1	DL1		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1295	1
+mtk_dai_i2s_routes	0x1adfe98	I2S5_CH2	DL1_CH2	DL1		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1296	1
+mtk_dai_i2s_routes	0x1adfeb8	I2S5_CH1	DL2_CH1	DL2		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1298	1
+mtk_dai_i2s_routes	0x1adfed8	I2S5_CH2	DL2_CH2	DL2		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1299	1
+mtk_dai_i2s_routes	0x1adfef8	I2S5_CH1	DL3_CH1	DL3		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1301	1
+mtk_dai_i2s_routes	0x1adff18	I2S5_CH2	DL3_CH2	DL3		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1302	1
+mtk_dai_i2s_routes	0x1adff38	I2S5_CH1	DL12_CH1	DL12		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1304	1
+mtk_dai_i2s_routes	0x1adff58	I2S5_CH2	DL12_CH2	DL12		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1305	1
+mtk_dai_i2s_routes	0x1adff78	I2S5_CH1	DL6_CH1	DL6		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1307	1
+mtk_dai_i2s_routes	0x1adff98	I2S5_CH2	DL6_CH2	DL6		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1308	1
+mtk_dai_i2s_routes	0x1adffb8	I2S5_CH1	DL4_CH1	DL4		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1310	1
+mtk_dai_i2s_routes	0x1adffd8	I2S5_CH2	DL4_CH2	DL4		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1311	1
+mtk_dai_i2s_routes	0x1adfff8	I2S5_CH1	DL8_CH1	DL8		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1313	1
+mtk_dai_i2s_routes	0x1ae0018	I2S5_CH2	DL8_CH2	DL8		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1314	1
+mtk_dai_i2s_routes	0x1ae0038	I2S5_CH1	DL5_CH1	DL5		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1316	1
+mtk_dai_i2s_routes	0x1ae0058	I2S5_CH2	DL5_CH2	DL5		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1317	1
+mtk_dai_i2s_routes	0x1ae0078	I2S5		I2S5_CH1		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1319	1
+mtk_dai_i2s_routes	0x1ae0098	I2S5		I2S5_CH2		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1320	1
+mtk_dai_i2s_routes	0x1ae00b8	I2S5		I2S0_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1322	1
+mtk_dai_i2s_routes	0x1ae00d8	I2S5		I2S1_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1323	1
+mtk_dai_i2s_routes	0x1ae00f8	I2S5		I2S2_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1324	1
+mtk_dai_i2s_routes	0x1ae0118	I2S5		I2S3_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1325	1
+mtk_dai_i2s_routes	0x1ae0138	I2S5		I2S5_EN		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1326	1
+mtk_dai_i2s_routes	0x1ae0158	I2S5		I2S6_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1327	1
+mtk_dai_i2s_routes	0x1ae0178	I2S5		I2S7_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1328	1
+mtk_dai_i2s_routes	0x1ae0198	I2S5		I2S8_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1329	1
+mtk_dai_i2s_routes	0x1ae01b8	I2S5		I2S9_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1330	1
+mtk_dai_i2s_routes	0x1ae01d8	I2S5		I2S0_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1332	1
+mtk_dai_i2s_routes	0x1ae01f8	I2S5		I2S1_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1333	1
+mtk_dai_i2s_routes	0x1ae0218	I2S5		I2S2_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1334	1
+mtk_dai_i2s_routes	0x1ae0238	I2S5		I2S3_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1335	1
+mtk_dai_i2s_routes	0x1ae0258	I2S5		I2S5_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1336	1
+mtk_dai_i2s_routes	0x1ae0278	I2S5		I2S6_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1337	1
+mtk_dai_i2s_routes	0x1ae0298	I2S5		I2S7_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1338	1
+mtk_dai_i2s_routes	0x1ae02b8	I2S5		I2S8_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1339	1
+mtk_dai_i2s_routes	0x1ae02d8	I2S5		I2S9_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1340	1
+mtk_dai_i2s_routes	0x1ae02f8	I2S5_HD_EN		APLL1	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1341	1
+mtk_dai_i2s_routes	0x1ae0318	I2S5_HD_EN		APLL2	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1342	1
+mtk_dai_i2s_routes	0x1ae0338	I2S5		I2S0_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1344	1
+mtk_dai_i2s_routes	0x1ae0358	I2S5		I2S1_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1345	1
+mtk_dai_i2s_routes	0x1ae0378	I2S5		I2S2_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1346	1
+mtk_dai_i2s_routes	0x1ae0398	I2S5		I2S3_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1347	1
+mtk_dai_i2s_routes	0x1ae03b8	I2S5		I2S5_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1348	1
+mtk_dai_i2s_routes	0x1ae03d8	I2S5		I2S6_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1349	1
+mtk_dai_i2s_routes	0x1ae03f8	I2S5		I2S7_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1350	1
+mtk_dai_i2s_routes	0x1ae0418	I2S5		I2S8_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1351	1
+mtk_dai_i2s_routes	0x1ae0438	I2S5		I2S9_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1352	1
+mtk_dai_i2s_routes	0x1ae0458	I2S5_MCLK_EN		APLL1	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1353	1
+mtk_dai_i2s_routes	0x1ae0478	I2S5_MCLK_EN		APLL2	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1354	1
+mtk_dai_i2s_routes	0x1ae0498	I2S6		I2S0_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1357	1
+mtk_dai_i2s_routes	0x1ae04b8	I2S6		I2S1_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1358	1
+mtk_dai_i2s_routes	0x1ae04d8	I2S6		I2S2_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1359	1
+mtk_dai_i2s_routes	0x1ae04f8	I2S6		I2S3_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1360	1
+mtk_dai_i2s_routes	0x1ae0518	I2S6		I2S5_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1361	1
+mtk_dai_i2s_routes	0x1ae0538	I2S6		I2S6_EN		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1362	1
+mtk_dai_i2s_routes	0x1ae0558	I2S6		I2S7_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1363	1
+mtk_dai_i2s_routes	0x1ae0578	I2S6		I2S8_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1364	1
+mtk_dai_i2s_routes	0x1ae0598	I2S6		I2S9_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1365	1
+mtk_dai_i2s_routes	0x1ae05b8	I2S6		I2S0_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1367	1
+mtk_dai_i2s_routes	0x1ae05d8	I2S6		I2S1_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1368	1
+mtk_dai_i2s_routes	0x1ae05f8	I2S6		I2S2_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1369	1
+mtk_dai_i2s_routes	0x1ae0618	I2S6		I2S3_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1370	1
+mtk_dai_i2s_routes	0x1ae0638	I2S6		I2S5_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1371	1
+mtk_dai_i2s_routes	0x1ae0658	I2S6		I2S6_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1372	1
+mtk_dai_i2s_routes	0x1ae0678	I2S6		I2S7_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1373	1
+mtk_dai_i2s_routes	0x1ae0698	I2S6		I2S8_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1374	1
+mtk_dai_i2s_routes	0x1ae06b8	I2S6		I2S9_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1375	1
+mtk_dai_i2s_routes	0x1ae06d8	I2S6_HD_EN		APLL1	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1376	1
+mtk_dai_i2s_routes	0x1ae06f8	I2S6_HD_EN		APLL2	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1377	1
+mtk_dai_i2s_routes	0x1ae0718	I2S6		I2S0_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1379	1
+mtk_dai_i2s_routes	0x1ae0738	I2S6		I2S1_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1380	1
+mtk_dai_i2s_routes	0x1ae0758	I2S6		I2S2_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1381	1
+mtk_dai_i2s_routes	0x1ae0778	I2S6		I2S3_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1382	1
+mtk_dai_i2s_routes	0x1ae0798	I2S6		I2S5_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1383	1
+mtk_dai_i2s_routes	0x1ae07b8	I2S6		I2S6_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1384	1
+mtk_dai_i2s_routes	0x1ae07d8	I2S6		I2S7_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1385	1
+mtk_dai_i2s_routes	0x1ae07f8	I2S6		I2S8_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1386	1
+mtk_dai_i2s_routes	0x1ae0818	I2S6		I2S9_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1387	1
+mtk_dai_i2s_routes	0x1ae0838	I2S6_MCLK_EN		APLL1	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1388	1
+mtk_dai_i2s_routes	0x1ae0858	I2S6_MCLK_EN		APLL2	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1389	1
+mtk_dai_i2s_routes	0x1ae0878	I2S7		I2S7_CH1		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1392	1
+mtk_dai_i2s_routes	0x1ae0898	I2S7		I2S7_CH2		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1393	1
+mtk_dai_i2s_routes	0x1ae08b8	I2S7		I2S0_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1395	1
+mtk_dai_i2s_routes	0x1ae08d8	I2S7		I2S1_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1396	1
+mtk_dai_i2s_routes	0x1ae08f8	I2S7		I2S2_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1397	1
+mtk_dai_i2s_routes	0x1ae0918	I2S7		I2S3_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1398	1
+mtk_dai_i2s_routes	0x1ae0938	I2S7		I2S5_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1399	1
+mtk_dai_i2s_routes	0x1ae0958	I2S7		I2S6_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1400	1
+mtk_dai_i2s_routes	0x1ae0978	I2S7		I2S7_EN		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1401	1
+mtk_dai_i2s_routes	0x1ae0998	I2S7		I2S8_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1402	1
+mtk_dai_i2s_routes	0x1ae09b8	I2S7		I2S9_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1403	1
+mtk_dai_i2s_routes	0x1ae09d8	I2S7		I2S0_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1405	1
+mtk_dai_i2s_routes	0x1ae09f8	I2S7		I2S1_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1406	1
+mtk_dai_i2s_routes	0x1ae0a18	I2S7		I2S2_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1407	1
+mtk_dai_i2s_routes	0x1ae0a38	I2S7		I2S3_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1408	1
+mtk_dai_i2s_routes	0x1ae0a58	I2S7		I2S5_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1409	1
+mtk_dai_i2s_routes	0x1ae0a78	I2S7		I2S6_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1410	1
+mtk_dai_i2s_routes	0x1ae0a98	I2S7		I2S7_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1411	1
+mtk_dai_i2s_routes	0x1ae0ab8	I2S7		I2S8_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1412	1
+mtk_dai_i2s_routes	0x1ae0ad8	I2S7		I2S9_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1413	1
+mtk_dai_i2s_routes	0x1ae0af8	I2S7_HD_EN		APLL1	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1414	1
+mtk_dai_i2s_routes	0x1ae0b18	I2S7_HD_EN		APLL2	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1415	1
+mtk_dai_i2s_routes	0x1ae0b38	I2S7		I2S0_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1417	1
+mtk_dai_i2s_routes	0x1ae0b58	I2S7		I2S1_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1418	1
+mtk_dai_i2s_routes	0x1ae0b78	I2S7		I2S2_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1419	1
+mtk_dai_i2s_routes	0x1ae0b98	I2S7		I2S3_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1420	1
+mtk_dai_i2s_routes	0x1ae0bb8	I2S7		I2S5_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1421	1
+mtk_dai_i2s_routes	0x1ae0bd8	I2S7		I2S6_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1422	1
+mtk_dai_i2s_routes	0x1ae0bf8	I2S7		I2S7_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1423	1
+mtk_dai_i2s_routes	0x1ae0c18	I2S7		I2S8_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1424	1
+mtk_dai_i2s_routes	0x1ae0c38	I2S7		I2S9_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1425	1
+mtk_dai_i2s_routes	0x1ae0c58	I2S7_MCLK_EN		APLL1	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1426	1
+mtk_dai_i2s_routes	0x1ae0c78	I2S7_MCLK_EN		APLL2	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1427	1
+mtk_dai_i2s_routes	0x1ae0c98	I2S8		I2S0_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1430	1
+mtk_dai_i2s_routes	0x1ae0cb8	I2S8		I2S1_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1431	1
+mtk_dai_i2s_routes	0x1ae0cd8	I2S8		I2S2_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1432	1
+mtk_dai_i2s_routes	0x1ae0cf8	I2S8		I2S3_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1433	1
+mtk_dai_i2s_routes	0x1ae0d18	I2S8		I2S5_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1434	1
+mtk_dai_i2s_routes	0x1ae0d38	I2S8		I2S6_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1435	1
+mtk_dai_i2s_routes	0x1ae0d58	I2S8		I2S7_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1436	1
+mtk_dai_i2s_routes	0x1ae0d78	I2S8		I2S8_EN		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1437	1
+mtk_dai_i2s_routes	0x1ae0d98	I2S8		I2S9_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1438	1
+mtk_dai_i2s_routes	0x1ae0db8	I2S8		I2S0_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1440	1
+mtk_dai_i2s_routes	0x1ae0dd8	I2S8		I2S1_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1441	1
+mtk_dai_i2s_routes	0x1ae0df8	I2S8		I2S2_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1442	1
+mtk_dai_i2s_routes	0x1ae0e18	I2S8		I2S3_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1443	1
+mtk_dai_i2s_routes	0x1ae0e38	I2S8		I2S5_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1444	1
+mtk_dai_i2s_routes	0x1ae0e58	I2S8		I2S6_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1445	1
+mtk_dai_i2s_routes	0x1ae0e78	I2S8		I2S7_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1446	1
+mtk_dai_i2s_routes	0x1ae0e98	I2S8		I2S8_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1447	1
+mtk_dai_i2s_routes	0x1ae0eb8	I2S8		I2S9_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1448	1
+mtk_dai_i2s_routes	0x1ae0ed8	I2S8_HD_EN		APLL1	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1449	1
+mtk_dai_i2s_routes	0x1ae0ef8	I2S8_HD_EN		APLL2	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1450	1
+mtk_dai_i2s_routes	0x1ae0f18	I2S8		I2S0_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1452	1
+mtk_dai_i2s_routes	0x1ae0f38	I2S8		I2S1_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1453	1
+mtk_dai_i2s_routes	0x1ae0f58	I2S8		I2S2_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1454	1
+mtk_dai_i2s_routes	0x1ae0f78	I2S8		I2S3_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1455	1
+mtk_dai_i2s_routes	0x1ae0f98	I2S8		I2S5_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1456	1
+mtk_dai_i2s_routes	0x1ae0fb8	I2S8		I2S6_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1457	1
+mtk_dai_i2s_routes	0x1ae0fd8	I2S8		I2S7_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1458	1
+mtk_dai_i2s_routes	0x1ae0ff8	I2S8		I2S8_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1459	1
+mtk_dai_i2s_routes	0x1ae1018	I2S8		I2S9_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1460	1
+mtk_dai_i2s_routes	0x1ae1038	I2S8_MCLK_EN		APLL1	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1461	1
+mtk_dai_i2s_routes	0x1ae1058	I2S8_MCLK_EN		APLL2	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1462	1
+mtk_dai_i2s_routes	0x1ae1078	I2S9		I2S9_CH1		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1465	1
+mtk_dai_i2s_routes	0x1ae1098	I2S9		I2S9_CH2		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1466	1
+mtk_dai_i2s_routes	0x1ae10b8	I2S9		I2S0_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1468	1
+mtk_dai_i2s_routes	0x1ae10d8	I2S9		I2S1_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1469	1
+mtk_dai_i2s_routes	0x1ae10f8	I2S9		I2S2_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1470	1
+mtk_dai_i2s_routes	0x1ae1118	I2S9		I2S3_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1471	1
+mtk_dai_i2s_routes	0x1ae1138	I2S9		I2S5_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1472	1
+mtk_dai_i2s_routes	0x1ae1158	I2S9		I2S6_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1473	1
+mtk_dai_i2s_routes	0x1ae1178	I2S9		I2S7_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1474	1
+mtk_dai_i2s_routes	0x1ae1198	I2S9		I2S8_EN	0x11d8380	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1475	1
+mtk_dai_i2s_routes	0x1ae11b8	I2S9		I2S9_EN		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1476	1
+mtk_dai_i2s_routes	0x1ae11d8	I2S9		I2S0_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1478	1
+mtk_dai_i2s_routes	0x1ae11f8	I2S9		I2S1_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1479	1
+mtk_dai_i2s_routes	0x1ae1218	I2S9		I2S2_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1480	1
+mtk_dai_i2s_routes	0x1ae1238	I2S9		I2S3_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1481	1
+mtk_dai_i2s_routes	0x1ae1258	I2S9		I2S5_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1482	1
+mtk_dai_i2s_routes	0x1ae1278	I2S9		I2S6_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1483	1
+mtk_dai_i2s_routes	0x1ae1298	I2S9		I2S7_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1484	1
+mtk_dai_i2s_routes	0x1ae12b8	I2S9		I2S8_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1485	1
+mtk_dai_i2s_routes	0x1ae12d8	I2S9		I2S9_HD_EN	0x11d836c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1486	1
+mtk_dai_i2s_routes	0x1ae12f8	I2S9_HD_EN		APLL1	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1487	1
+mtk_dai_i2s_routes	0x1ae1318	I2S9_HD_EN		APLL2	0x11d837c	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1488	1
+mtk_dai_i2s_routes	0x1ae1338	I2S9		I2S0_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1490	1
+mtk_dai_i2s_routes	0x1ae1358	I2S9		I2S1_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1491	1
+mtk_dai_i2s_routes	0x1ae1378	I2S9		I2S2_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1492	1
+mtk_dai_i2s_routes	0x1ae1398	I2S9		I2S3_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1493	1
+mtk_dai_i2s_routes	0x1ae13b8	I2S9		I2S5_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1494	1
+mtk_dai_i2s_routes	0x1ae13d8	I2S9		I2S6_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1495	1
+mtk_dai_i2s_routes	0x1ae13f8	I2S9		I2S7_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1496	1
+mtk_dai_i2s_routes	0x1ae1418	I2S9		I2S8_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1497	1
+mtk_dai_i2s_routes	0x1ae1438	I2S9		I2S9_MCLK_EN	0x11d8368	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1498	1
+mtk_dai_i2s_routes	0x1ae1458	I2S9_MCLK_EN		APLL1	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1499	1
+mtk_dai_i2s_routes	0x1ae1478	I2S9_MCLK_EN		APLL2	0x11d8374	sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1500	1
+mtk_dai_i2s_routes	0x1ae1498	I2S0		I2S0_In_Mux		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1503	1
+mtk_dai_i2s_routes	0x1ae14b8	I2S0_In_Mux	Dummy_Widget	I2S_DUMMY_IN		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1504	1
+mtk_dai_i2s_routes	0x1ae14d8	I2S1_Out_Mux	Dummy_Widget	I2S1		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1506	1
+mtk_dai_i2s_routes	0x1ae14f8	I2S_DUMMY_OUT		I2S1_Out_Mux		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1507	1
+mtk_dai_i2s_routes	0x1ae1518	I2S3_Out_Mux	Dummy_Widget	I2S3		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1509	1
+mtk_dai_i2s_routes	0x1ae1538	I2S_DUMMY_OUT		I2S3_Out_Mux		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1510	1
+mtk_dai_i2s_routes	0x1ae1558	I2S5_Out_Mux	Dummy_Widget	I2S5		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1512	1
+mtk_dai_i2s_routes	0x1ae1578	I2S_DUMMY_OUT		I2S5_Out_Mux		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1513	1
+mtk_dai_i2s_routes	0x1ae1598	I2S7_Out_Mux	Dummy_Widget	I2S7		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1515	1
+mtk_dai_i2s_routes	0x1ae15b8	I2S_DUMMY_OUT		I2S7_Out_Mux		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1516	1
+mtk_dai_i2s_routes	0x1ae15d8	I2S9_Out_Mux	Dummy_Widget	I2S9		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1518	1
+mtk_dai_i2s_routes	0x1ae15f8	I2S_DUMMY_OUT		I2S9_Out_Mux		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1519	1
+mtk_dai_i2s_routes	0x1ae1618	I2S0_Lpbk_Mux	Lpbk	I2S3		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1522	1
+mtk_dai_i2s_routes	0x1ae1638	I2S2_Lpbk_Mux	Lpbk	I2S1		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1523	1
+mtk_dai_i2s_routes	0x1ae1658	I2S0		I2S0_Lpbk_Mux		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1524	1
+mtk_dai_i2s_routes	0x1ae1678	I2S2		I2S2_Lpbk_Mux		sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	1525	1
+mtk_dai_src_routes	0x1aea5d0	HW_SRC_1_IN_CH1	DL1_CH1	DL1		sound/soc/mediatek/mt6877/mt6877-dai-src.c	563	1
+mtk_dai_src_routes	0x1aea5f0	HW_SRC_1_IN_CH2	DL1_CH2	DL1		sound/soc/mediatek/mt6877/mt6877-dai-src.c	564	1
+mtk_dai_src_routes	0x1aea610	HW_SRC_2_IN_CH1	DL1_CH1	DL1		sound/soc/mediatek/mt6877/mt6877-dai-src.c	565	1
+mtk_dai_src_routes	0x1aea630	HW_SRC_2_IN_CH2	DL1_CH2	DL1		sound/soc/mediatek/mt6877/mt6877-dai-src.c	566	1
+mtk_dai_src_routes	0x1aea650	HW_SRC_1_IN_CH1	DL2_CH1	DL2		sound/soc/mediatek/mt6877/mt6877-dai-src.c	567	1
+mtk_dai_src_routes	0x1aea670	HW_SRC_1_IN_CH2	DL2_CH2	DL2		sound/soc/mediatek/mt6877/mt6877-dai-src.c	568	1
+mtk_dai_src_routes	0x1aea690	HW_SRC_2_IN_CH1	DL2_CH1	DL2		sound/soc/mediatek/mt6877/mt6877-dai-src.c	569	1
+mtk_dai_src_routes	0x1aea6b0	HW_SRC_2_IN_CH2	DL2_CH2	DL2		sound/soc/mediatek/mt6877/mt6877-dai-src.c	570	1
+mtk_dai_src_routes	0x1aea6d0	HW_SRC_1_IN_CH1	DL3_CH1	DL3		sound/soc/mediatek/mt6877/mt6877-dai-src.c	571	1
+mtk_dai_src_routes	0x1aea6f0	HW_SRC_1_IN_CH2	DL3_CH2	DL3		sound/soc/mediatek/mt6877/mt6877-dai-src.c	572	1
+mtk_dai_src_routes	0x1aea710	HW_SRC_2_IN_CH1	DL3_CH1	DL3		sound/soc/mediatek/mt6877/mt6877-dai-src.c	573	1
+mtk_dai_src_routes	0x1aea730	HW_SRC_2_IN_CH2	DL3_CH2	DL3		sound/soc/mediatek/mt6877/mt6877-dai-src.c	574	1
+mtk_dai_src_routes	0x1aea750	HW_SRC_1_IN_CH1	DL6_CH1	DL6		sound/soc/mediatek/mt6877/mt6877-dai-src.c	575	1
+mtk_dai_src_routes	0x1aea770	HW_SRC_1_IN_CH2	DL6_CH2	DL6		sound/soc/mediatek/mt6877/mt6877-dai-src.c	576	1
+mtk_dai_src_routes	0x1aea790	HW_SRC_2_IN_CH1	DL6_CH1	DL6		sound/soc/mediatek/mt6877/mt6877-dai-src.c	577	1
+mtk_dai_src_routes	0x1aea7b0	HW_SRC_2_IN_CH2	DL6_CH2	DL6		sound/soc/mediatek/mt6877/mt6877-dai-src.c	578	1
+mtk_dai_src_routes	0x1aea7d0	HW_SRC_1_IN_CH1	DL5_CH1	DL5		sound/soc/mediatek/mt6877/mt6877-dai-src.c	579	1
+mtk_dai_src_routes	0x1aea7f0	HW_SRC_1_IN_CH2	DL5_CH2	DL5		sound/soc/mediatek/mt6877/mt6877-dai-src.c	580	1
+mtk_dai_src_routes	0x1aea810	HW_SRC_2_IN_CH1	DL5_CH1	DL5		sound/soc/mediatek/mt6877/mt6877-dai-src.c	581	1
+mtk_dai_src_routes	0x1aea830	HW_SRC_2_IN_CH2	DL5_CH2	DL5		sound/soc/mediatek/mt6877/mt6877-dai-src.c	582	1
+mtk_dai_src_routes	0x1aea850	HW_SRC_1_IN_CH1	DL4_CH1	DL4		sound/soc/mediatek/mt6877/mt6877-dai-src.c	583	1
+mtk_dai_src_routes	0x1aea870	HW_SRC_1_IN_CH2	DL4_CH2	DL4		sound/soc/mediatek/mt6877/mt6877-dai-src.c	584	1
+mtk_dai_src_routes	0x1aea890	HW_SRC_2_IN_CH1	DL4_CH1	DL4		sound/soc/mediatek/mt6877/mt6877-dai-src.c	585	1
+mtk_dai_src_routes	0x1aea8b0	HW_SRC_2_IN_CH2	DL4_CH2	DL4		sound/soc/mediatek/mt6877/mt6877-dai-src.c	586	1
+mtk_dai_src_routes	0x1aea8d0	HW_SRC_1_In		HW_SRC_1_IN_CH1		sound/soc/mediatek/mt6877/mt6877-dai-src.c	588	1
+mtk_dai_src_routes	0x1aea8f0	HW_SRC_1_In		HW_SRC_1_IN_CH2		sound/soc/mediatek/mt6877/mt6877-dai-src.c	589	1
+mtk_dai_src_routes	0x1aea910	HW_SRC_2_In		HW_SRC_2_IN_CH1		sound/soc/mediatek/mt6877/mt6877-dai-src.c	591	1
+mtk_dai_src_routes	0x1aea930	HW_SRC_2_In		HW_SRC_2_IN_CH2		sound/soc/mediatek/mt6877/mt6877-dai-src.c	592	1
+mtk_dai_src_routes	0x1aea950	HW_SRC_1_In		HW_SRC_1_Enable	0x11d8378	sound/soc/mediatek/mt6877/mt6877-dai-src.c	594	1
+mtk_dai_src_routes	0x1aea970	HW_SRC_1_Out		HW_SRC_1_Enable	0x11d8378	sound/soc/mediatek/mt6877/mt6877-dai-src.c	595	1
+mtk_dai_src_routes	0x1aea990	HW_SRC_2_In		HW_SRC_2_Enable	0x11d8378	sound/soc/mediatek/mt6877/mt6877-dai-src.c	596	1
+mtk_dai_src_routes	0x1aea9b0	HW_SRC_2_Out		HW_SRC_2_Enable	0x11d8378	sound/soc/mediatek/mt6877/mt6877-dai-src.c	597	1
+mtk_dai_src_routes	0x1aea9d0	HW SRC 1 In Endpoint		HW_SRC_1_In		sound/soc/mediatek/mt6877/mt6877-dai-src.c	599	1
+mtk_dai_src_routes	0x1aea9f0	HW SRC 2 In Endpoint		HW_SRC_2_In		sound/soc/mediatek/mt6877/mt6877-dai-src.c	600	1
+mtk_dai_src_routes	0x1aeaa10	HW_SRC_1_Out		HW SRC 1 Out Endpoint		sound/soc/mediatek/mt6877/mt6877-dai-src.c	601	1
+mtk_dai_src_routes	0x1aeaa30	HW_SRC_2_Out		HW SRC 2 Out Endpoint		sound/soc/mediatek/mt6877/mt6877-dai-src.c	602	1
+mtk_dai_hw_gain_routes	0x1ae9190	HW Gain 1 In		HW_GAIN1_IN_CH1		sound/soc/mediatek/mt6877/mt6877-dai-hw-gain.c	109	1
+mtk_dai_hw_gain_routes	0x1ae91b0	HW Gain 1 In		HW_GAIN1_IN_CH2		sound/soc/mediatek/mt6877/mt6877-dai-hw-gain.c	110	1
+mtk_dai_hw_gain_routes	0x1ae91d0	HW Gain 2 In		HW_GAIN2_IN_CH1		sound/soc/mediatek/mt6877/mt6877-dai-hw-gain.c	111	1
+mtk_dai_hw_gain_routes	0x1ae91f0	HW Gain 2 In		HW_GAIN2_IN_CH2		sound/soc/mediatek/mt6877/mt6877-dai-hw-gain.c	112	1
+mtk_dai_hw_gain_routes	0x1ae9210	HW Gain 1 In		HW GAIN 1 Enable		sound/soc/mediatek/mt6877/mt6877-dai-hw-gain.c	114	1
+mtk_dai_hw_gain_routes	0x1ae9230	HW Gain 1 Out		HW GAIN 1 Enable		sound/soc/mediatek/mt6877/mt6877-dai-hw-gain.c	115	1
+mtk_dai_hw_gain_routes	0x1ae9250	HW Gain 2 In		HW GAIN 2 Enable		sound/soc/mediatek/mt6877/mt6877-dai-hw-gain.c	116	1
+mtk_dai_hw_gain_routes	0x1ae9270	HW Gain 2 Out		HW GAIN 2 Enable		sound/soc/mediatek/mt6877/mt6877-dai-hw-gain.c	117	1
+mtk_dai_hw_gain_routes	0x1ae9290	HW Gain 1 In Endpoint		HW Gain 1 In		sound/soc/mediatek/mt6877/mt6877-dai-hw-gain.c	119	1
+mtk_dai_hw_gain_routes	0x1ae92b0	HW Gain 1 Out		HW Gain 1 Out Endpoint		sound/soc/mediatek/mt6877/mt6877-dai-hw-gain.c	120	1
+mtk_dai_hw_gain_routes	0x1ae92d0	HW Gain 2 Out		HW Gain 2 Out Endpoint		sound/soc/mediatek/mt6877/mt6877-dai-hw-gain.c	121	1

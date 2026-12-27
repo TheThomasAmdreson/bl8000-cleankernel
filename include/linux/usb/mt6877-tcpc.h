@@ -37,5 +37,6 @@ struct mt6877_tcpc_state {
  */
 int mt6877_tcpc_register_notifier(struct notifier_block *nb);
 int mt6877_tcpc_unregister_notifier(struct notifier_block *nb);
+int mt6877_tcpc_suspend_ready(void);
 
 #endif

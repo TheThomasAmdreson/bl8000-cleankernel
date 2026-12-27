@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * CPU cooling clients bound by the BL8000 mtktscpu zone.
- * This profile does not bind the GPU, VPU or MDLA drivers. Follow the
- * mtk_gpu_power == NULL and Num_of_GPU_OPP == 0 branches of the Image.
+ * The CPU-only policy remains the upper bound. With an active GPU,
+ * preserve the factory first-stage GPU reserve before applying CPU limits.
+ * VPU and MDLA are not bound by this driver.
  */
 #include <linux/device.h>
 #include <linux/jiffies.h>
@@ -53,6 +54,9 @@ struct mt6877_cooling {
 	int total;
 	int applied;
 	unsigned int delay_ms;
+#ifdef CONFIG_BL8000_GPU_POWER
+	bool gpu_coolers_bound;
+#endif
 };
 
 /* atm_loop +0xa4b12c. The initial interval is 13 ticks at HZ=250. */
@@ -136,7 +140,11 @@ static void mt6877_thermal_work(struct work_struct *work)
 {
 	struct mt6877_cooling *cooling = container_of(to_delayed_work(work),
 						      struct mt6877_cooling, work);
-	struct mt6877_sample sample;
+	struct mt6877_sample sample = { };
+#ifdef CONFIG_BL8000_GPU_POWER
+	struct mt6877_gpu_sample *gpu = &sample.limit;
+	struct bl8000_gpu_load load;
+#endif
 	int ret, budget;
 
 	ret = mt6877_lvts_sample(cooling->zone->devdata, &sample);
@@ -144,12 +152,34 @@ static void mt6877_thermal_work(struct work_struct *work)
 	if (!cooling->running)
 		goto out;
 	budget = mt6877_static_power(cooling);
+#ifdef CONFIG_BL8000_GPU_POWER
+	gpu->read_error = ret;
+	gpu->bound = gpu->bound && cooling->gpu_coolers_bound;
+	gpu->enabled = !bl8000_gpu_load(&load) && load.enabled;
+	gpu->static_limit = budget != INT_MAX;
+#endif
 	if (!ret) {
 		int adaptive;
 
 		cooling->delay_ms = mt6877_atm_delay(sample.hottest);
 		adaptive = mt6877_adaptive_power(cooling, &sample);
 		cooling->previous = sample.hottest;
+#ifdef CONFIG_BL8000_GPU_POWER
+		gpu->gpu = sample.gpu;
+		gpu->hottest = sample.hottest;
+		gpu->adaptive = cooling->triggered ||
+			sample.hottest >= cooling->cooler[ATM_CPU0].trip;
+		gpu->static_limit |= sample.hottest >= cooling->cooler[DTM_CPU03].trip;
+		gpu->reserve_mw = ATM_GPU_MIN_MW;
+		if (adaptive < 0)
+			gpu->cpu_error = adaptive;
+		/* +a48544: give the CPU only what remains. Never increase
+		 * the previous CPU-only ceiling, even with GPU headroom.
+		 */
+		if (gpu->enabled && cooling->triggered && adaptive >= 0)
+			adaptive = min(adaptive, max(ATM_CPU_MIN_MW,
+					cooling->total - ATM_GPU_MIN_MW));
+#endif
 		if (adaptive < 0)
 			ret = adaptive;
 		else
@@ -165,6 +195,12 @@ static void mt6877_thermal_work(struct work_struct *work)
 	if (!ret)
 		cooling->applied = budget;
 report:
+#ifdef CONFIG_BL8000_GPU_POWER
+	if (!gpu->cpu_error && ret && !gpu->read_error)
+		gpu->cpu_error = ret;
+	gpu->cpu_mw = cooling->applied == INT_MAX ? 0 : cooling->applied;
+	mt6877_gpu_publish(gpu);
+#endif
 	if (ret && ret != -EAGAIN)
 		dev_warn_ratelimited(cooling->dev, "CPU power budget failed (%d)\n",
 				     ret);
@@ -211,6 +247,10 @@ static int mt6877_cooler_set(struct thermal_cooling_device *cdev,
 		goto out;
 	if (state != cooler->active) {
 		WRITE_ONCE(cooler->active, !!state);
+#ifdef CONFIG_BL8000_GPU_POWER
+		if (state && cooler->id != ATM_CPU0)
+			mt6877_gpu_invalidate(BL_TH_STATIC);
+#endif
 		if (cooling->running)
 			mod_delayed_work(system_freezable_wq, &cooling->work, 0);
 	}
@@ -232,6 +272,9 @@ static void mt6877_cooling_release(void *data)
 
 	mutex_lock(&cooling->lock);
 	cooling->running = false;
+#ifdef CONFIG_BL8000_GPU_POWER
+	mt6877_gpu_invalidate(BL_TH_UNAVAILABLE);
+#endif
 	mutex_unlock(&cooling->lock);
 	cancel_delayed_work_sync(&cooling->work);
 	for (i = 0; i < CPU_COOLERS; i++)
@@ -284,6 +327,12 @@ int mt6877_cooling_init(struct device *dev, struct thermal_zone_device *zone,
 	}
 	if (!bound)
 		return -ENODEV;
+#ifdef CONFIG_BL8000_GPU_POWER
+	cooling->gpu_coolers_bound = bound == CPU_COOLERS;
+#ifdef CONFIG_MT635X_AUXADC
+	mt6877_gpu_lbat_init(dev);
+#endif
+#endif
 	ret = devm_add_action_or_reset(dev, mt6877_cooling_release, cooling);
 	if (ret)
 		return ret;

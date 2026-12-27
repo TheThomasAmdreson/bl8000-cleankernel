@@ -92,6 +92,29 @@ static int set_level(int level)
 	return ret < 0 ? ret : ret == level ? 0 : -EIO;
 }
 
+/* PID 1 calls this once, before there can be a key, preview or shell
+ * owner. Never wake a blank panel or change a disputed LK handoff.
+ * The regular brightness command remains free to use 0..255.
+ */
+int display_boot_level(void)
+{
+	char value[16];
+	int actual, ret;
+
+	ret = get_power();
+	if (ret != FB_BLANK_UNBLANK)
+		return ret < 0 ? ret : 0;
+	actual = get_level();
+	if (actual <= 0)
+		return actual;
+	ret = attr_read(BL "brightness", value, sizeof(value));
+	if (ret)
+		return ret;
+	if (parse_level(value) != actual)
+		return -ESTALE;
+	return actual == BL_INITIAL_LEVEL ? 0 : set_level(BL_INITIAL_LEVEL);
+}
+
 static void field(const char *label, const char *path)
 {
 	char value[1024];
@@ -104,9 +127,11 @@ void display_info(void)
 {
 	field("display", DIAG "status");
 	field("panel", DIAG "panel");
+	field("refresh", DIAG "refresh");
 	field("stream", DIAG "stream");
 	field("planes", DIAG "planes");
 	field("bandwidth", DIAG "bandwidth");
+	field("idle", DIAG "idle");
 	field("cadence", DIAG "cadence");
 	field("consoles", "/sys/class/tty/console/active");
 	field("VT", "/sys/class/tty/tty0/active");
@@ -116,6 +141,113 @@ void display_info(void)
 	field("actual", BL "actual_brightness");
 	field("max", BL "max_brightness");
 	field("bl_power", BL "bl_power");
+}
+
+/* A DSI mode change is separate from drawing the preview or changing
+ * brightness. Keep the same interlocks as Power, including the post-read.
+ */
+int refresh_readback(const char *op, char *reply, size_t cap)
+{
+	char text[1024];
+	unsigned int hz, boot, vfp, measured, expected;
+	int panel = -1, preview = -1, ret = 0, status;
+
+	if (reply && cap)
+		reply[0] = 0;
+	if (geteuid())
+		return 2;
+	if (!op)
+		goto readback;
+	if (strcmp(op, "60") && strcmp(op, "90") && strcmp(op, "120") &&
+	    strcmp(op, "restore") && strcmp(op, "measure"))
+		return 2;
+	panel = open(RUN "display.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (panel < 0 || flock(panel, LOCK_EX | LOCK_NB)) {
+		ret = -errno;
+		goto done;
+	}
+	preview = open(RUN "preview.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (preview < 0 || flock(preview, LOCK_EX | LOCK_NB)) {
+		ret = -errno;
+		goto done;
+	}
+	if (get_power() != FB_BLANK_UNBLANK || get_level() <= 0) {
+		ret = -EHOSTDOWN;
+		goto done;
+	}
+	ret = attr_write(DIAG "refresh", op);
+readback:
+	status = attr_read(DIAG "refresh", text, sizeof(text));
+	if (!status) {
+		if (reply) {
+			if (strlen(text) >= cap) {
+				ret = -EMSGSIZE;
+				goto done;
+			}
+			/* A busy lock or a previous failed request can leave
+			 * an unrelated, good result in the shared sysfs cache.
+			 */
+			if (!ret || (ret == -EIO && strstr(text, " stage=vram ") &&
+				     strstr(text, " vram_match=0 ")))
+				memcpy(reply, text, strlen(text) + 1);
+		} else {
+			puts(text);
+		}
+		if (op && !ret) {
+			if (sscanf(text, "available=1 hz=%u boot_hz=%u vfp=%u measured_mhz=%u ",
+				   &hz, &boot, &vfp, &measured) != 4 ||
+			    !strstr(text, " error=0 blocked=0 ") ||
+			    !strstr(text, " live=1 read_err=0 ") ||
+			    (hz != 60 && hz != 90 && hz != 120) ||
+			    vfp != (hz == 60 ? 2584U : hz == 90 ? 889U : 40U) ||
+			    measured < hz * 950U || measured > hz * 1050U) {
+				ret = -EPROTO;
+				goto done;
+			}
+			if (!strcmp(op, "measure")) {
+				if (!strstr(text, " vram_match=1 ") ||
+				    !strstr(text, " requested=0 "))
+					ret = -EIO;
+			} else {
+				expected = !strcmp(op, "restore") ? boot :
+					(unsigned int)strtoul(op, NULL, 10);
+				if (hz != expected)
+					ret = -EIO;
+			}
+		}
+	} else if (!ret) {
+		ret = status;
+	}
+done:
+	if (preview >= 0)
+		close(preview);
+	if (panel >= 0)
+		close(panel);
+	if (ret)
+		fprintf(stderr, "refresh: %s (%d). Preserve phone display and phone history.\n",
+			strerror(-ret), ret);
+	return ret != 0;
+}
+
+int refresh_cmd(const char *op)
+{
+	int fd, ret;
+
+	if (!op || geteuid())
+		return refresh_readback(op, NULL, 0);
+	/* Do not change the display during a separate cable observation.
+	 * The trial's own comparison already holds the exclusive lock.
+	 */
+	fd = open(RUN "trial.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0 || flock(fd, LOCK_SH | LOCK_NB)) {
+		if (fd >= 0)
+			close(fd);
+		fputs("Display command unavailable during a cable trial.\n", stderr);
+		return 1;
+	}
+	ret = refresh_readback(op, NULL, 0);
+	close(fd);
+	return ret;
 }
 
 /* Preserve the kernel brightness request across power transitions. A
@@ -153,7 +285,7 @@ static int screen(const char *action)
 	    (on && power == FB_BLANK_UNBLANK && actual != target) ||
 	    (!on && power == FB_BLANK_POWERDOWN && actual)) {
 		if (on && !target)
-			target = 96;
+			target = BL_INITIAL_LEVEL;
 		snprintf(text, sizeof(text), "%u", (unsigned int)target);
 		ret = attr_write(BL "brightness", text);
 		if (ret)
@@ -260,9 +392,16 @@ int display_cmd(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "kms") || !strcmp(argv[1], "pattern")) {
 		bool kms = !strcmp(argv[1], "kms");
+		enum kms_action action = KMS_INFO;
 
-		if (kms && argc == 3 && strcmp(argv[2], "bars"))
-			return 2;
+		if (kms && argc == 3) {
+			if (!strcmp(argv[2], "bars"))
+				action = KMS_BARS;
+			else if (!strcmp(argv[2], "flip"))
+				action = KMS_FLIP;
+			else
+				return 2;
+		}
 		/* Do not delay Power and brightness during the timed display. */
 		lock = open(RUN "preview.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
 		if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) {
@@ -271,7 +410,7 @@ int display_cmd(int argc, char **argv)
 				close(lock);
 			goto error;
 		}
-		ret = kms ? kms_cmd(argc == 3) : draw_pattern(argc == 3 ? argv[2] : "bars");
+		ret = kms ? kms_cmd(action) : draw_pattern(argc == 3 ? argv[2] : "bars");
 		close(lock);
 		if (ret)
 			goto error;

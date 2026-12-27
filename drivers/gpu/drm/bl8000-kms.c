@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * BL8000: fixed-mode KMS presentation over the live LK display path.
+ * BL8000: one verified KMS mode at a time on the live LK display path.
  * Only private, CPU-backed GEM objects are mappable. The fbdev owner keeps
  * the framebuffer console shadow separate from the physical scanout area.
  */
@@ -43,6 +43,106 @@ struct bl8000_buffer {
 /* Built-in only, with the same lifetime as the sole physical fbdev. */
 static DEFINE_MUTEX(bl_register_lock);
 static struct drm_device *bl_device;
+
+/* Count the whole lifetime of each file, including first open and the
+ * atomic shutdown performed synchronously by drm_release() on last close.
+ * A console rate change never races an open Weston client or a pending
+ * open. Do not wait on the rate lock under the DRM core's open mutex.
+ */
+static DEFINE_MUTEX(bl_access);
+static unsigned int bl_files;
+static bool bl_unconfirmed;
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+static bool bl_pm_active;
+static struct drm_atomic_state *bl_pm_state;
+#endif
+
+static void bl_file_put(void)
+{
+	mutex_lock(&bl_access);
+	bl_files--;
+	mutex_unlock(&bl_access);
+}
+
+static int bl_open(struct inode *inode, struct file *file)
+{
+	int ret;
+
+	if (!mutex_trylock(&bl_access))
+		return -EBUSY;
+	if (bl_unconfirmed) {
+		mutex_unlock(&bl_access);
+		return -EIO;
+	}
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	if (bl_pm_active || bl8000_display_ready()) {
+		mutex_unlock(&bl_access);
+		return -EBUSY;
+	}
+#endif
+	bl_files++;
+	mutex_unlock(&bl_access);
+	ret = drm_open(inode, file);
+	if (ret)
+		bl_file_put();
+	return ret;
+}
+
+static int bl_release(struct inode *inode, struct file *file)
+{
+	int ret = drm_release(inode, file);
+
+	bl_file_put();
+	return ret;
+}
+
+int bl8000_kms_rate_begin(void)
+{
+	if (!mutex_trylock(&bl_access))
+		return -EBUSY;
+	if (bl_files) {
+		mutex_unlock(&bl_access);
+		return -EBUSY;
+	}
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	if (bl_pm_active || bl8000_display_ready()) {
+		mutex_unlock(&bl_access);
+		return -EBUSY;
+	}
+#endif
+	return 0;
+}
+
+/* Called after dropping the framebuffer and DSI locks. Reprobe both the
+ * preferred mode and the connector cache before allowing a new open.
+ */
+void bl8000_kms_rate_end(bool changed, bool blocked)
+{
+	struct drm_device *dev = bl_device;
+	struct drm_display_mode mode = { };
+	struct bl8000_kms *kms;
+
+	lockdep_assert_held(&bl_access);
+	if (blocked)
+		bl_unconfirmed = true;
+	if (dev && changed && !bl_unconfirmed) {
+		kms = dev->dev_private;
+		if (bl8000_display_mode(&mode)) {
+			bl_unconfirmed = true;
+		} else {
+			mode.type = DRM_MODE_TYPE_DRIVER |
+				    DRM_MODE_TYPE_PREFERRED;
+			drm_mode_set_name(&mode);
+			mutex_lock(&dev->mode_config.mutex);
+			kms->mode = mode;
+			drm_helper_probe_single_connector_modes(&kms->connector,
+							 BL_KMS_WIDTH,
+							 BL_KMS_HEIGHT);
+			mutex_unlock(&dev->mode_config.mutex);
+		}
+	}
+	mutex_unlock(&bl_access);
+}
 
 static void bl_buffer_free(struct drm_gem_object *obj)
 {
@@ -119,8 +219,8 @@ close:
 
 static const struct file_operations bl_fops = {
 	.owner = THIS_MODULE,
-	.open = drm_open,
-	.release = drm_release,
+	.open = bl_open,
+	.release = bl_release,
 	.unlocked_ioctl = drm_ioctl,
 #ifdef CONFIG_COMPAT
 	.compat_ioctl = drm_compat_ioctl,
@@ -177,7 +277,7 @@ bl_fb_create(struct drm_device *dev, struct drm_file *file,
 	/* Bound dimensions before the helper's 32-bit minimum-size check. */
 	if (cmd->width != BL_KMS_WIDTH || cmd->height != BL_KMS_HEIGHT ||
 	    cmd->pixel_format != DRM_FORMAT_XRGB8888 ||
-	    (cmd->flags & ~DRM_MODE_FB_MODIFIERS) ||
+	    cmd->flags ||
 	    cmd->modifier[0] != DRM_FORMAT_MOD_LINEAR || cmd->offsets[0] ||
 	    cmd->pitches[0] != BL_KMS_PITCH)
 		return ERR_PTR(-EINVAL);
@@ -283,6 +383,11 @@ static int bl_atomic_check(struct drm_device *dev,
 			return -EINVAL;
 
 	for_each_new_crtc_in_state(state, crtc, cs, i) {
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+		if (cs->enable && (READ_ONCE(bl_unconfirmed) ||
+				   bl8000_display_ready()))
+			return -EIO;
+#endif
 		/* Even a clock change lost in mode_equal() is unsupported. */
 		if (cs->enable && bl_mode_valid(crtc, &cs->mode) != MODE_OK)
 			return -EINVAL;
@@ -349,19 +454,16 @@ static struct drm_driver bl_driver = {
 	.dumb_map_offset = drm_gem_dumb_map_offset,
 	.dumb_destroy = drm_gem_dumb_destroy,
 	.name = "bl8000-lk",
-	.desc = "BL8000 fixed-mode LCD",
-	.date = "20261219",
+	.desc = "BL8000 main LCD",
+	.date = "20261226",
 	.major = 0,
-	.minor = 4,
-	.patchlevel = 1,
+	.minor = 6,
+	.patchlevel = 0,
 };
 
 static int bl_register(struct device *parent)
 {
 	static const u32 formats[] = { DRM_FORMAT_XRGB8888 };
-	static const u64 modifiers[] = {
-		DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID,
-	};
 	struct bl8000_kms *kms;
 	struct drm_device *dev;
 	int ret;
@@ -396,7 +498,6 @@ static int bl_register(struct device *parent)
 	dev->mode_config.min_height = BL_KMS_HEIGHT;
 	dev->mode_config.max_height = BL_KMS_HEIGHT;
 	dev->mode_config.preferred_depth = 24;
-	dev->mode_config.allow_fb_modifiers = true;
 	drm_connector_helper_add(&kms->connector, &bl_connector_helpers);
 	ret = drm_connector_init(dev, &kms->connector, &bl_connector_funcs,
 				 DRM_MODE_CONNECTOR_DSI);
@@ -405,9 +506,13 @@ static int bl_register(struct device *parent)
 	kms->connector.status = connector_status_connected;
 	kms->connector.display_info.width_mm = kms->mode.width_mm;
 	kms->connector.display_info.height_mm = kms->mode.height_mm;
+	/* In 4.19 simple KMS has no format_mod_supported hook. Supplying
+	 * modifiers would publish an IN_FORMATS blob with an empty mask.
+	 * Advertise only implicit linear XRGB, checked in bl_fb_create().
+	 */
 	ret = drm_simple_display_pipe_init(dev, &kms->pipe, &bl_pipe_funcs,
 					   formats, ARRAY_SIZE(formats),
-					   modifiers, &kms->connector);
+					   NULL, &kms->connector);
 	if (ret)
 		goto cleanup;
 	drm_mode_config_reset(dev);
@@ -438,3 +543,86 @@ int bl8000_kms_register(struct device *parent)
 	mutex_unlock(&bl_register_lock);
 	return ret;
 }
+
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+/*
+ * mtk_drm_sys_suspend/resume in the Image, +70ee0c and +70ee7c.
+ * This bridge has a fixed connector and no polling work. The atomic
+ * helpers retain the GEM references and complete pending commits. No
+ * locks used by the plane callbacks may be held around either helper.
+ */
+int bl8000_kms_suspend(bool *active)
+{
+	struct drm_device *dev = bl_device;
+	struct drm_atomic_state *state;
+	struct drm_crtc_state *cs;
+	struct bl8000_kms *kms;
+
+	*active = false;
+	if (!dev)
+		return 0;
+	if (!mutex_trylock(&bl_access))
+		return -EBUSY;
+	if (bl_unconfirmed || bl_pm_active) {
+		mutex_unlock(&bl_access);
+		return -EBUSY;
+	}
+	bl_pm_active = true;
+	mutex_unlock(&bl_access);
+
+	kms = dev->dev_private;
+	state = drm_atomic_helper_suspend(dev);
+	if (IS_ERR(state)) {
+		mutex_lock(&bl_access);
+		bl_pm_active = false;
+		mutex_unlock(&bl_access);
+		return PTR_ERR(state);
+	}
+	cs = drm_atomic_get_new_crtc_state(state, &kms->pipe.crtc);
+	*active = cs && cs->active;
+	bl_pm_state = state;
+	return 0;
+}
+
+int bl8000_kms_resume(bool retained)
+{
+	struct drm_device *dev = bl_device;
+	struct drm_atomic_state *state = bl_pm_state;
+	struct bl8000_kms *kms;
+	bool have_front;
+	int ret;
+
+	if (!dev)
+		return 0;
+	if (!state)
+		return -EINVAL;
+	bl_pm_state = NULL;
+	kms = dev->dev_private;
+	if (retained) {
+		/* drm_atomic_helper_resume consumes state on success and error. */
+		ret = drm_atomic_helper_resume(dev, state);
+		if (!ret) {
+			/* bl_update() has no return value. A failed CPU copy
+			 * must not silently count as a restored active CRTC.
+			 */
+			mutex_lock(&kms->lock);
+			have_front = !!kms->front;
+			mutex_unlock(&kms->lock);
+			if (!kms->pipe.crtc.state ||
+			    !!kms->pipe.crtc.state->active != have_front)
+				ret = -EIO;
+		}
+	} else {
+		drm_atomic_state_put(state);
+		ret = -ENOLINK;
+	}
+	if (ret)
+		bl_restore(kms);
+	mutex_lock(&bl_access);
+	if (ret)
+		WRITE_ONCE(bl_unconfirmed, true);
+	bl_pm_active = false;
+	mutex_unlock(&bl_access);
+	return ret;
+}
+#endif

@@ -143,16 +143,63 @@ static ssize_t bandwidth_show(struct kobject *kobj,
 	int ret = mt6877_dvfsrc_display_status(&hw);
 
 	return scnprintf(buf, PAGE_SIZE,
-			 "vote=%d layers=%u srt=%u hrt=%u vopp=%d clock_vote=%d mm0=%lu mm=%lu source=%s type=%u dram0=%d dram=%d hw=%d srt100=%u hrt30=%u req=%x level=%x target=%x\n",
+			 "vote=%d layers=%u srt=%u hrt=%u vopp=%d clock_vote=%d mm0=%lu mm=%lu source=%s type=%u dram0=%d dram=%d hw=%d srt100=%u hrt30=%u req=%x level=%x target=%x level_vopp=%d level_ddr=%d hrt_opp=%d forced=%u\n",
 			 q->error, q->layers, q->srt_mbs, q->hrt_mbs, q->vopp,
 			 q->clock_error, q->rate,
 			 q->mm ? clk_get_rate(q->mm) : 0,
 			 source ?: "unknown", q->type, q->boot_rate,
 			 mtk_dramc_get_data_rate(), ret, hw.srt_units,
-			 hw.hrt_units, hw.request, hw.level, hw.target);
+			 hw.hrt_units, hw.request, hw.level, hw.target,
+			 hw.vcore_opp, hw.ddr_opp, hw.hrt_opp, hw.forced);
 }
 static struct kobj_attribute bandwidth_attr = __ATTR_RO(bandwidth);
 #endif
+
+/* VFP changes the time spent in blanking. The instantaneous scanout rate
+ * stays the same. Never lower a vote inherited from the 120 Hz handoff.
+ * Compare encoded units with commit_data, cases 4 and 12, before writing.
+ */
+int bl8000_rate_bandwidth(const struct bl8000_panel_mode *mode)
+{
+#ifdef CONFIG_MT6877_HELIO_DVFSRC
+	struct bl8000_votes *q = &display;
+	struct mt6877_display_status hw;
+	const char *source;
+	u32 srt, hrt;
+	int ret;
+
+	if (q->error || q->clock_error || !q->mm || q->vopp < 1 ||
+	    q->vopp > 2 || !__clk_is_enabled(q->mm) ||
+	    !mtk_pm_qos_request_active(&q->srt) ||
+	    !mtk_pm_qos_request_active(&q->hrt) ||
+	    !mtk_pm_qos_request_active(&q->core))
+		return -ENOLINK;
+	source = display_source(q->mm);
+	if (!source || clk_get_rate(q->mm) != q->rate ||
+	    strcmp(source, q->vopp == 1 ? "mainpll_d4" : "univpll_d6"))
+		return -ESTALE;
+	ret = bl8000_bandwidth(mode, q->type, q->layers, &srt, &hrt);
+	if (ret)
+		return ret;
+	if (srt / 100 > q->srt_mbs / 100 ||
+	    DIV_ROUND_UP(hrt, 30) > DIV_ROUND_UP(q->hrt_mbs, 30))
+		return -ERANGE;
+	ret = mt6877_dvfsrc_display_status(&hw);
+	if (ret)
+		return ret;
+	if (hw.target || hw.forced ||
+	    hw.vcore_opp < 0 || hw.vcore_opp > q->vopp ||
+	    hw.ddr_opp < 0 || hw.hrt_opp < 0 || hw.ddr_opp > hw.hrt_opp ||
+	    ((hw.request >> 4) & 7) > 4 ||
+	    ((hw.request >> 4) & 7) < 4U - q->vopp ||
+	    hw.srt_units < srt / 100 || hw.srt_units == 0xff ||
+	    hw.hrt_units < DIV_ROUND_UP(hrt, 30) || hw.hrt_units == 0x3ff)
+		return -EAGAIN;
+	return 0;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
 
 void __init bl8000_clock_vote(struct clk *mm)
 {

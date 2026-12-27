@@ -8,6 +8,11 @@
 #include <linux/irq.h>
 #include <linux/irqdomain.h>
 #include <linux/mfd/core.h>
+#ifdef CONFIG_BL8000_GPU_POWER
+#include <linux/limits.h>
+#include <linux/math64.h>
+#include <linux/soc/mediatek/mt6877-gpu.h>
+#endif
 #include <linux/mfd/mt6359p-lbat.h>
 #include <linux/mfd/mt6359p-rtc.h>
 #include <linux/module.h>
@@ -17,6 +22,7 @@
 #include <linux/pm_wakeup.h>
 #include <linux/regmap.h>
 #include <linux/soc/mediatek/mt6877-sspm.h>
+#include <linux/suspend.h>
 #include <linux/wakeup_reason.h>
 #include <asm/unaligned.h>
 
@@ -28,6 +34,28 @@
 #define MT6359P_IPI_CHAN		2
 #define MT6359P_IPI_CONFIG		0x201
 #define MT6359P_IPI_TIMEOUT_MS		2000
+
+/* BL8000 /pinctrl and /pwrap@10026000/mt6359-pmic. These are domain
+ * numbers, never Linux IRQ numbers. Both edges use the same EINT.
+ */
+#define MT6359P_PARENT_EINT		122
+#define MT6359P_PWR_PRESS		48
+#define MT6359P_PWR_RELEASE		50
+#define MT6359P_RTC_LINE		64
+#define MT6359P_PWR_BITS		(BIT(0) | BIT(2))
+#define MT6359P_RTC_BIT			BIT(0)
+#define MT6359P_KEY_STATUS		0x002a
+#define MT6359P_PWRKEY_RELEASED		BIT(1)
+
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+struct mt6359p_wake {
+	u32 cycle, interrupts, edges;
+	unsigned int psc, rtc, psc_en, rtc_en;
+	unsigned int first, last;
+	int check, io_error, key_level;
+	bool tracking, down, noirq, resumed;
+};
+#endif
 
 struct mt6359p_irq_group {
 	u8 first;
@@ -69,6 +97,11 @@ struct mt6359p {
 	void (*previous_power_off)(void);
 	struct mt6359p_irq_line lines[MT6359P_IRQ_COUNT];
 	int irq;
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	spinlock_t wake_lock;
+	struct notifier_block pm;
+	struct mt6359p_wake wake;
+#endif
 };
 
 struct mt6359p_rtc_bus *mt6359p_rtc_get_bus(struct device *pmic)
@@ -82,6 +115,22 @@ struct mt6359p_rtc_bus *mt6359p_rtc_get_bus(struct device *pmic)
 	return chip ? &chip->rtc : NULL;
 }
 
+bool mt6359p_irq_matches(struct device *pmic, int virq, unsigned int id,
+			 const char *name)
+{
+	struct mt6359p *chip;
+	struct irq_data *d;
+
+	if (!pmic || virq <= 0 || !name ||
+	    !of_device_is_compatible(pmic->of_node, "mediatek,mt6359-pmic"))
+		return false;
+	chip = dev_get_drvdata(pmic);
+	d = irq_get_irq_data(virq);
+	return chip && d && d->domain == chip->domain &&
+	       id < ARRAY_SIZE(chip->lines) && irqd_to_hwirq(d) == id &&
+	       chip->lines[id].name && !strcmp(chip->lines[id].name, name);
+}
+
 #ifdef CONFIG_MT635X_AUXADC
 struct mt6359p_auxadc_bus *mt6359p_auxadc_get_bus(struct device *pmic)
 {
@@ -92,6 +141,95 @@ struct mt6359p_auxadc_bus *mt6359p_auxadc_get_bus(struct device *pmic)
 		return NULL;
 	chip = dev_get_drvdata(pmic);
 	return chip ? &chip->auxadc : NULL;
+}
+#endif
+
+#if defined(CONFIG_BL8000_GPU_POWER) && defined(CONFIG_MT6359P_BL8000_BATTERY)
+/*
+ * +8653bc..+86549c, thresholds for this board's R_FG=5, CAR_TUNE=98.
+ * The battery owner verifies its board profile before this comparison.
+ * No threshold value leaves this driver and the hardware is never armed.
+ */
+static u16 mt6359p_oc_compare_code(unsigned int ma)
+{
+	u64 units = (u64)ma * 50 * 1000;
+
+	units = div_u64(units, 50);
+	units = div_u64(units * 1000000, 980);
+	units = div_u64(units, 610352);
+	units = div_u64(units * 95, 100);
+	return U16_MAX - units;
+}
+
+struct mt6359p_oc_config {
+	unsigned int enables;
+	unsigned int recover;
+	unsigned int trip;
+};
+
+static int mt6359p_oc_config_read(struct mt6359p *chip,
+				  struct mt6359p_oc_config *out)
+{
+	int ret;
+
+	lockdep_assert_held(&chip->irq_lock);
+	/* Image pmu_flags_table 0x5fb/0x5fc, 0x6d0 and 0x6cf. Read the
+	 * enable register, never its SET/CLR aliases or the IRQ status.
+	 */
+	ret = regmap_read(chip->map, 0x0c32, &out->enables);
+	if (ret)
+		return ret;
+	ret = regmap_read(chip->map, 0x0d8e, &out->recover);
+	if (ret)
+		return ret;
+	ret = regmap_read(chip->map, 0x0d8c, &out->trip);
+	if (ret)
+		return ret;
+	if (out->enables > U16_MAX || out->recover > U16_MAX ||
+	    out->trip > U16_MAX ||
+	    (out->enables == U16_MAX && out->recover == U16_MAX &&
+	     out->trip == U16_MAX))
+		return -EIO;
+	out->enables &= BIT(2) | BIT(3);
+	return 0;
+}
+
+int mt6359p_gpu_oc_state(struct device *pmic, struct mt6359p_auxadc_bus *bus,
+			 struct bl_gpu_battery_state *out)
+{
+	struct mt6359p_oc_config first, second;
+	struct mt6359p *chip;
+	int ret;
+
+	if (!pmic || !bus || !out || mt6359p_auxadc_get_bus(pmic) != bus)
+		return -ENODEV;
+	lockdep_assert_held(&bus->lock);
+	chip = dev_get_drvdata(pmic);
+	if (!chip || bus != &chip->auxadc || chip->map != bus->map ||
+	    chip->lines[82].group != &mt6359p_groups[4] ||
+	    chip->lines[83].group != &mt6359p_groups[4] ||
+	    !chip->lines[82].name || !chip->lines[83].name ||
+	    strcmp(chip->lines[82].name, "fg_cur_h") ||
+	    strcmp(chip->lines[83].name, "fg_cur_l"))
+		return -ENODEV;
+	if (bus->suspended || !mutex_trylock(&chip->irq_lock))
+		return -EBUSY;
+	ret = mt6359p_oc_config_read(chip, &first);
+	if (!ret)
+		ret = mt6359p_oc_config_read(chip, &second);
+	mutex_unlock(&chip->irq_lock);
+	if (ret)
+		return ret;
+	if (first.enables != second.enables || first.recover != second.recover ||
+	    first.trip != second.trip)
+		return -EAGAIN;
+
+	out->high_irq_enabled = first.enables & BIT(2);
+	out->low_irq_enabled = first.enables & BIT(3);
+	out->thresholds_match =
+		first.recover == mt6359p_oc_compare_code(5950) &&
+		first.trip == mt6359p_oc_compare_code(7000);
+	return 0;
 }
 #endif
 
@@ -281,6 +419,306 @@ static const struct irq_domain_ops mt6359p_irq_ops = {
 	.xlate = irq_domain_xlate_twocell,
 };
 
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+/* One power controller on this board. All writers hold its wake_lock.
+ * No lookup of a possibly disappearing device in the final idle path.
+ */
+static bool mt6359p_wake_gate;
+
+bool mt6359p_wake_ready(void)
+{
+	return smp_load_acquire(&mt6359p_wake_gate);
+}
+
+static void mt6359p_wake_interrupt(struct mt6359p *chip)
+{
+	struct mt6359p_wake *w = &chip->wake;
+	unsigned long flags;
+	bool abort;
+
+	spin_lock_irqsave(&chip->wake_lock, flags);
+	w->interrupts++;
+	abort = w->tracking && !w->resumed;
+	if (w->tracking) {
+		w->edges++;
+		smp_store_release(&mt6359p_wake_gate, false);
+	}
+	spin_unlock_irqrestore(&chip->wake_lock, flags);
+
+	/* Before suspend_device_irqs() the normal thread can consume a
+	 * real edge. Keep the attempt cancelled even without wakeup_count.
+	 * Once the EINT is armed its flow handler wakes the PM core first.
+	 */
+	if (abort && READ_ONCE(pm_wakeup_irq) != (unsigned int)chip->irq)
+		pm_system_wakeup();
+}
+
+static void mt6359p_wake_line(struct mt6359p *chip, unsigned int id)
+{
+	struct mt6359p_wake *w = &chip->wake;
+	unsigned long flags;
+
+	spin_lock_irqsave(&chip->wake_lock, flags);
+	if (id == MT6359P_PWR_PRESS || id == MT6359P_PWR_RELEASE)
+		w->down = id == MT6359P_PWR_PRESS;
+	if (w->tracking) {
+		if (w->first == MT6359P_IRQ_COUNT)
+			w->first = id;
+		w->last = id;
+		if (id == MT6359P_PWR_PRESS || id == MT6359P_PWR_RELEASE)
+			w->psc |= BIT(id - MT6359P_PWR_PRESS);
+		if (id == MT6359P_RTC_LINE)
+			w->rtc |= MT6359P_RTC_BIT;
+	}
+	spin_unlock_irqrestore(&chip->wake_lock, flags);
+}
+
+static int mt6359p_pm_event(struct notifier_block *nb, unsigned long event,
+			    void *unused)
+{
+	struct mt6359p *chip = container_of(nb, struct mt6359p, pm);
+	struct mt6359p_wake *w = &chip->wake;
+	unsigned long flags;
+
+	if (event != PM_SUSPEND_PREPARE && event != PM_POST_SUSPEND)
+		return NOTIFY_DONE;
+	spin_lock_irqsave(&chip->wake_lock, flags);
+	smp_store_release(&mt6359p_wake_gate, false);
+	if (event == PM_SUSPEND_PREPARE) {
+		/* freeze_processes() clears pm_abort_suspend after notifiers.
+		 * Keep our own edge count until the whole attempt is over.
+		 */
+		*w = (struct mt6359p_wake) {
+			.tracking = true, .cycle = w->cycle + 1,
+			.interrupts = w->interrupts, .down = w->down,
+			.first = MT6359P_IRQ_COUNT, .last = MT6359P_IRQ_COUNT,
+			.check = -EINPROGRESS, .key_level = -1,
+		};
+		WRITE_ONCE(chip->rtc.alarm_checked, false);
+	} else {
+		if (w->check == -EINPROGRESS)
+			w->check = -ECANCELED;
+		w->tracking = false;
+	}
+	spin_unlock_irqrestore(&chip->wake_lock, flags);
+	return NOTIFY_OK;
+}
+
+static bool mt6359p_line_enabled(struct mt6359p *chip, unsigned int id,
+				 const char *name)
+{
+	unsigned int virq = irq_find_mapping(chip->domain, id);
+	struct irq_data *d = virq ? irq_get_irq_data(virq) : NULL;
+
+	return d && !irqd_irq_disabled(d) &&
+	       mt6359p_irq_matches(chip->dev, virq, id, name);
+}
+
+/* Image +854a6c, field 0x89 at +1a1d984. LK +1de78..+1deb0
+ * confirms active low. A level can prevent entry, never generate an
+ * input event in place of the real press and release interrupts.
+ */
+static int mt6359p_power_released(struct mt6359p *chip)
+{
+	unsigned int value;
+	unsigned long flags;
+	int ret;
+
+	ret = regmap_read(chip->rtc.map, MT6359P_KEY_STATUS, &value);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&chip->wake_lock, flags);
+	chip->wake.key_level = !!(value & MT6359P_PWRKEY_RELEASED);
+	spin_unlock_irqrestore(&chip->wake_lock, flags);
+	return value & MT6359P_PWRKEY_RELEASED ? 0 : -EBUSY;
+}
+
+static int mt6359p_check_bank(struct mt6359p *chip, unsigned int id,
+			       unsigned int mask, unsigned int *enabled)
+{
+	const struct mt6359p_irq_group *g = chip->lines[id].group;
+	unsigned int pending;
+	int ret;
+
+	/* Read the bank enable and W1C status through PWRAP. Neither
+	 * acknowledges a bit. Never peek at the RTC's read-clear IRQ_STA.
+	 */
+	if (!g || g->first != id)
+		return -EINVAL;
+	ret = regmap_read(chip->rtc.map, g->enable, enabled);
+	if (ret)
+		return ret;
+	if ((*enabled & mask) != mask)
+		return -EIO;
+	ret = regmap_read(chip->rtc.map, g->status, &pending);
+	return ret ?: (pending & mask ? -EBUSY : 0);
+}
+
+static int mt6359p_check_routes(struct mt6359p *chip, unsigned int *psc,
+				 unsigned int *rtc)
+{
+	struct irq_data *d = irq_get_irq_data(chip->irq);
+	int ret;
+
+	if (!device_may_wakeup(chip->dev) || !d ||
+	    irqd_to_hwirq(d) != MT6359P_PARENT_EINT ||
+	    irqd_get_trigger_type(d) != IRQ_TYPE_LEVEL_HIGH ||
+	    !irqd_is_wakeup_set(d) || irqd_irq_disabled(d))
+		return -ENXIO;
+	if (!READ_ONCE(chip->rtc.registered) ||
+	    !mt6359p_line_enabled(chip, MT6359P_PWR_PRESS, "pwrkey") ||
+	    !mt6359p_line_enabled(chip, MT6359P_PWR_RELEASE, "pwrkey_r") ||
+	    !mt6359p_line_enabled(chip, MT6359P_RTC_LINE, "rtc"))
+		return -ENODEV;
+
+	ret = mt6359p_check_bank(chip, MT6359P_PWR_PRESS,
+				 MT6359P_PWR_BITS, psc);
+	if (!ret)
+		ret = mt6359p_check_bank(chip, MT6359P_RTC_LINE,
+					 MT6359P_RTC_BIT, rtc);
+	return ret;
+}
+
+static int mt6359p_suspend(struct device *dev)
+{
+	struct mt6359p *chip = dev_get_drvdata(dev);
+	struct mt6359p_wake *w = &chip->wake;
+	unsigned int psc = 0, rtc = 0;
+	unsigned long flags;
+	int ret;
+
+	synchronize_irq(chip->irq);
+	ret = mt6359p_check_routes(chip, &psc, &rtc);
+	if (!ret)
+		ret = mt6359p_power_released(chip);
+	spin_lock_irqsave(&chip->wake_lock, flags);
+	if (!ret && (!w->tracking || w->edges || w->down))
+		ret = -EBUSY;
+	w->psc_en = psc;
+	w->rtc_en = rtc;
+	w->check = ret;
+	smp_store_release(&mt6359p_wake_gate, !ret);
+	spin_unlock_irqrestore(&chip->wake_lock, flags);
+	if (ret)
+		dev_warn_ratelimited(dev, "wake routes not ready: %d\n", ret);
+	return ret;
+}
+
+static int mt6359p_prepare(struct device *dev)
+{
+	struct mt6359p *chip = dev_get_drvdata(dev);
+	unsigned long flags;
+	int ret = 0;
+
+	/* Reject a held key before input_dev_suspend() can release its
+	 * software state. The later bank check protects the remaining gap.
+	 */
+	if (pm_suspend_target_state == PM_SUSPEND_ON)
+		return 0;
+	ret = mt6359p_power_released(chip);
+	spin_lock_irqsave(&chip->wake_lock, flags);
+	if (!ret && (!chip->wake.tracking || chip->wake.down || chip->wake.edges))
+		ret = -EBUSY;
+	if (ret)
+		chip->wake.check = ret;
+	spin_unlock_irqrestore(&chip->wake_lock, flags);
+	return ret;
+}
+
+static int mt6359p_suspend_noirq(struct device *dev)
+{
+	struct mt6359p *chip = dev_get_drvdata(dev);
+	struct irq_data *d = irq_get_irq_data(chip->irq);
+	unsigned long flags;
+	int ret = 0;
+
+	/* Children completed their late checks. No IPI, register access,
+	 * IRQ manipulation or sleeping lock belongs in this phase.
+	 */
+	spin_lock_irqsave(&chip->wake_lock, flags);
+	if (!mt6359p_wake_ready() || !d || !irqd_is_wakeup_armed(d) ||
+	    !READ_ONCE(chip->rtc.alarm_checked)) {
+		ret = -EBUSY;
+		chip->wake.check = ret;
+		smp_store_release(&mt6359p_wake_gate, false);
+	} else {
+		chip->wake.noirq = true;
+	}
+	spin_unlock_irqrestore(&chip->wake_lock, flags);
+	return ret;
+}
+
+static int mt6359p_resume(struct device *dev)
+{
+	struct mt6359p *chip = dev_get_drvdata(dev);
+	unsigned long flags;
+
+	spin_lock_irqsave(&chip->wake_lock, flags);
+	smp_store_release(&mt6359p_wake_gate, false);
+	chip->wake.resumed = true;
+	spin_unlock_irqrestore(&chip->wake_lock, flags);
+	/* Drain an EINT already dispatched by resume_device_irqs() before
+	 * wakeup_reason's PM_POST_SUSPEND closes the child IRQ record.
+	 */
+	synchronize_irq(chip->irq);
+	return 0;
+}
+
+static const struct dev_pm_ops mt6359p_pm = {
+	.prepare = mt6359p_prepare,
+	.suspend = mt6359p_suspend,
+	.suspend_noirq = mt6359p_suspend_noirq,
+	.resume = mt6359p_resume,
+};
+
+static ssize_t sleep_wake_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct mt6359p *chip = dev_get_drvdata(dev);
+	struct mt6359p_wake w;
+	struct irq_data *d = irq_get_irq_data(chip->irq);
+	unsigned long flags;
+	bool gate;
+
+	spin_lock_irqsave(&chip->wake_lock, flags);
+	w = chip->wake;
+	gate = mt6359p_wake_ready();
+	spin_unlock_irqrestore(&chip->wake_lock, flags);
+	return scnprintf(buf, PAGE_SIZE,
+			 "cycle=%u tracking=%u ready=%u check=%d noirq=%u resume=%u "
+			 "parent_irq=%d eint=%d psc_en=%x rtc_en=%x down=%u "
+			 "key_level=%d pwr_irq=%u release_irq=%u alarm_irq=%u "
+			 "interrupts=%u edges=%u first=%d last=%d psc=%x rtc=%x io_error=%d\n",
+			 w.cycle, w.tracking, gate, w.check, w.noirq, w.resumed,
+			 chip->irq, d ? (int)irqd_to_hwirq(d) : -1,
+			 w.psc_en, w.rtc_en, w.down, w.key_level,
+			 irq_find_mapping(chip->domain, MT6359P_PWR_PRESS),
+			 irq_find_mapping(chip->domain, MT6359P_PWR_RELEASE),
+			 irq_find_mapping(chip->domain, MT6359P_RTC_LINE),
+			 w.interrupts, w.edges,
+			 w.first == MT6359P_IRQ_COUNT ? -1 : (int)w.first,
+			 w.last == MT6359P_IRQ_COUNT ? -1 : (int)w.last,
+			 w.psc, w.rtc, w.io_error);
+}
+static DEVICE_ATTR_RO(sleep_wake);
+
+static struct attribute *mt6359p_wake_attrs[] = {
+	&dev_attr_sleep_wake.attr,
+	NULL,
+};
+static const struct attribute_group mt6359p_wake_group = {
+	.attrs = mt6359p_wake_attrs,
+};
+
+static void mt6359p_drop_notifier(void *data)
+{
+	struct mt6359p *chip = data;
+
+	unregister_pm_notifier(&chip->pm);
+	smp_store_release(&mt6359p_wake_gate, false);
+}
+#endif
+
 static int mt6359p_handle_bank(struct mt6359p *chip, unsigned int first,
 				unsigned int reg)
 {
@@ -310,6 +748,9 @@ static int mt6359p_handle_bank(struct mt6359p *chip, unsigned int first,
 		}
 		virq = irq_find_mapping(chip->domain, id);
 		if (virq) {
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+			mt6359p_wake_line(chip, id);
+#endif
 			log_threaded_irq_wakeup_reason(virq, chip->irq);
 			handle_nested_irq(virq);
 		}
@@ -326,6 +767,9 @@ static irqreturn_t mt6359p_irq_thread(int irq, void *data)
 	int ret;
 
 	pm_stay_awake(chip->dev);
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	mt6359p_wake_interrupt(chip);
+#endif
 	ret = regmap_read(chip->map, MT6359P_IRQ_TOP, &top);
 	if (ret)
 		goto out;
@@ -344,6 +788,16 @@ static irqreturn_t mt6359p_irq_thread(int irq, void *data)
 		}
 	}
 out:
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	if (ret) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&chip->wake_lock, flags);
+		if (chip->wake.tracking)
+			chip->wake.io_error = ret;
+		spin_unlock_irqrestore(&chip->wake_lock, flags);
+	}
+#endif
 	if (ret)
 		dev_err_ratelimited(chip->dev, "IRQ status failed: %d\n", ret);
 	pm_relax(chip->dev);
@@ -444,6 +898,13 @@ static int mt6359p_probe(struct platform_device *pdev)
 	chip->map = wrap;
 	chip->rtc.map = wrap;
 	mutex_init(&chip->rtc.lock);
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	spin_lock_init(&chip->wake_lock);
+	chip->wake.first = MT6359P_IRQ_COUNT;
+	chip->wake.last = MT6359P_IRQ_COUNT;
+	chip->wake.check = -ENODATA;
+	chip->wake.key_level = -1;
+#endif
 	chip->irq = platform_get_irq(pdev, 0);
 	if (chip->irq <= 0)
 		return chip->irq ?: -ENXIO;
@@ -495,6 +956,19 @@ static int mt6359p_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	chip->pm.notifier_call = mt6359p_pm_event;
+	ret = register_pm_notifier(&chip->pm);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, mt6359p_drop_notifier, chip);
+	if (ret)
+		return ret;
+	ret = devm_device_add_group(dev, &mt6359p_wake_group);
+	if (ret)
+		dev_warn(dev, "PMIC wake trace unavailable: %d\n", ret);
+#endif
+
 	/* Image +0xb85140 installs the PMIC after the earlier PSCI setup.
 	 * arm_pm_restart remains owned by the architecture.
 	 */
@@ -519,6 +993,9 @@ static struct platform_driver mt6359p_driver = {
 	.driver = {
 		.name = "mt6359p-pmic",
 		.of_match_table = mt6359p_of_match,
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+		.pm = &mt6359p_pm,
+#endif
 		.suppress_bind_attrs = true,
 	},
 	.probe = mt6359p_probe,

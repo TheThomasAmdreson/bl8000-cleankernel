@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Main ILI7807S video-mode handoff, BL8000 Image +759df8, +7657c8. */
 #include <linux/bitfield.h>
+#include <linux/capability.h>
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/ioport.h>
+#include <linux/irqflags.h>
 #include <linux/kernel.h>
 #include <linux/kobject.h>
+#include <linux/ktime.h>
 #include <linux/mfd/syscon.h>
 #include <linux/mutex.h>
 #include <linux/of_address.h>
@@ -15,6 +18,7 @@
 #include <linux/sizes.h>
 #include <linux/soc/mediatek/bl8000-display.h>
 #include <linux/sysfs.h>
+#include <linux/timekeeping.h>
 
 #ifdef CONFIG_DRM_BL8000_LK
 #include <drm/drm_modes.h>
@@ -438,6 +442,7 @@ static ssize_t stream_show(struct kobject *kobj, struct kobj_attribute *attr,
 {
 	struct bl8000_link *l = &lcd;
 	const struct bl8000_timing *t = &l->last;
+	struct bl8000_link now;
 	u32 si, ri, low;
 	bool live;
 	ssize_t ret;
@@ -449,9 +454,20 @@ static ssize_t stream_show(struct kobject *kobj, struct kobj_attribute *attr,
 		goto out;
 	}
 	live = l->dsi && l->rdma && !bl8000_display_clocked();
-	si = live ? readl(l->dsi + DSI_INTSTA) : t->dsi_int;
-	ri = live ? readl(l->rdma + RDMA_INTSTA) : t->rdma_int;
-	low = live ? readl(l->rdma + RDMA_FIFO_MIN) : t->rdma_min;
+	/* Do not label the last command's register snapshot as live. */
+	if (live) {
+		now = *l;
+		capture_timing(&now);
+		live = now.last.dsi_int != U32_MAX &&
+		       now.last.rdma_int != U32_MAX &&
+		       now.last.rdma_min != U32_MAX &&
+		       now.last.vfp != U32_MAX;
+		if (live)
+			t = &now.last;
+	}
+	si = t->dsi_int;
+	ri = t->rdma_int;
+	low = t->rdma_min;
 	ret = scnprintf(buf, PAGE_SIZE,
 			"check=%03x con=%x mode=%x txrx=%x phy=%x ps=%x size=%x vm=%x v=%u,%u,%u,%u hwc=%x,%x,%x rdma=%x dim=%x,%x gmc=%x,%x fifo=%x status=%s low=%x,%x irq0=%x,%x irq=%x,%x added=%x,%x\n",
 			l->mismatch, t->con, t->mode, t->txrx, t->phy,
@@ -581,5 +597,674 @@ int bl8000_display_mode(struct drm_display_mode *mode)
 						v->hz, 1000);
 	}
 	return 0;
+}
+#endif
+
+/*
+ * ILI7807S LS / DJ, one active video pipe. The mode tables in the Image
+ * differ only in the vertical front porch. +758d10..+758dac selects bit
+ * zero, +762ca0..+762d90 waits for DSI0 SOF then writes DSI_VFP. The LK
+ * handoff has no GCE client in this kernel. An explicit root request uses
+ * a fresh, checked early active row instead. It never enters command mode.
+ */
+struct bl8000_refresh {
+	const char *stage;
+	const char *rollback;
+	int error, recovery;
+	int vram_match;
+	unsigned int requested, changes;
+	bool allowed, submitted, write_ok, switched, blocked;
+	u32 measured_mhz, failed_mhz;
+	u64 at_ns;
+};
+
+static DEFINE_MUTEX(refresh_lock);
+static struct bl8000_refresh rate = {
+	.stage = "inherited",
+	.rollback = "none",
+	.vram_match = -1,
+};
+
+static bool rate_readable(const struct bl8000_timing *t)
+{
+	return t->con != U32_MAX && t->mode != U32_MAX &&
+	       t->vfp != U32_MAX && t->dsi_int != U32_MAX &&
+	       t->rdma_int != U32_MAX && t->rdma_min != U32_MAX &&
+	       t->rdma != U32_MAX && t->vm != U32_MAX;
+}
+
+static int rate_read(struct bl8000_link *l, struct bl8000_timing *t)
+{
+	struct bl8000_link sample;
+	int ret;
+
+	lockdep_assert_held(&link_lock);
+	if (!l->sampled || !l->dsi || !l->rdma || IS_ERR_OR_NULL(l->gpio))
+		return -ENOLINK;
+	ret = bl8000_display_clocked();
+	if (ret)
+		return ret;
+	sample = *l;
+	capture_timing(&sample);
+	*t = sample.last;
+	return rate_readable(t) ? 0 : -EIO;
+}
+
+static bool rate_fault(const struct bl8000_timing *t)
+{
+	return (t->rdma_int & RDMA_ERRORS) || (t->dsi_int & DSI_STREAM_ERROR);
+}
+
+static bool rate_pair(const struct bl8000_panel_mode *a,
+		      const struct bl8000_panel_mode *b)
+{
+	return a && b && a->hactive == 1080 && a->vactive == 2460 &&
+	       a->vsa == 2 && a->vbp == 38 && a->data_rate_mbps == 876 &&
+	       b->clock_khz == a->clock_khz && b->hactive == a->hactive &&
+	       b->hfp == a->hfp && b->hsa == a->hsa && b->hbp == a->hbp &&
+	       b->vactive == a->vactive && b->vsa == a->vsa &&
+	       b->vbp == a->vbp && b->data_rate_mbps == a->data_rate_mbps;
+}
+
+static bool video_signature(const struct bl8000_link *l,
+			    const struct bl8000_timing *t, bool allow_off)
+{
+	const struct bl8000_timing *b = &l->boot;
+
+	if (!l->mode || l->error || b->vfp != 40 || b->vsa != 2 ||
+	    b->vbp != 38 || b->vact != 2460)
+		return false;
+	if (l->read_only) {
+		/* Exact LK video handoff from the bench. The missing EN
+		 * bit still forbids all DCS commands, including display off.
+		 */
+		if (l->state != LINK_VIDEO_ONLY ||
+		    l->mismatch != NO_DSI_ENABLE ||
+		    b->con != BIT(24) || b->mode != 2 ||
+		    b->txrx != 0x1003c || b->phy != 0x1f1f01 ||
+		    b->ps != 0x2c050438 || b->size != 0x099c0168 ||
+		    b->hsa != 8 || b->hbp != 68 || b->hfp != 56 ||
+		    b->vm != 0x21 || t->vm != b->vm)
+			return false;
+	} else if (l->mismatch || (l->state != LINK_ON &&
+		   (!allow_off || l->state != LINK_OFF))) {
+		return false;
+	}
+	return t->con == b->con && t->mode == b->mode &&
+	       t->txrx == b->txrx && t->phy == b->phy &&
+	       t->ps == b->ps && t->size == b->size &&
+	       t->vsa == b->vsa && t->vbp == b->vbp &&
+	       t->vact == b->vact && t->hsa == b->hsa &&
+	       t->hbp == b->hbp && t->hfp == b->hfp &&
+	       (t->vm & (DSI_VM_EN | DSI_VM_VFP)) ==
+		       (DSI_VM_EN | DSI_VM_VFP) &&
+	       (t->rdma & 0x13) == 1 && t->width == b->width &&
+	       t->height == b->height && t->gmc0 == b->gmc0 &&
+	       t->gmc1 == b->gmc1 && t->fifo == b->fifo;
+}
+
+static bool rate_signature(const struct bl8000_link *l,
+			   const struct bl8000_timing *t)
+{
+	return video_signature(l, t, false);
+}
+
+static int rate_guard(struct bl8000_link *l,
+		      const struct bl8000_panel_mode *m, bool restore)
+{
+	struct bl8000_timing t;
+	int ret;
+
+	ret = bl8000_rate_planes_check();
+	if (!ret)
+		ret = rate_read(l, &t);
+	if (!ret)
+		ret = check_rails(l);
+	if (ret)
+		return ret;
+	if (!rate_signature(l, &t) || t.vfp != m->vfp)
+		return -ESTALE;
+	if (!restore && rate_fault(&t))
+		return -EIO;
+	if (readl(l->dsi + DSI_START) & DSI_VM_START)
+		return -EBUSY;
+	return 0;
+}
+
+/*
+ * Observe four fresh high-to-low crossings, each with moving pixels.
+ * OUT_Y may remain at zero or at the last row through vertical blanking.
+ * Use an early active row and reject missed frames and stale samples.
+ * On the last crossing return the sampled row for the guarded write.
+ */
+static int observe_rate(struct bl8000_link *l,
+			const struct bl8000_panel_mode *m, u32 *row,
+			struct bl8000_refresh *sample)
+{
+	ktime_t start = ktime_get();
+	u32 prev = 0, first = 0, last = 0, last_us = 0, states = 0;
+	unsigned int i, count = 0;
+	bool high = false, uneven = false;
+
+	sample->measured_mhz = 0;
+	sample->at_ns = 0;
+	for (i = 0; i < 1600; i++) {
+		u32 state, y;
+		u64 sample_ns;
+		s64 us;
+		int ret;
+
+		ret = bl8000_display_clocked();
+		if (ret)
+			return ret;
+		/* A preemption after the row read must not renew its age. */
+		sample_ns = ktime_get_boot_ns();
+		state = readl(l->dsi + DSI_VM_STATE);
+		y = readl(l->rdma + RDMA_OUT_Y);
+		us = ktime_us_delta(ktime_get(), start);
+		if (state == U32_MAX || y > 2460)
+			return -EIO;
+		if (us < 0 || us > 105000)
+			break;
+		if (us - last_us > 1100)
+			return -EAGAIN;
+		last_us = us;
+		state &= 0xff;
+		if (state && !(state & (state - 1)))
+			states |= state;
+		if (y >= 1845)
+			high = true;
+		if (high && prev > 0 && prev < y && y >= 32 && y < 615) {
+			high = false;
+			if (!count)
+				first = us;
+			else if (us - last < 6000 || us - last > 21000)
+				return -EAGAIN;
+			else if ((us - last) * m->hz < 930000 ||
+				 (us - last) * m->hz > 1070000)
+				uneven = true;
+			if (++count == 4) {
+				if (!(states & (states - 1)))
+					return -ENOLINK;
+				sample->measured_mhz = 3000000000U / (us - first);
+				sample->at_ns = sample_ns;
+				*row = y;
+				if (uneven ||
+				    sample->measured_mhz < m->hz * 950U ||
+				    sample->measured_mhz > m->hz * 1050U)
+					return -ERANGE;
+				return 0;
+			}
+			last = us;
+		}
+		prev = y;
+		usleep_range(70, 120);
+	}
+	return -ETIMEDOUT;
+}
+
+static int rate_measure(struct bl8000_link *l,
+			const struct bl8000_panel_mode *m, u32 *row)
+{
+	return observe_rate(l, m, row, &rate);
+}
+
+/* Only DSI_VFP is writable. The masked section has no polls or sleeps. */
+static int rate_write(struct bl8000_link *l, u32 row,
+		      const struct bl8000_panel_mode *old,
+		      const struct bl8000_panel_mode *next, bool undo)
+{
+	struct bl8000_link sample = *l;
+	unsigned long flags;
+	u32 y, vfp;
+	int ret;
+
+	/* The first bandwidth sample predates the four frame crossings.
+	 * Recheck the target before each actual store, including rollback.
+	 * The controller lock is sleepable. A slow read expires this row.
+	 * Preserve the original failure stage on an automatic rollback.
+	 */
+	if (!rate.submitted)
+		rate.stage = "bandwidth-final";
+	ret = bl8000_rate_bandwidth(next);
+	if (ret)
+		return ret;
+	if (!rate.submitted)
+		rate.stage = "window";
+	if (ktime_get_boot_ns() - rate.at_ns >= 1000 * NSEC_PER_USEC)
+		return -EAGAIN;
+	/* Revalidate power and the MM route after the sleepable check. */
+	ret = rate_guard(l, old, undo);
+	if (ret)
+		return ret;
+	if (!rate.submitted) {
+		rate.stage = "write";
+		rate.allowed = true;
+	}
+	/* At least two row periods, without masking IRQs. */
+	udelay(8);
+	local_irq_save(flags);
+	capture_timing(&sample);
+	y = readl(l->rdma + RDMA_OUT_Y);
+	vfp = sample.last.vfp;
+	ret = -EAGAIN;
+	if (y > row && y < 615 && vfp == old->vfp &&
+	    ktime_get_boot_ns() - rate.at_ns < 1000 * NSEC_PER_USEC &&
+	    rate_readable(&sample.last) &&
+	    rate_signature(l, &sample.last) &&
+	    !(readl(l->dsi + DSI_START) & DSI_VM_START) &&
+	    (undo || !rate_fault(&sample.last))) {
+		rate.submitted = true;
+		rate.measured_mhz = 0;
+		rate.at_ns = 0;
+		writel(next->vfp, l->dsi + DSI_VFP);
+		vfp = readl(l->dsi + DSI_VFP);
+		/* Some controllers expose the new value at the next SOF. */
+		ret = vfp == next->vfp || vfp == old->vfp ? 0 : -EIO;
+	}
+	local_irq_restore(flags);
+	return ret;
+}
+
+static int rate_confirm(struct bl8000_link *l,
+			const struct bl8000_panel_mode *m, bool undo)
+{
+	u32 row;
+	int ret;
+
+	/* Skip the frame in flight, even for the slowest target. */
+	msleep(25);
+	ret = rate_guard(l, m, undo);
+	if (ret)
+		return ret;
+	if (!undo)
+		rate.write_ok = true;
+	ret = rate_measure(l, m, &row);
+	if (!ret)
+		ret = rate_guard(l, m, undo);
+	return ret;
+}
+
+/* Roll back only the original pair and only while the old route is still
+ * advancing. A lost write acknowledgment may leave either value latched.
+ * No second attempt is made on an unrecognised route or stopped link.
+ */
+static int rate_undo(struct bl8000_link *l,
+		     const struct bl8000_panel_mode *old,
+		     const struct bl8000_panel_mode *next)
+{
+	struct bl8000_timing t;
+	u32 row;
+	int ret;
+
+	msleep(25);
+	ret = rate_read(l, &t);
+	if (ret)
+		return ret;
+	if (t.vfp == old->vfp)
+		return rate_confirm(l, old, true);
+	ret = rate_guard(l, next, true);
+	if (ret)
+		return ret;
+	ret = rate_measure(l, next, &row);
+	/* A wrong period can be the very reason we are restoring. */
+	if (ret && ret != -ERANGE)
+		return ret;
+	ret = rate_write(l, row, next, old, true);
+	if (ret)
+		return ret;
+	return rate_confirm(l, old, true);
+}
+
+static int rate_change(struct bl8000_link *l,
+		       const struct bl8000_panel_mode *next, bool restore)
+{
+	const struct bl8000_panel_mode *old = l->mode;
+	u32 row;
+	int ret;
+
+	lockdep_assert_held(&refresh_lock);
+	lockdep_assert_held(&link_lock);
+	rate.stage = "profile";
+	if (!rate_pair(old, next))
+		return -EINVAL;
+	rate.stage = "source";
+	ret = rate_guard(l, old, restore || !rate.requested);
+	if (ret)
+		return ret;
+	if (old != next) {
+		rate.stage = "bandwidth";
+		ret = bl8000_rate_bandwidth(next);
+		if (ret)
+			return ret;
+	}
+	rate.stage = "measure";
+	ret = rate_measure(l, old, &row);
+	if (ret)
+		return ret;
+	if (old == next) {
+		ret = rate_guard(l, old, restore || !rate.requested);
+		if (!ret && !rate.requested) {
+			int match;
+
+			rate.stage = "vram";
+			match = bl8000_console_match();
+			if (match < 0)
+				return match;
+			ret = rate_guard(l, old, true);
+			if (ret)
+				return ret;
+			rate.vram_match = match;
+			if (!match)
+				return -EIO;
+		}
+		if (!ret)
+			rate.stage = "measured";
+		return ret;
+	}
+
+	ret = rate_write(l, row, old, next, restore);
+	if (!ret) {
+		rate.stage = "verify";
+		ret = rate_confirm(l, next, restore);
+	}
+	if (ret) {
+		if (!rate.submitted)
+			return ret;
+		rate.failed_mhz = rate.measured_mhz;
+		rate.measured_mhz = 0;
+		rate.at_ns = 0;
+		rate.recovery = rate_undo(l, old, next);
+		if (rate.recovery) {
+			rate.blocked = true;
+			rate.rollback = "failed";
+			rate.measured_mhz = 0;
+			rate.at_ns = 0;
+			l->mode = NULL;
+			/* PWM-only operation is independent of DCS. */
+			if (!l->read_only)
+				l->state = LINK_UNKNOWN;
+			l->step = "rate-unconfirmed";
+			l->error = rate.recovery;
+		} else {
+			rate.rollback = "ok";
+			l->last.vfp = old->vfp;
+		}
+		return ret;
+	}
+	l->mode = next;
+	l->last.vfp = next->vfp;
+	rate.changes++;
+	rate.write_ok = true;
+	rate.switched = true;
+	rate.stage = restore ? "restored" : "verified";
+	return 0;
+}
+
+static int rate_execute(unsigned int hz, bool restore)
+{
+	struct bl8000_link *l = &lcd;
+	const struct bl8000_panel_mode *next;
+	int ret = 0;
+
+	rate.stage = "kms";
+#ifdef CONFIG_DRM_BL8000_LK
+	ret = bl8000_kms_rate_begin();
+	if (ret)
+		return ret;
+#endif
+	rate.stage = "light";
+#ifdef CONFIG_BACKLIGHT_BL8000
+	ret = bl8000_light_begin();
+#else
+	ret = -EOPNOTSUPP;
+#endif
+	if (ret)
+		goto kms;
+	rate.stage = "console";
+	ret = bl8000_console_begin();
+	if (ret)
+		goto light;
+	mutex_lock(&link_lock);
+	rate.stage = "handoff";
+	ret = -ENOLINK;
+	if (!l->mode)
+		goto unlock;
+	next = hz ? bl8000_panel_get_mode(l->panel, hz) : l->mode;
+	rate.stage = "planes";
+	ret = bl8000_rate_planes_begin(l->mode->hz);
+	if (ret)
+		goto unlock;
+	ret = rate_change(l, next, restore);
+	bl8000_rate_planes_end(l->mode ? l->mode->hz : 0);
+unlock:
+	mutex_unlock(&link_lock);
+	bl8000_console_end();
+light:
+#ifdef CONFIG_BACKLIGHT_BL8000
+	bl8000_light_end();
+#endif
+kms:
+#ifdef CONFIG_DRM_BL8000_LK
+	bl8000_kms_rate_end(rate.switched, rate.blocked);
+#endif
+	return ret;
+}
+
+static ssize_t refresh_store(struct kobject *kobj, struct kobj_attribute *attr,
+			     const char *buf, size_t count)
+{
+	unsigned int hz;
+	bool restore = false;
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!count || count > 8 || memchr(buf, 0, count))
+		return -EINVAL;
+	if (sysfs_streq(buf, "measure"))
+		hz = 0;
+	else if (sysfs_streq(buf, "restore")) {
+		/* Only a confirmed 120 Hz handoff can arm this interface. */
+		hz = 120;
+		restore = true;
+	} else if (sysfs_streq(buf, "60"))
+		hz = 60;
+	else if (sysfs_streq(buf, "90"))
+		hz = 90;
+	else if (sysfs_streq(buf, "120"))
+		hz = 120;
+	else
+		return -EINVAL;
+	if (!mutex_trylock(&refresh_lock))
+		return -EBUSY;
+	if (rate.blocked) {
+		mutex_unlock(&refresh_lock);
+		return -EIO;
+	}
+	rate = (struct bl8000_refresh){
+		.requested = hz,
+		.changes = rate.changes,
+		.rollback = "none",
+		.vram_match = -1,
+	};
+	ret = rate_execute(hz, restore);
+	rate.error = ret;
+	mutex_unlock(&refresh_lock);
+	return ret ? ret : (ssize_t)count;
+}
+
+/* Short, passive monitor snapshot. The IRQ flags are sticky indicators
+ * (+725d00..+725e2c, +766180..+766294), not counters. Never clear them.
+ */
+static ssize_t refresh_show(struct kobject *kobj, struct kobj_attribute *attr,
+			    char *buf)
+{
+	struct bl8000_link *l = &lcd, snapshot;
+	const struct bl8000_panel_mode *observed = NULL, *boot;
+	struct bl8000_timing t = { };
+	bool eligible = false;
+	ssize_t n;
+	int ret;
+
+	if (!mutex_trylock(&refresh_lock))
+		goto busy;
+	if (!mutex_trylock(&link_lock)) {
+		mutex_unlock(&refresh_lock);
+		goto busy;
+	}
+	snapshot = *l;
+	snapshot.last = l->boot;
+	boot = vertical_mode(&snapshot);
+	ret = rate_read(l, &t);
+	if (!ret) {
+		snapshot.last = t;
+		observed = vertical_mode(&snapshot);
+		eligible = observed && observed == l->mode && !rate.blocked &&
+			   rate_signature(l, &t) && !rate_fault(&t);
+	}
+	n = scnprintf(buf, PAGE_SIZE,
+		      "available=%u hz=%u boot_hz=%u vfp=%u measured_mhz=%u stage=%s error=%d blocked=%u changes=%u requested=%u submitted=%u write_ok=%u switched=%u rollback=%s recovery=%d failed_mhz=%u at_ms=%llu live=%u read_err=%d eligible=%u applied_hz=%u vram_match=%d allowed=%u ",
+		      !!observed, observed ? observed->hz : 0,
+		      boot ? boot->hz : 0, ret ? 0 : t.vfp, rate.measured_mhz,
+		      rate.stage, rate.error, rate.blocked, rate.changes,
+		      rate.requested, rate.submitted, rate.write_ok,
+		      rate.switched, rate.rollback, rate.recovery,
+		      rate.failed_mhz,
+		      (unsigned long long)(rate.at_ns / NSEC_PER_MSEC),
+		      !ret, ret, eligible, l->mode ? l->mode->hz : 0,
+		      ret || !observed || observed != l->mode ?
+		      -1 : rate.vram_match, rate.allowed);
+	if (!ret)
+		n += scnprintf(buf + n, PAGE_SIZE - n,
+			       "rdma_uf=%u rdma_abnormal=%u dsi_uf=%u dsi_relay=%u fifo_min=%u\n",
+			       !!(t.rdma_int & BIT(4)), !!(t.rdma_int & BIT(3)),
+			       !!(t.dsi_int & BIT(12)), !!(t.dsi_int & BIT(14)),
+			       t.rdma_min);
+	else
+		n += scnprintf(buf + n, PAGE_SIZE - n, "flags=unavailable\n");
+	mutex_unlock(&link_lock);
+	mutex_unlock(&refresh_lock);
+	return n;
+busy:
+	return scnprintf(buf, PAGE_SIZE,
+			 "available=0 live=0 stage=busy read_err=%d vram_match=-1\n",
+			 -EBUSY);
+}
+
+static struct kobj_attribute refresh_attr =
+	__ATTR(refresh, 0600, refresh_show, refresh_store);
+
+void __init bl8000_refresh_register(struct kobject *dir)
+{
+	if (sysfs_create_file(dir, &refresh_attr.attr))
+		pr_warn("BL8000: manual display rate unavailable\n");
+}
+
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+/*
+ * Retained video only. The factory mtk_output_dsi_disable() also knows
+ * how to stop video, enter ULPS and power down the DSI host. LK can leave
+ * DSI_CON[1] clear on a working stream. Neither enabling that bit nor
+ * guessing the cold state of the DSC encoder is a valid resume sequence.
+ */
+static int retained_timing(struct bl8000_link *l, struct bl8000_timing *t)
+{
+	int ret;
+
+	ret = bl8000_rate_planes_check();
+	if (!ret)
+		ret = rate_read(l, t);
+	if (!ret)
+		ret = check_rails(l);
+	if (ret)
+		return ret;
+	/* A DCS-blanked, still scanning panel must remain blanked. */
+	if (!video_signature(l, t, true) || t->vfp != l->mode->vfp)
+		return -ESTALE;
+	if (readl(l->dsi + DSI_START) & DSI_VM_START)
+		return -EBUSY;
+	return 0;
+}
+
+static int retention_sample(struct bl8000_link *l,
+			    struct bl8000_pm_video *sample,
+			    const struct bl8000_pm_video *before)
+{
+	struct bl8000_refresh observation = { };
+	struct bl8000_timing t;
+	u32 row, vm;
+	int ret;
+
+	ret = retained_timing(l, &t);
+	if (ret)
+		return ret;
+	sample->vfp = t.vfp;
+	sample->hz = l->mode->hz;
+	sample->vm = vm = t.vm;
+	sample->state = l->state;
+	if (before && (sample->vfp != before->vfp || sample->hz != before->hz ||
+		       vm != before->vm || sample->state != before->state))
+		return -ESTALE;
+
+	/* Never change the last manual refresh report or clear sticky IRQs. */
+	ret = observe_rate(l, l->mode, &row, &observation);
+	sample->measured_mhz = observation.measured_mhz;
+	if (ret)
+		return ret;
+	ret = bl8000_rate_bandwidth(l->mode);
+	if (ret)
+		return ret;
+	ret = retained_timing(l, &t);
+	if (ret)
+		return ret;
+	if (vm != t.vm)
+		return -ESTALE;
+
+	sample->dsi_irq = t.dsi_int & DSI_STREAM_ERROR;
+	sample->rdma_irq = t.rdma_int & RDMA_ERRORS;
+	if (t.rdma & BIT(0))
+		sample->keep |= BL8000_KEEP_RDMA;
+	if ((t.mode & 3) && sample->measured_mhz)
+		sample->keep |= BL8000_KEEP_VIDEO;
+	if (l->read_only || !bl8000_active_ops.control ||
+	    !bl8000_active_ops.bias_write)
+		sample->keep |= BL8000_KEEP_PANEL;
+	return 0;
+}
+
+int bl8000_dsi_retention(struct bl8000_pm_video *sample,
+			 const struct bl8000_pm_video *before)
+{
+	struct bl8000_link *l = &lcd;
+	int attempt, ret = -ENOLINK;
+
+	if (!mutex_trylock(&refresh_lock))
+		return -EBUSY;
+	mutex_lock(&link_lock);
+	if (!l->mode || rate.blocked ||
+	    bl8000_panel_get_mode(l->panel, l->mode->hz) != l->mode ||
+	    (l->panel != BL8000_PANEL_DJ && l->panel != BL8000_PANEL_LS))
+		goto out;
+	ret = bl8000_rate_planes_begin(l->mode->hz);
+	if (ret)
+		goto out;
+	/* A burst of resume IRQs can disqualify a cadence sample. Allow
+	 * two fresh observations at wake and one retry at entry. A bad
+	 * route, changed timing or lost power always stops immediately.
+	 */
+	for (attempt = 0; attempt < (before ? 3 : 2); attempt++) {
+		if (attempt)
+			usleep_range(2000, 2500);
+		*sample = (struct bl8000_pm_video){ };
+		ret = retention_sample(l, sample, before);
+		if (ret != -EAGAIN && ret != -ERANGE)
+			break;
+	}
+	bl8000_rate_planes_end(l->mode->hz);
+out:
+	mutex_unlock(&link_lock);
+	mutex_unlock(&refresh_lock);
+	return ret;
 }
 #endif

@@ -1,0 +1,685 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* ARM64 scanout simulation. No hardware, physical addresses or real clocks. */
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/types.h>
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int64_t s64;
+typedef int64_t ktime_t;
+#ifndef ENOLINK
+#define ENOLINK 67
+#endif
+#define U32_MAX UINT32_MAX
+#define BIT(n) (1U << (n))
+#define GENMASK(h,l) ((UINT32_MAX >> (31 - (h))) & (UINT32_MAX << (l)))
+#define BUILD_BUG_ON(x) _Static_assert(!(x), #x)
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define DIV_ROUND_CLOSEST(x,y) (((x) + (y)/2) / (y))
+#define NSEC_PER_MSEC 1000000ULL
+#define NSEC_PER_USEC 1000ULL
+#define PAGE_SIZE 4096
+#define __iomem
+#define IS_ERR_OR_NULL(p) (!(p))
+#define CONFIG_BACKLIGHT_BL8000 1
+#define CONFIG_DRM_BL8000_LK 1
+#define lockdep_assert_held(p) assert(*(p))
+#define DEFINE_MUTEX(n) int n
+#define mutex_trylock(p) (*(p) ? 0 : (*(p)=1))
+#define mutex_lock(p) do { assert(!*(p)); *(p)=1; } while (0)
+#define mutex_unlock(p) do { assert(*(p)); *(p)=0; } while (0)
+#define smp_load_acquire(p) (*(p))
+#define scnprintf snprintf
+#define CAP_SYS_ADMIN 21
+#define capable(n) (admin && (n)==CAP_SYS_ADMIN)
+#define BL_KMS_WIDTH 1080
+#define BL_KMS_HEIGHT 2460
+#define DRM_MODE_TYPE_DRIVER BIT(6)
+#define DRM_MODE_TYPE_PREFERRED BIT(3)
+struct kobject { int unused; };
+struct kobj_attribute { int unused; };
+struct inode { int unused; };
+struct file { int unused; };
+struct regmap { u32 regs[256]; };
+static struct regmap gpio;
+static u32 dsi[1024],rdma[1024];
+static bool admin,vm_frozen,row_frozen,lost_power,bad_route,bad_bw;
+static bool blank_zero,open_error,interleave,uneven_input;
+static int writes,reads,reprobes,irq_masked;
+static int duty;
+static unsigned int bw_calls, bw_failure, bw_slow, bw_power;
+static u32 bw_vfp;
+static u64 bw_time;
+static u32 scan_hz,scan_phase,expected_hz,delay_us;
+static u64 now;
+enum fault {
+	NONE, NO_WRITE, DELAYED, WRONG_RATE, NEW_UNDERFLOW, LOST_POWER,
+	UNRELATED_VFP, ROLLBACK_FAIL, STOP_SCAN, STALE_ROUTE, WINDOW_LOST,
+	VM_COLLISION, INVALID_DSI, SCHED_GAP, NO_MOVE, BAD_READBACK,
+};
+static enum fault injected;
+static bool sysfs_streq(const char *a,const char *b)
+{
+	const size_t n=strlen(b);
+	return !strcmp(a,b) || (!strncmp(a,b,n) && !strcmp(a+n,"\n"));
+}
+static ktime_t ktime_get(void) { return (ktime_t)now; }
+static u64 ktime_get_boot_ns(void) { return now*NSEC_PER_USEC; }
+static s64 ktime_us_delta(ktime_t a,ktime_t b) { return a-b; }
+static void msleep(unsigned int n);
+static void usleep_range(unsigned int a,unsigned int b);
+static void udelay(unsigned int a);
+static u32 readl(const void *addr);
+static void writel(u32 data, void *addr);
+static int bl8000_display_clocked(void)
+{
+	assert(!irq_masked);
+	return lost_power ? -EHOSTDOWN : 0;
+}
+static int regmap_read(struct regmap *g, unsigned int offset, unsigned int *val)
+{
+	assert(g==&gpio && offset/4 < ARRAY_SIZE(gpio.regs) && !irq_masked);
+	*val=g->regs[offset/4];
+	return 0;
+}
+#define local_irq_save(flags) do { assert(!irq_masked); (flags)=0; irq_masked=1; } while (0)
+#define local_irq_restore(flags) do { assert(irq_masked); irq_masked=(flags); } while (0)
+
+/* MODES */
+/* DSI */
+struct drm_display_mode {
+	int hdisplay,hsync_start,hsync_end,htotal;
+	int vdisplay,vsync_start,vsync_end,vtotal;
+	int clock,vrefresh,type;
+};
+/* MODE */
+struct bl8000_kms { struct drm_display_mode mode; int connector; };
+struct drm_device {
+	struct bl8000_kms *dev_private;
+	struct { int mutex; } mode_config;
+};
+static struct bl8000_kms kms;
+static struct drm_device device = {.dev_private=&kms};
+static struct drm_device *bl_device=&device;
+static int drm_open(struct inode *inode,struct file *file);
+static int drm_release(struct inode *inode,struct file *file);
+static void drm_mode_set_name(struct drm_display_mode *m)
+{
+	assert(m->type==(DRM_MODE_TYPE_DRIVER|DRM_MODE_TYPE_PREFERRED));
+}
+static int drm_helper_probe_single_connector_modes(int *connector, int width, int height)
+{
+	assert(!link_lock && !irq_masked && device.mode_config.mutex);
+	assert(connector==&kms.connector && width==1080 && height==2460);
+	assert(kms.mode.vrefresh==lcd.mode->hz && kms.mode.vtotal==2500+lcd.mode->vfp);
+	reprobes++;
+	return 1;
+}
+/* KMS */
+static int drm_open(struct inode *inode,struct file *file)
+{
+	assert(!bl_access && bl_files && !bl_unconfirmed);
+	assert(bl8000_kms_rate_begin()==-EBUSY);
+	return open_error ? -ENOMEM : 0;
+}
+static int drm_release(struct inode *inode,struct file *file)
+{
+	assert(!bl_access && bl_files);
+	assert(bl8000_kms_rate_begin()==-EBUSY);
+	return 0;
+}
+
+struct bl8000_pwm {bool lit, blanked;};
+static struct bl8000_pwm pwm;
+static int bl8000_level(struct bl8000_pwm *bl)
+{
+	assert(bl==&pwm && !irq_masked);
+	return duty;
+}
+/* LIGHT */
+#define BL_WIDTH 1080U
+#define BL_HEIGHT 2460U
+#define BL_PITCH 4352U
+#define BL_FRAME (BL_PITCH*2464U)
+#define BL_BYTES (BL_PITCH*BL_HEIGHT)
+static unsigned char memory[3*BL_FRAME],last_copy[BL_BYTES];
+static unsigned int slots,pauses;
+static unsigned int bl8000_scanout_slots(void) {return slots;}
+#define cond_resched() do { assert(!irq_masked); pauses++; } while (0)
+struct bl8000_fb {
+	bool connected,info,first_frame,kms_front,preview;
+	int result;
+	unsigned char *vram,*staging;
+	struct {unsigned int size;} layout;
+};
+static struct bl8000_fb main_fb;
+static DEFINE_MUTEX(scan_lock);
+/* CONSOLE */
+
+static DEFINE_MUTEX(plane_lock);
+static int bl8000_rate_planes_check(void)
+{
+	assert(plane_lock && link_lock && scan_lock && bl_access && light_lock);
+	assert(!irq_masked);
+	return bad_route ? -ESTALE : 0;
+}
+static int bl8000_rate_planes_begin(unsigned int hz)
+{
+	assert(!plane_lock && link_lock && scan_lock && bl_access && light_lock);
+	if (hz!=expected_hz || bad_route)
+		return -ESTALE;
+	mutex_lock(&plane_lock);
+	return 0;
+}
+static void bl8000_rate_planes_end(unsigned int hz)
+{
+	assert(plane_lock && link_lock && scan_lock && bl_access && light_lock);
+	expected_hz=hz;
+	mutex_unlock(&plane_lock);
+}
+static int bl8000_rate_bandwidth(const struct bl8000_panel_mode *m)
+{
+	assert(plane_lock && link_lock && scan_lock && bl_access && light_lock);
+	assert(m->data_rate_mbps==876 && !irq_masked);
+	bw_calls++;
+	if (bw_calls==bw_slow)
+		now+=1001;
+	if (bw_calls==bw_power)
+		lost_power=true;
+	if (bad_bw || bw_calls==bw_failure)
+		return -EAGAIN;
+	bw_vfp=m->vfp;
+	bw_time=now;
+	return 0;
+}
+/* CONTROLS */
+
+#define R(a) rdma[(a)/4]
+#define D(a) dsi[(a)/4]
+
+static u32 row_at(u64 us)
+{
+	if (uneven_input) {
+		/* 120, 60, 120 Hz in each group average to 90 Hz. */
+		u32 t = (us - 1000000) % 33333;
+		if (t >= 25000)
+			t -= 25000;
+		else if (t >= 8333)
+			t -= 8333;
+		return t < 8071 ? t * 3048 / 10000 : 2460;
+	}
+	const u32 t=((us+scan_phase)*scan_hz)%1000000;
+	const u32 y=t*304800ULL/scan_hz/1000000;
+	return y < 2460 ? y : blank_zero ? 0 : 2460;
+}
+
+static u32 readl(const void *addr)
+{
+	assert(link_lock && !lost_power);
+	reads++;
+	if (addr==&R(RDMA_OUT_Y))
+		return row_frozen ? 405 : row_at(now);
+	if (addr==&D(DSI_VM_STATE))
+		return vm_frozen ? 0x20 : (now/37%2) ? 0x20 : 0x40;
+	return *(const u32 *)addr;
+}
+
+static u32 rate_of(u32 vfp)
+{
+	switch (vfp) {
+	case 40: return 120;
+	case 889: return 90;
+	case 2584: return 60;
+	default: assert(false); return 0;
+	}
+}
+static u32 pending;
+static void writel(u32 val,void *addr)
+{
+	assert(link_lock && light_lock && scan_lock && bl_access && !bl_files);
+	assert(plane_lock && refresh_lock && irq_masked && !bad_route && !lost_power);
+	assert(addr==&D(DSI_VFP) && row_at(now)>=32 && row_at(now)<615);
+	assert(val!=D(DSI_VFP));
+	assert(bw_vfp==val && now-bw_time<1000);
+	u32 hz=rate_of(val);
+	writes++;
+	if (injected==NO_WRITE || (injected==ROLLBACK_FAIL && writes==2))
+		return;
+	if (injected==DELAYED) {
+		pending=val;
+		return;
+	}
+	D(DSI_VFP)=val;
+	if (writes==1 && (injected==WRONG_RATE || injected==ROLLBACK_FAIL))
+		return;
+	scan_hz=hz;
+	if (writes==1 && injected==BAD_READBACK)
+		D(DSI_VFP)=0xffffffff;
+}
+static void usleep_range(unsigned int a,unsigned int b)
+{
+	assert(!irq_masked && plane_lock && link_lock && a<=b);
+	assert(!bl_files && scan_lock && light_lock && refresh_lock);
+	now+=delay_us ? delay_us : a + now%(b-a+1);
+	if (interleave) {
+		char buf[PAGE_SIZE];
+		assert(bl_open(NULL,NULL)==-EBUSY);
+		assert(bl8000_light_begin()==-EBUSY && light_lock);
+		assert(bl8000_console_begin()==-EBUSY && scan_lock);
+		assert(refresh_store(NULL,NULL,"90",2)==-EBUSY);
+		assert(refresh_show(NULL,NULL,buf)>0);
+		assert(strstr(buf,"available=0 live=0 stage=busy"));
+		interleave=false;
+	}
+	if (injected==SCHED_GAP) now+=1550;
+	if (injected==NO_MOVE) row_frozen=true;
+}
+static void msleep(unsigned int ms)
+{
+	assert(!irq_masked && plane_lock && link_lock && ms==25);
+	now+=1000*ms;
+	if (pending) {
+		D(DSI_VFP)=pending;
+		scan_hz=rate_of(pending);
+		pending=0;
+	}
+	if (writes==1) {
+		if (injected==LOST_POWER) lost_power=true;
+		if (injected==STALE_ROUTE) bad_route=true;
+		if (injected==STOP_SCAN) row_frozen=true;
+		if (injected==UNRELATED_VFP) D(DSI_VFP)=777;
+		if (injected==NEW_UNDERFLOW) R(RDMA_INTSTA)|=BIT(4);
+	}
+}
+static void udelay(unsigned int d)
+{
+	assert(!irq_masked && link_lock && d==8);
+	now+=d;
+	if (injected==WINDOW_LOST) now+=8400;
+	if (injected==VM_COLLISION) D(DSI_START)=DSI_VM_START;
+	if (injected==INVALID_DSI) D(DSI_INTSTA)=U32_MAX;
+}
+
+static void clean(void)
+{
+	assert(!irq_masked && !plane_lock && !link_lock && !scan_lock &&
+	       !light_lock && !refresh_lock && !bl_access && !device.mode_config.mutex);
+}
+static void prepare(int panel,bool lk)
+{
+	clean();
+	assert(!bl_files);
+	now=1000000;
+	pending=scan_phase=delay_us=0;
+	duty=140;
+	admin=true;
+	uneven_input=false;
+	open_error=interleave=blank_zero=lost_power=bad_route=bad_bw=false;
+	vm_frozen=row_frozen=bl_unconfirmed=false;
+	injected=NONE;
+	reads=writes=reprobes=0;
+	bw_calls=bw_failure=bw_slow=bw_power=bw_vfp=0;
+	bw_time=0;
+	scan_hz=expected_hz=120;
+	memset(rdma,0,sizeof(rdma));
+	memset(dsi,0,sizeof(dsi));
+	memset(&gpio,0,sizeof(gpio));
+	gpio.regs[0x10/4]=gpio.regs[0x110/4]=BIT(8);
+	gpio.regs[0x30/4]=gpio.regs[0x130/4]=BIT(6)|BIT(12)|BIT(13);
+	D(DSI_CON)=lk?BIT(24):BIT(1);
+	D(DSI_MODE)=2;
+	D(DSI_TXRX)=lk?0x1003c:0x3c;
+	D(DSI_PHY_LCCON)=0x1f1f01;
+	D(DSI_PS)=0x2c050438;
+	D(DSI_SIZE)=0x099c0168;
+	D(DSI_VM_CMD_CON)=0x21;
+	D(DSI_VSA)=2;
+	D(DSI_VBP)=38;
+	D(DSI_VACT)=2460;
+	D(DSI_VFP)=40;
+	D(DSI_HSA_WC)=8;
+	D(DSI_HBP_WC)=lk||panel==BL8000_PANEL_LS?68:56;
+	D(DSI_HFP_WC)=lk||panel==BL8000_PANEL_LS?56:44;
+	D(DSI_INTSTA)=0x80000790;
+	R(RDMA_GLOBAL_CON)=0x101;
+	R(RDMA_SIZE0)=1080;
+	R(RDMA_SIZE1)=2460;
+	R(RDMA_GMC0)=0x83cb03a6;
+	R(RDMA_GMC1)=0x83a6035b;
+	R(RDMA_FIFO_CON)=0x88c00000;
+	R(RDMA_FIFO_MIN)=0x114;
+	R(RDMA_INTSTA)=0x67;
+	lcd=(struct bl8000_link){.dsi=dsi,.rdma=rdma,.gpio=&gpio,.panel=panel,
+		.state=lk?LINK_VIDEO_ONLY:LINK_ON,.read_only=lk};
+	mutex_lock(&link_lock);
+	capture_timing(&lcd);
+	lcd.mode=video_mode(&lcd);
+	mutex_unlock(&link_lock);
+	assert(lcd.mode && lcd.mode->hz==120);
+	rate=(struct bl8000_refresh){.stage="inherited",.rollback="none",.vram_match=-1};
+	pwm=(struct bl8000_pwm){.lit=true};
+	main_pwm=&pwm;
+	slots=1;
+	pauses=0;
+	main_fb=(struct bl8000_fb){.connected=true,.info=true,.first_frame=true,
+		.vram=memory,.staging=last_copy,.layout={sizeof(memory)}};
+	assert(!bl8000_display_mode(&kms.mode));
+}
+
+static const char *status(void)
+{
+	static char buf[PAGE_SIZE];
+	const int old=writes;
+	const u64 before=now;
+	const int len=refresh_show(NULL,NULL,buf);
+
+	assert(len>0 && len==(int)strlen(buf) && len<480 && buf[len-1]=='\n');
+	assert(old==writes && before==now);
+	return buf;
+}
+
+static int request(const char *cmd)
+{
+	int rc=refresh_store(NULL,NULL,cmd,strlen(cmd));
+
+	if (rc<0)
+		return rc;
+	assert((size_t)rc==strlen(cmd));
+	return 0;
+}
+
+static void test_switch(void)
+{
+	const char *cmds[]={"measure","60\n","90","120","90","60","restore\n","120"};
+	const unsigned int rates[]={120,60,90,120,90,60,120,120};
+	const unsigned int periods[]={70,91,117,120,151};
+	for (int panel=1;panel<=2;panel++) {
+		for (int lk=0;lk<2;lk++) {
+			for (unsigned i=0;i<ARRAY_SIZE(periods);i++) {
+				prepare(panel,lk);
+				blank_zero=!!(i&1);
+				interleave=true;
+				scan_phase=1031*i;
+				delay_us=periods[i];
+				assert(strstr(status(),"available=1 hz=120 boot_hz=120 vfp=40 measured_mhz=0"));
+				assert(strstr(status(),"eligible=1 applied_hz=120"));
+				assert(strstr(status(),"rdma_uf=0 rdma_abnormal=0 dsi_uf=0 dsi_relay=0 fifo_min=276"));
+				struct bl8000_timing boot=lcd.boot;
+				u32 total=0;
+				for (unsigned j=0;j<ARRAY_SIZE(rates);j++) {
+					const u32 hz=rates[j];
+					const bool change=expected_hz!=hz;
+					const u64 start=now;
+					int rc=request(cmds[j]);
+					if (rc)
+						fprintf(stderr,"switch %s returned %d: %s",cmds[j],rc,status());
+					assert(!rc);
+					clean();
+					total+=change;
+					assert(now-start<205000 && !interleave);
+					assert(expected_hz==hz && scan_hz==hz);
+					assert(lcd.mode->hz==hz && lcd.last.vfp==D(DSI_VFP));
+					assert(rate.measured_mhz>hz*980 && rate.measured_mhz<hz*1020);
+					assert(rate.at_ns && !rate.blocked && !rate.error);
+					assert(rate.vram_match==(!j?1:-1));
+					assert(rate.changes==total && rate.switched==change);
+					assert(rate.submitted==change && rate.write_ok==change);
+					assert(rate.allowed==change);
+					assert(writes==(int)total && reprobes==(int)total);
+					assert(bw_calls==2*total);
+					assert(kms.mode.vrefresh==(int)hz);
+					assert(!memcmp(&boot,&lcd.boot,sizeof(boot)));
+					assert(strstr(status(),"live=1 read_err=0 eligible=1"));
+				}
+				assert(R(RDMA_INTSTA)==0x67 && D(DSI_INTSTA)==0x80000790);
+				assert(D(DSI_VFP)==40 && rate.changes==6);
+			}
+		}
+	}
+}
+
+static void test_rejections(void)
+{
+	const char *bad[]={"","go","0","1","60Hz","59","61","-90"," 60","60 ","060","120\n\n","measure ","restore 0"};
+	prepare(2,true);
+	for (unsigned i=0;i<ARRAY_SIZE(bad);i++)
+		assert(request(bad[i])==-EINVAL);
+	assert(refresh_store(NULL,NULL,"60\0foo",6)==-EINVAL);
+	admin=false;
+	assert(request("60")==-EPERM && !writes);
+	admin=true;
+	open_error=true;
+	assert(bl_open(NULL,NULL)==-ENOMEM && !bl_files);
+	open_error=false;
+	assert(!bl_open(NULL,NULL) && !bl_open(NULL,NULL) && bl_files==2);
+	assert(request("90")==-EBUSY && !writes);
+	assert(!bl_release(NULL,NULL) && request("90")==-EBUSY);
+	assert(!bl_release(NULL,NULL) && !bl_files);
+	main_fb.preview=true;
+	assert(request("60")==-EBUSY && !writes);
+	main_fb.preview=false;
+	main_fb.kms_front=true;
+	assert(request("60")==-EBUSY && !writes);
+	main_fb.kms_front=false;
+	main_fb.connected=false;
+	assert(request("60")==-ENODEV && !writes);
+	main_fb.connected=true;
+	main_fb.first_frame=false;
+	assert(request("60")==-ENOLINK && !writes);
+	main_fb.first_frame=true;
+	main_pwm=NULL;
+	assert(request("60")==-ENODEV && !writes);
+	main_pwm=&pwm;
+	mutex_lock(&light_lock);
+	assert(request("60")==-EBUSY);
+	mutex_unlock(&light_lock);
+	pwm.lit=false;
+	assert(request("90")==-EAGAIN);
+	pwm.lit=true;
+	pwm.blanked=true;
+	assert(request("60")==-EAGAIN);
+	pwm.blanked=false;
+	duty=0;
+	assert(request("60")==-EAGAIN);
+	duty=-EIO;
+	assert(request("60")==-EIO);
+	duty=120;
+	assert(!writes);
+	/* Polling while changing, or after power loss, must not read MMIO. */
+	int seen=reads;
+	mutex_lock(&link_lock);
+	assert(strstr(status(),"available=0"));
+	mutex_unlock(&link_lock);
+	lost_power=true;
+	assert(strstr(status(),"available=0") && strstr(status(),"live=0"));
+	assert(request("60")==-EHOSTDOWN);
+	assert(reads==seen && !writes);
+	lost_power=false;
+	bad_bw=true;
+	assert(request("60")==-EAGAIN && !writes);
+	bad_bw=false;
+	bad_route=true;
+	assert(request("60")==-ESTALE && !writes);
+	bad_route=false;
+	for (unsigned i=0;i<4;i++) {
+		static const u32 flags[]={BIT(4),BIT(3),BIT(12),BIT(14)};
+		static const char *const name[]={"rdma_uf=1","rdma_abnormal=1","dsi_uf=1","dsi_relay=1"};
+		u32 *irq=i<2?&R(RDMA_INTSTA):&D(DSI_INTSTA);
+		*irq|=flags[i];
+		assert(strstr(status(),name[i]) && strstr(status(),"eligible=0"));
+		assert(request("60")==-EIO && !writes);
+		assert(!request("measure") && rate.measured_mhz>118000 && !writes);
+		assert(*irq&flags[i]);
+		*irq&=~flags[i];
+	}
+	const u32 regs[]={DSI_CON,DSI_MODE,DSI_TXRX,DSI_PHY_LCCON,DSI_VFP,DSI_VSA,DSI_VBP,
+		DSI_VACT,DSI_PS,DSI_SIZE,DSI_VM_CMD_CON,DSI_HSA_WC,DSI_HBP_WC,DSI_HFP_WC};
+	for (unsigned i=0;i<ARRAY_SIZE(regs);i++) {
+		D(regs[i])^=1;
+		assert(request("60")<0 && !writes);
+		D(regs[i])^=1;
+	}
+	gpio.regs[0x130/4]=0;
+	assert(request("90")==-ENOLINK && !writes);
+	clean();
+}
+
+static void test_vram(void)
+{
+	prepare(2,true);
+	assert(strstr(status(),"vram_match=-1") && !pauses);
+	memory[BL_PITCH-1]=1; /* Invisible padding. */
+	memory[BL_FRAME]=1;   /* Never inspect the auxiliary overlay. */
+	assert(!request("measure") && rate.vram_match==1 && pauses);
+	pauses=0;
+	assert(strstr(status(),"vram_match=1") && !pauses);
+	memory[BL_BYTES-BL_PITCH+BL_WIDTH*4-1]=1;
+	assert(request("measure")==-EIO && rate.vram_match==0);
+	assert(strstr(status(),"stage=vram error=-5") && !writes);
+	memory[BL_BYTES-BL_PITCH+BL_WIDTH*4-1]=0;
+	slots=4;
+	assert(!request("measure") && rate.vram_match==1);
+	memory[2*BL_FRAME+1]=1;
+	assert(request("measure")==-EIO && rate.vram_match==0);
+	memory[2*BL_FRAME+1]=0;
+	last_copy[101]=1;
+	assert(request("measure")==-EIO && rate.vram_match==0);
+	last_copy[101]=0;
+	main_fb.layout.size=2*BL_FRAME+BL_BYTES-1;
+	assert(request("measure")==-ERANGE && rate.vram_match==-1);
+	main_fb.layout.size=sizeof(memory);
+	slots=0;
+	assert(request("measure")==-ENOLINK && rate.vram_match==-1);
+	slots=5;
+	assert(request("measure")==-ENOLINK && rate.vram_match==-1);
+	slots=1;
+	assert(!request("measure") && rate.vram_match==1);
+	lost_power=true;
+	assert(strstr(status(),"vram_match=-1"));
+	lost_power=false;
+	pauses=0;
+	assert(!request("90") && !pauses && rate.vram_match==-1);
+	assert(!request("90") && !pauses && rate.vram_match==-1);
+	assert(!request("restore") && !pauses && rate.vram_match==-1);
+	memory[BL_PITCH-1]=memory[BL_FRAME]=0;
+	clean();
+}
+
+static void test_faults(void)
+{
+	for (unsigned i=NO_WRITE;i<=BAD_READBACK;i++) {
+		prepare(2,true);
+		injected=(enum fault)i;
+		int rc=request("60");
+		clean();
+		if (i==DELAYED) {
+			assert(!rc && rate.switched && writes==1 && expected_hz==60);
+			assert(!request("restore") && writes==2 && expected_hz==120);
+			continue;
+		}
+		if (rc>=0)
+			fprintf(stderr,"fault %u wrongly accepted: %s",i,status());
+		assert(rc<0 && !rate.switched && !rate.changes && !reprobes);
+		assert(kms.mode.vrefresh==120 && rate.error==rc);
+		if (i==LOST_POWER || i==UNRELATED_VFP || i==STALE_ROUTE ||
+		    i==STOP_SCAN || i==ROLLBACK_FAIL || i==BAD_READBACK) {
+			assert(rate.blocked && !lcd.mode && !expected_hz);
+			assert(!strcmp(rate.rollback,"failed") && rate.recovery);
+			assert(bl_unconfirmed && bl_open(NULL,NULL)==-EIO);
+			assert(request("restore")==-EIO && writes==(i==ROLLBACK_FAIL?2:1));
+			assert(lcd.read_only && lcd.state==LINK_VIDEO_ONLY);
+			assert(!rate.measured_mhz && !rate.at_ns);
+		} else if (i==NEW_UNDERFLOW || i==WRONG_RATE || i==NO_WRITE) {
+			assert(!rate.blocked && rate.submitted && !strcmp(rate.rollback,"ok"));
+			assert(expected_hz==120 && !rate.recovery && lcd.mode->hz==120);
+			assert(rate.measured_mhz>118000 && rate.at_ns);
+			assert(D(DSI_VFP)==40 && writes==(i==NO_WRITE?1:2));
+			if (i==NEW_UNDERFLOW) {
+				assert(strstr(status(),"rdma_uf=1"));
+				assert(request("90")==-EIO && writes==2);
+			}
+			if (i==WRONG_RATE)
+				assert(rate.failed_mhz>118000 && rate.write_ok);
+		} else {
+			assert(!rate.blocked && !rate.submitted && !writes);
+		}
+	}
+	prepare(2,true);
+	vm_frozen=true;
+	assert(request("90")==-ENOLINK && !writes);
+	vm_frozen=false;
+	assert(!request("90"));
+	uneven_input=true;
+	assert(request("measure")==-ERANGE && !rate.submitted && !rate.switched);
+	assert(rate.measured_mhz>88000 && rate.measured_mhz<92000);
+	uneven_input=false;
+	R(RDMA_INTSTA)|=BIT(4);
+	assert(request("120")==-EIO && writes==1);
+	assert(!request("restore") && expected_hz==120 && writes==2);
+	assert(R(RDMA_INTSTA)&BIT(4));
+	clean();
+}
+
+static void test_bw_window(void)
+{
+	prepare(2,true);
+	bw_failure=2;
+	assert(request("90")==-EAGAIN && bw_calls==2 && !writes);
+	assert(!strcmp(rate.stage,"bandwidth-final"));
+	assert(!rate.allowed && !rate.submitted && !rate.blocked);
+	assert(!rate.switched && !rate.recovery && !bl_unconfirmed);
+	assert(rate.measured_mhz && expected_hz==120 && kms.mode.vrefresh==120);
+	assert(!request("90") && writes==1 && expected_hz==90);
+	bw_failure=bw_calls+2;
+	assert(request("restore")==-EAGAIN && writes==1 && !rate.blocked);
+	assert(!rate.allowed && !rate.submitted && expected_hz==90);
+	assert(!request("restore") && writes==2 && expected_hz==120);
+	clean();
+
+	prepare(1,false);
+	bw_slow=2;
+	assert(request("60")==-EAGAIN && !writes && !rate.submitted);
+	assert(!strcmp(rate.stage,"window") && !rate.blocked);
+	clean();
+
+	prepare(2,true);
+	bw_power=2;
+	assert(request("60")==-EHOSTDOWN && !writes && !rate.submitted);
+	assert(lost_power && !rate.blocked);
+	clean();
+
+	prepare(2,true);
+	injected=NEW_UNDERFLOW;
+	bw_failure=3;
+	assert(request("60")==-EIO && bw_calls==3 && writes==1);
+	assert(rate.submitted && rate.blocked && !rate.switched);
+	assert(!strcmp(rate.stage,"verify") && rate.recovery==-EAGAIN);
+	assert(!strcmp(rate.rollback,"failed") && !expected_hz);
+	assert(bl_unconfirmed && !lcd.mode && bl_open(NULL,NULL)==-EIO);
+	assert(request("restore")==-EIO && writes==1 && !reprobes);
+	clean();
+
+	prepare(1,true);
+	injected=NO_WRITE;
+	bw_failure=3;
+	assert(request("60")==-ESTALE && bw_calls==2 && writes==1);
+	assert(!rate.blocked && !rate.recovery && !strcmp(rate.rollback,"ok"));
+	assert(expected_hz==120 && !bl_unconfirmed && !reprobes);
+	clean();
+}
+
+int main(void)
+{
+	test_switch();
+	test_rejections();
+	test_vram();
+	test_faults();
+	test_bw_window();
+	puts("BL8000 refresh: 160 LS/DJ requests, cadence, dark screen, DRM exclusion, preview, visible rows, IRQ faults, DVFSRC recheck and rollback passed.");
+	return 0;
+}

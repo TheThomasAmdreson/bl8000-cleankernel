@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdbool.h>
+#include <string.h>
+#include <sys/types.h>
+#include <errno.h>
+typedef uint32_t u32;
+#define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
+#define IS_ENABLED(x) 1
+#define __init
+#define EPROBE_DEFER 517
+#define OF_POPULATED 1
+#define DL_FLAG_AUTOREMOVE_CONSUMER 2
+#define PHY_TYPE_USB2 3
+#define PHY_TYPE_USB3 4
+#define PAGE_SIZE 4096
+#define dev_warn(d,...) ((void)0)
+#define dev_err(d,...) ((void)0)
+#define IS_ERR(v) ((uintptr_t)(v)>=(uintptr_t)-4095)
+#define PTR_ERR(v) ((int)(intptr_t)(v))
+#define ERR_PTR(v) ((void *)(intptr_t)(v))
+#define scnprintf snprintf
+#define kbasename(s) (s)
+struct resource { unsigned start,size; };
+struct device_node { const char *full_name,*name; struct device_node *parent; };
+struct device { struct device_node *of_node; bool driver; void *data; };
+struct device_attribute;
+struct platform_device { struct device dev; };
+struct of_phandle_args {struct device_node *np;int args_count;u32 args[1];};
+struct reset_control {int id;};
+struct ufs_mtk_host {bool lk_handoff,unipro_lpm;struct reset_control *hci_rst,*crypto_rst,*unipro_rst;};
+struct ufs_hba {struct ufs_mtk_host *host;};
+enum ufs_notify_change_status {PRE_CHANGE,POST_CHANGE};
+struct regulator {bool enabled;};
+struct phy {bool init,on;};
+struct ssusb_mtk {
+    struct device *dev;bool mt6877,bl8000,usb2_only,phys_on,clks_on;
+    int num_phys,u3p_dis_msk;struct phy **phys;
+    struct regulator *vusb33;
+    struct {bool is_u3_drd;struct regulator *vbus;} otg_switch;
+    unsigned *ippc_base;
+};
+static struct device_node bus={"syscon@10001000","mediatek,mt6877-infracfg_ao",NULL};
+static struct device_node fake_bank={"reset-controller","ti,syscon-reset",&bus};
+static struct device_node tphy={"tphy","mediatek,generic-tphy-v2",NULL};
+static struct device_node u2={"u2","phy",&tphy},u3={"u3","phy",&tphy};
+static struct device_node usb={"usb0@11201000","mediatek,mtu3",NULL};
+static struct device_node ufs={"ufs","ufs",NULL};
+static struct platform_device fake_supplier={.dev={&fake_bank,true,NULL}};
+static struct reset_control lines[]={{0},{1},{2}};
+static unsigned dt[]={
+    0x130,15,0x134,15,0,0,28,0x140,7,0x144,7,0,0,28,0x150,21,0x154,21,0,0,28
+};
+static int populated,busy,links,wrong,declared,fail_get=-1,fail_assert=-1,fail_release=-1,bad_phy=-1;
+static int order[12],steps,delay,init_count,locks;
+static bool bl8000_usb2_only,fail_link;
+static struct regulator regulator;
+static struct regulator *supply_ptr;
+#define of_machine_is_compatible(n) (!strcmp(n,"mediatek,MT6877"))
+#define of_device_is_compatible(n,k) (!strcmp((n)->name,k))
+#define of_device_is_available(n) ((n)!=NULL)
+#define of_find_node_by_path(k) (&fake_bank)
+#define of_get_child_by_name(n,k) (&fake_bank)
+#define of_node_put(n) ((void)0)
+#define of_node_check_flag(n,x) (populated)
+#define of_find_property(n,p,len) ((n)==&ufs||declared)
+#define of_property_read_u32(n,k,out) (*(out)=1,0)
+#define of_property_count_u32_elems(n,k) ((int)ARRAY_SIZE(dt))
+#define of_property_read_u32_array(n,k,out,l) (memcpy(out,dt,sizeof dt),0)
+#define of_count_phandle_with_args(n,k,c) ((n)==&usb?2:3)
+#define of_find_device_by_node(n) (populated?&fake_supplier:NULL)
+#define device_is_registered(d) (populated)
+#define put_device(d) ((void)0)
+#define resource_size(r) ((r)->size)
+#define ufshcd_get_variant(h) ((h)->host)
+#define dev_to_ssusb(d) ((d)->data)
+#define devm_regulator_get(d,n) (&regulator)
+#define devm_regulator_get_optional(d,n) supply_ptr
+#define of_platform_device_create(n,id,p) (populated++, &fake_supplier)
+static bool device_trylock(struct device *d){
+    if(busy)return false;
+    assert(!locks++);return true;
+}
+static void device_unlock(struct device *d){assert(locks--==1);}
+static int device_link_add(struct device *a,struct device *b,int flags){
+    assert(locks&&flags==2);return !fail_link && ++links;
+}
+static int of_address_to_resource(struct device_node *np,int i,struct resource *r){
+    if(np==&bus)*r=(struct resource){0x10001000,4096};
+    else if(np==&usb)*r=i?(struct resource){0x11203e00,256}:(struct resource){0x11201000,0x2e00};
+    else if(np==&u2)*r=(struct resource){0x11e40000,0x700};
+    else if(np==&u3)*r=(struct resource){0x11e40700,0x900};
+    else return -EINVAL;
+    return 0;
+}
+static int of_parse_phandle_with_args(struct device_node *np,const char *k,const char *c,int i,struct of_phandle_args *spec){
+    spec->args_count=1;
+    spec->np=np==&usb?(i?&u3:&u2):&fake_bank;
+    spec->args[0]=i+(np==&usb?3:0)+wrong;
+    return 0;
+}
+static int of_property_match_string(struct device_node *np,const char *k,const char *name){
+    return !strcmp(name,"hci_rst")?0:!strcmp(name,"unipro_rst")?1:!strcmp(name,"crypto_rst")?2:-1;
+}
+static struct reset_control *devm_reset_control_get_exclusive(struct device *dev,const char *name){
+    int i=of_property_match_string(&ufs,NULL,name);
+    assert(i>=0&&links);return fail_get==i?ERR_PTR(-EPROBE_DEFER):&lines[i];
+}
+static int reset_control_assert(struct reset_control *c){
+    order[steps++]=c->id+1;return c->id==fail_assert?-EIO:0;
+}
+static int reset_control_deassert(struct reset_control *c){
+    order[steps++]=-c->id-1;return c->id==fail_release?-EIO:0;
+}
+static void usleep_range(int a,int b){assert(a==100&&b==110);delay++;}
+static int phy_init(struct phy *phy){
+    assert(!phy->init);phy->init=1;init_count++;return 0;
+}
+static void phy_exit(struct phy *phy){assert(phy->init&&!phy->on);phy->init=0;}
+static int phy_power_on(struct phy *phy){
+    assert(phy->init&&!phy->on);
+    if(bad_phy==init_count)return -EIO;
+    phy->on=true;return 0;
+}
+static void phy_power_off(struct phy *phy){assert(phy->on);phy->on=false;}
+static int regulator_enable(struct regulator *r){assert(r&&!r->enabled);r->enabled=true;return 0;}
+static int regulator_disable(struct regulator *r){assert(r&&r->enabled);r->enabled=false;return 0;}
+static int ssusb_clks_enable(struct ssusb_mtk *s){assert(!s->clks_on);s->clks_on=true;return 0;}
+static void ssusb_clks_disable(struct ssusb_mtk *s){assert(s->clks_on);s->clks_on=false;}
+#define mtu3_setbits(b,a,m) ((b)[a]|=(m))
+#define mtu3_clrbits(b,a,m) ((b)[a]&=~(m))
+#define U3D_SSUSB_IP_PW_CTRL0 0
+#define U3D_SSUSB_IP_PW_CTRL2 1
+#define SSUSB_IP_SW_RST 1
+#define SSUSB_IP_DEV_PDN 1
+#define SSUSB_U3_CTRL(n) (2+(n))
+#define SSUSB_U3_PORT_PDN 2
+#define SSUSB_U3_PORT_DIS 4
+#define SSUSB_U3_PORT_DUAL_MODE 8
+#define udelay(n) assert((n)==1)
+
+/* FUNCTIONS */
+
+int main(void)
+{
+    struct device consumer={&ufs,true,NULL}, controller={&usb,true,NULL};
+    struct platform_device top={.dev={&bus,true,NULL}};
+    struct ufs_mtk_host host={.lk_handoff=true};
+    struct ufs_hba hba={&host};
+    const int sequence[]={1,3,2,-2,-3,-1};
+    assert(ufs_mtk_get_resets(&consumer,&host)==-EPROBE_DEFER);
+    for(unsigned i=0;i<ARRAY_SIZE(dt);i++){
+        dt[i]^=1;mt6877_ifrao_reset_child(&top);assert(!populated);dt[i]^=1;
+    }
+    mt6877_ifrao_reset_child(&top);mt6877_ifrao_reset_child(&top);assert(populated==1);
+    busy=1;assert(ufs_mtk_get_resets(&consumer,&host)==-EPROBE_DEFER);busy=0;
+    fail_link=true;assert(ufs_mtk_get_resets(&consumer,&host)==-EINVAL);fail_link=false;
+    wrong=1;assert(ufs_mtk_get_resets(&consumer,&host)==-EINVAL&&!ssusb_bl8000_phys(&usb));wrong=0;
+    for(int i=0;i<3;i++){
+        fail_get=i;assert(ufs_mtk_get_resets(&consumer,&host)==-EPROBE_DEFER);
+        assert(!host.hci_rst&&!host.crypto_rst&&!host.unipro_rst&&!locks);
+    }
+    fail_get=-1;assert(!ufs_mtk_get_resets(&consumer,&host));
+    assert(!ufs_mtk_hce_enable_notify(&hba,POST_CHANGE)&&!steps);
+    assert(!ufs_mtk_hce_enable_notify(&hba,PRE_CHANGE)&&!steps);
+    assert(!ufs_mtk_hce_enable_notify(&hba,PRE_CHANGE)&&steps==6&&delay==1);
+    assert(!memcmp(order,sequence,sizeof(sequence)));
+    host.unipro_lpm=true;steps=0;assert(!ufs_mtk_hce_enable_notify(&hba,PRE_CHANGE)&&!steps);
+    host.unipro_lpm=false;
+    fail_assert=1;assert(ufs_mtk_hce_enable_notify(&hba,PRE_CHANGE)==-EIO);
+    assert(steps==5&&order[3]==-3&&order[4]==-1);
+    steps=0;fail_assert=-1;fail_release=2;
+    assert(ufs_mtk_hce_enable_notify(&hba,PRE_CHANGE)==-EIO&&steps==6);
+    assert(ssusb_bl8000_phys(&usb));
+    for(unsigned limited=0;limited<2;limited++){
+        struct phy first={0},second={0},*phylist[]={&first,&second};
+        unsigned regs[3]={0,0,8};
+        char text[4096];
+        struct ssusb_mtk s={.dev=&controller,.phys=NULL};
+        controller.data=&s;
+        assert(bl8000_usb2_setup(limited?"1":"0")==1);
+        assert(bl8000_usb2_only==!!limited);
+        s.bl8000=s.mt6877=true;s.usb2_only=limited;s.ippc_base=regs;
+        s.num_phys=limited?1:2;s.phys=phylist;s.otg_switch.is_u3_drd=!limited;s.u3p_dis_msk=limited;
+        supply_ptr=ERR_PTR(-ENODEV);declared=0;
+        assert(!ssusb_supply(&s,"vusb33","vusb33-supply"));
+        declared=1;assert(IS_ERR(ssusb_supply(&s,"vbus","vbus-supply")));
+        declared=0;supply_ptr=ERR_PTR(-EPROBE_DEFER);
+        assert(PTR_ERR(ssusb_supply(&s,"vbus","vbus-supply"))==-EPROBE_DEFER);
+        supply_ptr=&regulator;assert(ssusb_supply(&s,"vusb33","vusb33-supply")==&regulator);
+        s.vusb33=limited?NULL:&regulator;
+        init_count=0;assert(!ssusb_rscs_init(&s));
+        assert(first.on&&second.on==!limited&&s.phys_on&&s.clks_on);
+        ssusb_ip_sw_reset(&s);
+        assert(regs[0]==0&&regs[1]==1&&regs[2]==(limited?6U:8U));
+        assert(port_profile_show(&controller,NULL,text)>0);
+        assert(strstr(text,limited?"profile=usb2 layout=bl8000 phys=1":"profile=dt layout=bl8000 phys=2"));
+        ssusb_rscs_exit(&s);
+        assert(!first.init&&!second.init&&!regulator.enabled&&!s.clks_on&&!s.phys_on);
+        init_count=0;bad_phy=s.num_phys;
+        assert(ssusb_rscs_init(&s)==-EIO);
+        assert(!first.init&&!second.init&&!regulator.enabled&&!s.clks_on&&!s.phys_on);
+        bad_phy=-1;
+    }
+    puts("UFS and USB: masked reset bank, supplier life cycle, cold handoff, optional rails, PHY scope and errors passed.");
+    return 0;
+}

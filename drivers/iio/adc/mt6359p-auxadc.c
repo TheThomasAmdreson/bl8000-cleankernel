@@ -97,8 +97,8 @@ static int mt6359p_adc_reset(struct mt6359p_auxadc *adc, bool bat_temp)
 	return regmap_update_bits(map, 0x110a, BIT(6), BIT(6));
 }
 
-static int mt6359p_adc_sample(struct mt6359p_auxadc *adc, unsigned int id,
-			      unsigned int *raw)
+static int mt6359p_adc_convert(struct mt6359p_auxadc *adc, unsigned int id,
+			       unsigned int *raw, bool recover)
 {
 	const struct mt6359p_auxadc_hw *hw = &mt6359p_channels[id];
 	unsigned int val, i;
@@ -114,19 +114,26 @@ static int mt6359p_adc_sample(struct mt6359p_auxadc *adc, unsigned int id,
 		if (ret)
 			return ret;
 		if (val & MT6359P_ADC_READY) {
-			adc->timeouts = 0;
+			if (recover)
+				adc->timeouts = 0;
 			*raw = val & (BIT(hw->resolution) - 1);
 			return 0;
 		}
 		usleep_range(100, 200);
 	}
 
-	if (++adc->timeouts == MT6359P_ADC_TIMEOUTS) {
+	if (recover && ++adc->timeouts == MT6359P_ADC_TIMEOUTS) {
 		ret = mt6359p_adc_reset(adc, false);
 		if (ret)
 			dev_err(adc->dev, "AUXADC reset failed: %d\n", ret);
 	}
 	return -ETIMEDOUT;
+}
+
+static int mt6359p_adc_sample(struct mt6359p_auxadc *adc, unsigned int id,
+			      unsigned int *raw)
+{
+	return mt6359p_adc_convert(adc, id, raw, true);
 }
 
 static int mt6359p_adc_mv(struct mt6359p_auxadc *adc, unsigned int id,
@@ -137,6 +144,46 @@ static int mt6359p_adc_mv(struct mt6359p_auxadc *adc, unsigned int id,
 
 	return div_u64(mv, cfg->denominator) >> mt6359p_channels[id].resolution;
 }
+
+#ifdef CONFIG_MT6359P_BL8000_BATTERY
+/*
+ * Explicit battery snapshot only. Do not mutate the IIO timeout counter,
+ * use the BAT_TEMP recovery filter or reset a shared converter here.
+ */
+int mt6359p_battery_adc_mv(struct mt6359p_auxadc *adc, unsigned int id, int *mv)
+{
+	unsigned int raw;
+	int ret;
+
+	lockdep_assert_held(&adc->bus->lock);
+	if (adc->bus->suspended)
+		return -EBUSY;
+	if (id != MT6359P_ADC_BATADC && id != MT6359P_ADC_BAT_TEMP &&
+	    id != MT6359P_ADC_VBIF)
+		return -EINVAL;
+	ret = mt6359p_adc_convert(adc, id, &raw, false);
+	if (ret)
+		return ret;
+	if (!raw || raw == BIT(mt6359p_channels[id].resolution) - 1)
+		return -ERANGE;
+	*mv = mt6359p_adc_mv(adc, id, raw);
+	return *mv ? 0 : -ERANGE;
+}
+
+static int mt6359p_adc_add_battery(struct mt6359p_auxadc *adc)
+{
+	const struct mt6359p_auxadc_config *v, *t, *b;
+
+	v = &adc->config[MT6359P_ADC_BATADC];
+	t = &adc->config[MT6359P_ADC_BAT_TEMP];
+	b = &adc->config[MT6359P_ADC_VBIF];
+	if (v->numerator != 7 || v->denominator != 2 || v->average != 128 ||
+	    t->numerator != 5 || t->denominator != 2 || t->average != 8 ||
+	    b->numerator != 5 || b->denominator != 2 || b->average != 8)
+		return -EINVAL;
+	return mt6359p_battery_register(adc->dev, adc, adc->bus);
+}
+#endif
 
 /*
  * auxadc_bat_temp_cali (+0x859224) only filters processed samples.
@@ -386,6 +433,12 @@ static int mt6359p_adc_probe(struct platform_device *pdev)
 			dev_dbg(dev, "VBIF %d mV\n", vbif);
 		break;
 	}
+#ifdef CONFIG_MT6359P_BL8000_BATTERY
+	/* The optional meter must never take down the PMIC IIO provider. */
+	ret = mt6359p_adc_add_battery(adc);
+	if (ret)
+		dev_warn(dev, "battery sampler unavailable: %d\n", ret);
+#endif
 	return 0;
 }
 

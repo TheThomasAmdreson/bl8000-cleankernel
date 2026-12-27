@@ -57,6 +57,9 @@ int mt6877_dvfsrc_check_scp(unsigned int gear);
 struct mt6877_display_status {
 	u32 srt_units, hrt_units;
 	u32 request, level, target;
+	/* Lower OPP indices are faster. -1 means no stable mapping. */
+	int vcore_opp, ddr_opp, hrt_opp;
+	bool forced;
 };
 
 int mt6877_dvfsrc_display_status(struct mt6877_display_status *status);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* The factory fusb304 driver matches mediatek,fusb340 on the BL8000. */
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
@@ -11,24 +12,40 @@ struct fusb340 {
 	struct pinctrl *pins;
 	struct pinctrl_state *up;
 	struct pinctrl_state *down;
+	struct mutex lock;
+	enum typec_orientation orientation;
+	bool sleeping;
 };
 
 static int fusb304_switch_set(struct typec_switch *sw,
 			       enum typec_orientation orientation)
 {
 	struct fusb340 *mux = typec_switch_get_drvdata(sw);
+	int ret = 0;
 
+	mutex_lock(&mux->lock);
+	if (mux->sleeping && orientation != TYPEC_ORIENTATION_NONE) {
+		ret = -EBUSY;
+		goto out;
+	}
 	switch (orientation) {
 	case TYPEC_ORIENTATION_NORMAL:
-		return pinctrl_select_state(mux->pins, mux->up);
+		ret = pinctrl_select_state(mux->pins, mux->up);
+		break;
 	case TYPEC_ORIENTATION_REVERSE:
-		return pinctrl_select_state(mux->pins, mux->down);
+		ret = pinctrl_select_state(mux->pins, mux->down);
+		break;
 	case TYPEC_ORIENTATION_NONE:
 		/* No enable/disable pins on this selector. U3_EN is separate. */
-		return 0;
+		break;
 	default:
-		return -EINVAL;
+		ret = -EINVAL;
 	}
+	if (!ret)
+		mux->orientation = orientation;
+out:
+	mutex_unlock(&mux->lock);
+	return ret;
 }
 
 static int fusb304_probe(struct platform_device *pdev)
@@ -40,6 +57,7 @@ static int fusb304_probe(struct platform_device *pdev)
 	mux = devm_kzalloc(dev, sizeof(*mux), GFP_KERNEL);
 	if (!mux)
 		return -ENOMEM;
+	mutex_init(&mux->lock);
 	mux->pins = devm_pinctrl_get(dev);
 	if (IS_ERR(mux->pins))
 		return PTR_ERR(mux->pins);
@@ -68,6 +86,38 @@ static int fusb304_remove(struct platform_device *pdev)
 	return 0;
 }
 
+/* Image +0x7cfc8 and the board overlay provide only GPIO6 direction.
+ * Keep the selector passive until the TCPC qualifies a new attachment.
+ */
+static int __maybe_unused fusb304_suspend(struct device *dev)
+{
+	struct fusb340 *mux = dev_get_drvdata(dev);
+	int ret = 0;
+
+	if (!IS_ENABLED(CONFIG_BL8000_SYSTEM_SLEEP))
+		return 0;
+	if (!mutex_trylock(&mux->lock))
+		return -EBUSY;
+	if (mux->orientation == TYPEC_ORIENTATION_NONE)
+		mux->sleeping = true;
+	else
+		ret = -EBUSY;
+	mutex_unlock(&mux->lock);
+	return ret;
+}
+
+static int __maybe_unused fusb304_resume(struct device *dev)
+{
+	struct fusb340 *mux = dev_get_drvdata(dev);
+
+	mutex_lock(&mux->lock);
+	mux->sleeping = false;
+	mutex_unlock(&mux->lock);
+	return 0;
+}
+
+static SIMPLE_DEV_PM_OPS(fusb304_pm, fusb304_suspend, fusb304_resume);
+
 static const struct of_device_id fusb304_ids[] = {
 	{ .compatible = "mediatek,fusb340" },
 	{}
@@ -80,6 +130,7 @@ static struct platform_driver fusb304_driver = {
 	.driver = {
 		.name = "fusb340",
 		.of_match_table = fusb304_ids,
+		.pm = &fusb304_pm,
 	},
 };
 module_platform_driver(fusb304_driver);

@@ -26,6 +26,7 @@
 #include <linux/slab.h>
 #include <linux/export.h>
 #include <linux/suspend.h>
+#include <linux/soc/mediatek/mt6877-lpm.h>
 #include <linux/syscore_ops.h>
 #include <linux/swait.h>
 #include <linux/ftrace.h>
@@ -115,13 +116,13 @@ static void s2idle_enter(void)
 	trace_suspend_resume(TPS("machine_suspend"), PM_SUSPEND_TO_IDLE, false);
 }
 
-static void s2idle_loop(void)
+static int s2idle_loop(void)
 {
+	int error;
+
 	pm_pr_dbg("suspend-to-idle\n");
 
 	for (;;) {
-		int error;
-
 		dpm_noirq_begin();
 
 		/*
@@ -160,6 +161,7 @@ static void s2idle_loop(void)
 	}
 
 	pm_pr_dbg("resume from suspend-to-idle\n");
+	return error;
 }
 
 void s2idle_wake(void)
@@ -420,7 +422,14 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 		goto Devices_early_resume;
 
 	if (state == PM_SUSPEND_TO_IDLE && pm_test_level != TEST_PLATFORM) {
-		s2idle_loop();
+		/* The BL8000 wake routes are verified in device noirq.
+		 * Preserve refusal instead of reporting a completed cycle.
+		 * Keep the existing return convention on unrelated boards.
+		 */
+		if (IS_ENABLED(CONFIG_BL8000_SYSTEM_SLEEP))
+			error = s2idle_loop();
+		else
+			s2idle_loop();
 		goto Platform_early_resume;
 	}
 
@@ -534,6 +543,13 @@ int suspend_devices_and_enter(suspend_state_t state)
 
  Close:
 	platform_resume_end(state);
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	/* CPU-idle and .end callbacks return void in this kernel. Do not
+	 * silently lose a board-specific PSCI or display rollback failure.
+	 */
+	if (state == PM_SUSPEND_TO_IDLE)
+		error = mt6877_s2idle_result(s2idle_ops, error);
+#endif
 	pm_suspend_target_state = PM_SUSPEND_ON;
 	return error;
 

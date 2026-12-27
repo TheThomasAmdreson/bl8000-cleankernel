@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* No numeric MMIO or live devices. Parent and child probed synchronously. */
+#include <assert.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <string.h>
+#include <errno.h>
+#include <stdio.h>
+#include <sys/types.h>
+typedef uint32_t u32;
+#define CONFIG_BL8000_PORT_LAB 1
+#define MTU3_DRIVER_NAME "mtu3"
+#define PAGE_SIZE 4096
+#define EXTCON_USB_HOST 7
+#define MTK_PHY_NORMAL 0
+#define USB_DR_MODE_OTG 3
+#define USB_SPEED_UNKNOWN 0
+#define USB_SPEED_HIGH 3
+#define USB_STATE_CONFIGURED 7
+enum mtu3_vbus_id_state { MTU3_ID_FLOAT = 1, MTU3_ID_GROUND, MTU3_VBUS_OFF, MTU3_VBUS_VALID };
+#define MTU3_DR_FORCE_DEVICE 2
+#define MTU3_DR_FORCE_HOST 1
+#define container_of(ptr,type,field) ((type *)((char *)(ptr)-offsetof(type,field)))
+#define IS_ENABLED(x) (x)
+#define __iomem
+#define dev_dbg(d,...) ((void)0)
+#define READ_ONCE(a) (a)
+#define WRITE_ONCE(a,b) ((a)=(b))
+#define dev_err(d,...) ((void)0)
+#define IS_ERR_OR_NULL(a) (!(a))
+#define scnprintf snprintf
+#define kbasename(path) (path)
+#define spin_lock_irqsave(m,f) do { (f)=1; spin_lock(m); } while (0)
+#define spin_unlock_irqrestore(m,f) do { assert(f); spin_unlock(m); } while (0)
+static void spin_lock(int *v) { assert(!*v); *v=1; }
+static void spin_unlock(int *v) { assert(*v); *v=0; }
+#define mutex_lock spin_lock
+#define mutex_unlock spin_unlock
+static bool mutex_trylock(int *v){if(*v)return false; *v=1;return true;}
+enum usb_role {USB_ROLE_NONE, USB_ROLE_HOST, USB_ROLE_DEVICE};
+enum phy_mode {PHY_MODE_USB_HOST, PHY_MODE_USB_DEVICE};
+struct device_node { const char *full_name,*compat;struct device_node *parent; };
+struct device_driver {const char *name;};
+struct device {struct device_node *of_node;struct device *parent;struct device_driver *driver;int kobj;void *data;};
+struct device_attribute;
+struct resource { unsigned start,size; };
+struct of_phandle_args {struct device_node *np;u32 args[1];int args_count;};
+struct platform_device {struct device dev;};
+struct usb_role_switch {struct device *dev;};
+struct task_struct {int id;};
+struct mtu3 {int lock,irq,is_active,softconnect,max_speed; struct {int speed,state;} g;};
+struct otg_switch_mtk {void *vbus; bool is_u3_drd;};
+struct ssusb_link_snapshot {enum usb_role role;unsigned transitions;bool phys_on,clks_on;int error;};
+struct ssusb_mtk {
+    int snapshot_lock,dr_mode,u2_ports,u3_ports,host_clk,num_phys,dp_pullup_work;
+    struct device *dev;
+    struct mtu3 *u3d;
+    struct ssusb_link_snapshot snapshot;
+    bool bl8000,mt6877,clk_mgr,clks_on,phys_on,initial_host,is_host,host_cc2;
+    struct otg_switch_mtk otg_switch;
+    bool noise_still_tr;
+    u32 u3p_dis_msk;
+    void *ippc_base,*mac_base;
+    struct usb_role_switch *role_sw;
+    enum usb_role role;
+    int phys[2],host_error;
+    struct task_struct *host_caller;
+};
+struct mtk_extcon {int lock;bool attached,disconnect;enum usb_role role;struct device *controller;struct usb_role_switch *sw;int edev;};
+struct xhci_hcd_mtk {bool parent_power; int *vbus,*vusb33;struct device *dev;};
+static struct task_struct worker,other;
+static struct task_struct *current=&worker;
+static struct device_node parent={"usb0@11201000","mediatek,mtu3",NULL},node={"xhci0@11200000","mediatek,mtk-xhci",&parent},clock_node;
+static struct device_driver driver={"mtu3"},child_driver={"xhci-mtk"};
+static struct ssusb_mtk controller;
+static struct device usb={.of_node=&parent,.driver=&driver,.data=&controller};
+static struct platform_device child={.dev={&node,&usb,&child_driver,0,NULL}};
+static struct usb_role_switch sw={&usb};
+static struct mtu3 gadget;
+static int bl8000_route_lock;
+static struct mtk_extcon ext={.controller=&usb,.sw=&sw};
+static struct mtk_extcon *bl8000_route=&ext;
+static bool ready,active,child_alive,host_announced;
+static int dt_bad,fault,clock_refs,created,removed,sleeping,force,child_refs,child_lock,old_waits,phy_sets;
+static int cutoffs,mac_writes,final_sts1,final_sts2,u2_cycles,u3_cycles;
+static bool expired,stuck;
+static int ssusb_role_sw_set(struct device *,enum usb_role);
+static bool bl8000_vbus_ready(void){return ready&&active&&!expired;}
+static bool bl8000_vbus_active(void){return active;}
+static int bl8000_vbus_disable(void){
+    cutoffs++;ready=false;
+    if(fault==18){stuck=true;return -EIO;}
+    active=false;return 0;
+}
+static bool bl8000_xhci_owned_mock(struct device *dev);
+#define dev_to_ssusb(d) ((struct ssusb_mtk*)(d)->data)
+#define of_device_is_compatible(n,c) (!strcmp((n)->compat,c))
+#define of_get_available_child_count(n) (dt_bad==1?2:1)
+#define of_device_is_available(n) (dt_bad!=2)
+#define of_property_count_u32_elems(n,k) (!strcmp(k,"reg")?4:3)
+#define of_address_to_resource(n,i,r) (*(r)=(struct resource){0x11200000,dt_bad==3?0x100:0x1000},0)
+#define resource_size(r) ((r)->size)
+#define of_property_match_string(n,k,s) (dt_bad==4?-1:!strcmp(s,"host_ck")?3:0)
+#define of_property_read_u32_array(n,k,buf,len) ((buf)[0]=0,(buf)[1]=(dt_bad==5?128:129),(buf)[2]=4,0)
+#define of_find_property(n,k,l) (dt_bad==6)
+#define of_count_phandle_with_args(n,k,c) (dt_bad==7?0:1)
+static int of_parse_phandle_with_args(struct device_node *n,const char *k,const char *cells,int idx,struct of_phandle_args *out){
+    assert((n==&parent&&idx==3)||(n==&node&&idx==0));
+    if((dt_bad==8 && idx==3)||(dt_bad==9 && idx==0))return -EINVAL;
+    clock_refs++;
+    *out=(struct of_phandle_args){&clock_node,{dt_bad==10 && idx==0?50:51},1};
+    return 0;
+}
+static struct device_node *of_get_child_by_name(struct device_node *n,const char *name){
+    assert(n==&parent&&!strcmp(name,"xhci0"));return dt_bad==11?NULL:&node;
+}
+static void of_node_put(struct device_node *n){if(n==&clock_node)assert(clock_refs-->0);}
+static struct platform_device *of_find_device_by_node(struct device_node *n){
+    if(!child_alive||fault==6)return NULL;
+    child_refs++;return &child;
+}
+#define device_trylock(d) (fault!=7 && mutex_trylock(&child_lock))
+#define device_is_registered(d) (child_alive)
+#define device_is_bound(d) (fault!=8)
+#define device_unlock(d) mutex_unlock(&child_lock)
+static void put_device(struct device *d){assert(child_refs-->0);}
+static void sysfs_notify(void *k,const char *dir,const char *key){assert(!strcmp(key,"link_state"));}
+static int usb_role_switch_set_role(struct usb_role_switch *r,enum usb_role role){return ssusb_role_sw_set(r->dev,role);}
+static int extcon_set_state_sync(int dev,int id,bool on){assert(id==EXTCON_USB_HOST);if(fault==11&&on)return -EIO;host_announced=on;return 0;}
+static int ssusb_clks_enable(struct ssusb_mtk *s){assert(!s->clks_on);if(fault==1)return -EIO;s->clks_on=true;return 0;}
+static int phy_set_mode_ext(int phy,enum phy_mode mode,int kind){
+    assert(controller.clks_on&&!controller.phys_on);phy_sets++;
+    return fault==2||(fault==20&&phy==1)?-EIO:0;
+}
+static int ssusb_phy_power_on(struct ssusb_mtk *s){if(fault==3)return -EIO;assert(s->clks_on);s->phys_on=true;return 0;}
+static void ssusb_ip_sw_reset(struct ssusb_mtk *s){assert(s->clks_on&&s->phys_on);}
+static int of_platform_populate(struct device_node *n,void *a,void *b,struct device *dev){
+    assert(!child_alive && bl8000_xhci_owned_mock(&child.dev));
+    child_alive=true;created++;
+    if(fault==9)ready=false;
+    if(fault==10)current=&other;
+    return fault==5?-EIO:0;
+}
+static void of_platform_depopulate(struct device *d){
+    assert(controller.clks_on&&controller.phys_on);
+    assert(!active || (stuck && cutoffs)); /* no slow HCD teardown before the cutoff */
+    if(child_alive){removed++; child_alive=false;}
+}
+static void ssusb_set_force_mode(struct ssusb_mtk *s,int mode){
+    force=mode;
+    if(mode==MTU3_DR_FORCE_HOST){
+        assert(child_alive);
+        if(fault==16)ready=false;
+    }
+}
+/* Symbolic registers only. Each status register is tested independently. */
+enum { U3D_SSUSB_IP_PW_CTRL1, U2, U3, U3D_SSUSB_IP_PW_STS1, U3D_SSUSB_IP_PW_STS2 };
+enum { U3D_DEVICE_CONTROL, U3D_POWER_MANAGEMENT, U3D_MT6877_USB2_20 };
+#define USB2_PORT 2
+#define USB3_PORT 3
+#define SSUSB_U2_CTRL(i) (U2+(i))
+#define SSUSB_U3_CTRL(i) (U3+(i))
+#define SSUSB_IP_HOST_PDN 1
+#define SSUSB_U2_PORT_DIS 1
+#define SSUSB_U2_PORT_PDN 2
+#define SSUSB_U2_PORT_HOST_SEL 0x204
+#define SSUSB_U3_PORT_DIS 1
+#define SSUSB_U3_PORT_PDN 2
+#define SSUSB_U3_PORT_HOST_SEL 4
+#define SSUSB_SYS125_RST_B_STS 1
+#define SSUSB_SYSPLL_STABLE 2
+#define SSUSB_REF_RST_B_STS 4
+#define SSUSB_XHCI_RST_B_STS 8
+#define SSUSB_U3_MAC_RST_B_STS 16
+#define SSUSB_U2_MAC_SYS_RST_B_STS 32
+#define DC_SESSION 1
+#define SOFT_CONN 2
+#define MT6877_NOISE_STILL_TR 4
+static unsigned char ippc[5],mac;
+static u32 regs[3];
+static u32 mtu3_readl(void *base,int index){
+    assert(base==ippc && controller.clks_on && controller.phys_on && index>=0 && index<=U3);
+    return regs[index];
+}
+static void mtu3_writel(void *base,int index,u32 value){
+    assert(base==ippc && controller.clks_on && controller.phys_on && index>=0 && index<=U3);
+    if(force==MTU3_DR_FORCE_HOST && (value&3)==3){
+        if(index==U2)u2_cycles++;
+        if(index==U3)u3_cycles++;
+    }
+    regs[index]=value;
+}
+static void mtu3_clrbits(void *base,int index,u32 value){
+    mtu3_writel(base,index,mtu3_readl(base,index)&~value);
+}
+static void mtu3_setbits(void *base,int index,u32 value){
+    assert(base==&mac && controller.clks_on && controller.phys_on);
+    assert(force==MTU3_DR_FORCE_HOST && child_alive);
+    assert(!controller.bl8000 || (bl8000_vbus_ready() && final_sts1 && final_sts2));
+    mac_writes++;
+    if(fault==17 && index==U3D_MT6877_USB2_20)ready=false;
+}
+static u32 poll_status(const unsigned char *addr){
+    bool final=force==MTU3_DR_FORCE_HOST;
+    u32 both=SSUSB_SYS125_RST_B_STS|SSUSB_SYSPLL_STABLE|SSUSB_REF_RST_B_STS;
+    u32 reset=controller.otg_switch.is_u3_drd?SSUSB_U3_MAC_RST_B_STS:SSUSB_XHCI_RST_B_STS;
+    assert(controller.phys_on && controller.clks_on);
+    if(final){
+        assert(child_alive && u2_cycles && (!controller.otg_switch.is_u3_drd || u3_cycles));
+        assert((regs[U2]&SSUSB_U2_PORT_HOST_SEL)==SSUSB_U2_PORT_HOST_SEL);
+    }
+    if(addr==ippc+U3D_SSUSB_IP_PW_STS1){
+        if(final)final_sts1++;
+        if((!child_alive&&fault==4)||(final&&fault==13))return both;
+        if(final&&fault==15)ready=false;
+        return both|reset;
+    }
+    assert(addr==ippc+U3D_SSUSB_IP_PW_STS2);
+    if(final)final_sts2++;
+    if((!child_alive&&fault==12)||(final&&(fault==14||fault==18)))return 0;
+    if(final&&fault==19)expired=true;
+    return SSUSB_U2_MAC_SYS_RST_B_STS;
+}
+#define readl_poll_timeout(a,v,c,d,t) ((v)=poll_status(a),(c)?0:-ETIMEDOUT)
+static int ssusb_set_vbus(struct otg_switch_mtk *sx,int on){
+    assert(!sx->vbus);
+    assert(on ? (child_alive&&force==MTU3_DR_FORCE_HOST) : !child_alive);
+    return 0;
+}
+static void mtu3_nuke_all_ep(struct mtu3 *u){assert(u->lock);}
+static void mtu3_stop(struct mtu3 *u){assert(u->lock);u->is_active=0;}
+static void mtu3_start(struct mtu3 *u){assert(u->lock);u->is_active=u->softconnect=1;}
+static void mtu3_gadget_disconnect(struct mtu3 *u){assert(u->lock);u->g.state=0;}
+#define pm_relax(d) ((void)0)
+#define pm_stay_awake(d) ((void)0)
+#define ssusb_set_force_vbus(s,v) ((void)0)
+static int mtu3_device_enable(struct mtu3 *u){return 0;}
+static void mtu3_device_disable(struct mtu3 *u){assert(!u->is_active);}
+static void ssusb_ip_sleep(struct ssusb_mtk *s){assert(!child_alive);sleeping++;}
+static void ssusb_phy_power_off(struct ssusb_mtk *s){assert(!child_alive);s->phys_on=false;}
+static void ssusb_clks_disable(struct ssusb_mtk *s){assert(!s->phys_on);s->clks_on=false;}
+#define disable_irq(irq) ((void)0)
+#define enable_irq(irq) ((void)0)
+#define cancel_work_sync(w) ((void)0)
+#define msleep(ms) do { assert((ms)==200);old_waits++; } while (0)
+static int regulator_enable(int *reg){assert(reg);++*reg;return 0;}
+static void regulator_disable(int *reg){assert(reg && *reg==1);--*reg;}
+
+/* FUNCTIONS */
+
+static bool bl8000_xhci_owned_mock(struct device *dev){return bl8000_xhci_owned(dev);}
+static void profile(bool usb2){
+    controller.otg_switch.is_u3_drd=!usb2;
+    controller.u3p_dis_msk=usb2;
+    gadget.max_speed=usb2?USB_SPEED_HIGH:5;
+}
+static void fresh(void){
+    assert(!clock_refs&&!child_lock&&!child_refs&&!ext.lock&&!bl8000_route_lock);
+    assert(created==removed && !child_alive && !host_announced);
+    ready=active=false;dt_bad=fault=0;current=&worker;
+    expired=stuck=false;
+    mac_writes=cutoffs=force=final_sts1=final_sts2=u2_cycles=u3_cycles=0;
+    memset(regs,0,sizeof(regs));
+    controller=(struct ssusb_mtk){.dev=&usb,.u3d=&gadget,.role_sw=&sw,.dr_mode=3,.bl8000=true,
+       .ippc_base=ippc,.mac_base=&mac,.noise_still_tr=true,
+       .mt6877=true,.clk_mgr=true,.host_clk=1,.u2_ports=1,.u3_ports=1,.num_phys=2,.phys={0,1}};
+    ext.role=USB_ROLE_NONE;ext.attached=ext.disconnect=false;
+    gadget=(struct mtu3){0};
+    profile(false);
+    ssusb_publish_link(&controller,0);
+}
+static void reconnect_acm(void){
+    assert(!child_alive&&!active&&!host_announced&&!controller.is_host);
+    ext.attached=true;
+    assert(!usb_role_switch_set_role(&sw,USB_ROLE_DEVICE));
+    ext.role=USB_ROLE_DEVICE;
+    gadget.g.state=USB_STATE_CONFIGURED;gadget.g.speed=USB_SPEED_HIGH;
+    assert(bl8000_usb_configured()&&!controller.snapshot.error);
+    /* An old stop must not remove the next ACM session. */
+    assert(!bl8000_usb_host(false,false)&&bl8000_usb_configured());
+    ext.attached=false;
+    assert(!usb_role_switch_set_role(&sw,USB_ROLE_NONE));
+    ext.role=USB_ROLE_NONE;
+    assert(!bl8000_usb_idle());
+}
+static void fail_host(int f,bool usb2){
+    int ret;
+    fresh();profile(usb2);fault=f;ready=active=true;
+    ret=bl8000_usb_host(true,true);
+    assert(ret<0&&!controller.host_caller);
+    if(f!=11){
+        assert(!child_alive&&!host_announced&&!controller.is_host);
+        assert(controller.role==USB_ROLE_NONE&&controller.snapshot.role==USB_ROLE_NONE);
+        assert(controller.snapshot.error==ret&&controller.host_error==ret);
+        assert(!controller.clks_on&&!controller.phys_on);
+        if(f>=4&&f!=20)assert(cutoffs==1&&!ready);
+    }
+    if(f==4||f==12||f==13||f==14||f==18)assert(ret==-ETIMEDOUT);
+    if(f==15||f==16||f==17||f==19)assert(ret==-ENOLINK);
+    if(f==13)assert(final_sts1==1&&!final_sts2);
+    if(f==16)assert(!u2_cycles&&!u3_cycles);
+    if(f>=13&&f<=19){
+        assert(force==MTU3_DR_FORCE_DEVICE);
+        assert(!(regs[U2]&SSUSB_U2_PORT_HOST_SEL)&&!(regs[U3]&SSUSB_U3_PORT_HOST_SEL));
+    }
+    if(f==17||f==11)assert(mac_writes==(usb2?3:1));
+    else assert(!mac_writes);
+    if(f==18){
+        /* A failed PMU cut withdraws ready but still blocks DEVICE. */
+        assert(active&&stuck);
+        assert(usb_role_switch_set_role(&sw,USB_ROLE_DEVICE)==-EBUSY);
+    }
+    if(f==11)assert(child_alive&&ext.role==USB_ROLE_HOST&&!host_announced);
+    /* TCPC completes cleanup (including repeated PMU stop on failure). */
+    fault=0;current=&worker;expired=false;
+    assert(!bl8000_vbus_disable());
+    assert(!bl8000_usb_host(false,true));
+    assert(!child_alive&&!controller.clks_on&&!controller.phys_on&&!clock_refs);
+    reconnect_acm();
+    /* The next legitimate host request must work without a reboot. */
+    ready=active=true;
+    assert(!bl8000_usb_host(true,false)&&host_announced);
+    assert(!bl8000_vbus_disable()&&!bl8000_usb_host(false,false));
+    assert(!bl8000_usb_idle());
+}
+int main(void){
+    char buf[4096];int a=0,b=0;
+    struct xhci_hcd_mtk supplies={.parent_power=true};
+    assert(!xhci_mtk_ldos_enable(&supplies));xhci_mtk_ldos_disable(&supplies);
+    supplies=(struct xhci_hcd_mtk){.vbus=&a,.vusb33=&b};
+    assert(!xhci_mtk_ldos_enable(&supplies)&&a==1&&b==1);xhci_mtk_ldos_disable(&supplies);
+    assert(!a&&!b);
+    fresh();
+    bl8000_route=NULL;assert(bl8000_usb_idle()==-ENODEV && !bl8000_usb_configured());
+    assert(bl8000_usb_host(true,false)==-ENODEV);bl8000_route=&ext;
+    assert(!bl8000_usb_idle() && !bl8000_usb_configured());
+    assert(bl8000_usb_host(true,false)==-ENOLINK);
+    assert(usb_role_switch_set_role(&sw,USB_ROLE_HOST)==-EPERM);
+    ext.attached=true;ext.role=USB_ROLE_DEVICE;assert(!usb_role_switch_set_role(&sw,ext.role));
+    assert(!bl8000_usb_configured());gadget.g.state=USB_STATE_CONFIGURED;gadget.g.speed=3;
+    assert(bl8000_usb_configured() && bl8000_usb_idle()==-EBUSY);
+    assert(bl8000_usb_host(true,true)==-EBUSY);
+    assert(!bl8000_usb_host(false,false) && ext.role==USB_ROLE_DEVICE);
+    ext.attached=false;ext.disconnect=true;assert(bl8000_usb_idle()==-EBUSY);
+    ext.role=USB_ROLE_NONE;assert(!usb_role_switch_set_role(&sw,ext.role));
+    ext.disconnect=false;assert(!bl8000_usb_idle());
+    ext.lock=1;assert(bl8000_usb_idle()==-EBUSY&&!bl8000_usb_configured());ext.lock=0;
+    bl8000_route_lock=1;assert(bl8000_usb_idle()==-EBUSY);bl8000_route_lock=0;
+    active=true;ready=true;
+    assert(usb_role_switch_set_role(&sw,USB_ROLE_DEVICE)==-EBUSY);
+    for(dt_bad=1;dt_bad<=11;dt_bad++){
+        assert(bl8000_usb_host(true,false)==-ENODEV && !child_alive&&!controller.clks_on);
+        assert(!clock_refs&&!controller.host_caller);
+    }
+    for(int f=1;f<=20;f++){
+        fail_host(f,false);
+        fail_host(f,true);
+    }
+    for(int i=0;i<256;i++){
+        fresh();profile(i&2);active=ready=true;
+        assert(!bl8000_usb_host(true,i&1));
+        assert(child_alive&&controller.is_host&&host_announced&&controller.host_cc2==(i&1));
+        assert(final_sts1==1&&final_sts2==1&&u2_cycles==1&&u3_cycles==!(i&2));
+        assert(mac_writes==((i&2)?3:1));
+        assert(!bl8000_xhci_owned(&child.dev)); /* no delayed reprobe */
+        assert(host_state_show(&usb,NULL,buf)>0 && strstr(buf,"host=1 busy=0"));
+        assert(bl8000_usb_host(true,false)==-EBUSY);
+        active=ready=false;assert(!bl8000_usb_host(false,false));assert(!bl8000_usb_idle());
+        assert(!bl8000_usb_host(false,true));
+    }
+    fresh();assert(phy_sets>512 && old_waits>=256 && sleeping>=256);
+    /* The legacy mailbox is not coupled to the lab power owner. */
+    controller.bl8000=false;controller.mt6877=false;
+    child_alive=controller.clks_on=controller.phys_on=true;
+    fault=13;force=MTU3_DR_FORCE_HOST;
+    assert(!ssusb_set_mailbox(&controller.otg_switch,MTU3_ID_GROUND));
+    assert(controller.is_host&&mac_writes==1&&!cutoffs);
+    puts("OTG: 11 DT faults, 20 faults on both PHY profiles, ACM recovery, 256 host lifetimes and legacy mailbox passed.");
+    return 0;
+}

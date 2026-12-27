@@ -7,7 +7,13 @@ umask 022
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t tmpfs -o mode=0755,nosuid tmpfs /dev
+# Private volatile files for native services and the manual Weston kit.
+# The kit runs from /run. Never use a block device as a fallback here.
+mkdir -p /run
+mount -t tmpfs -o mode=0755,nodev,nosuid tmpfs /run
 mkdir -p /dev/pts /dev/input /dev/shm /run/bl8000 /sys/kernel/config /sys/fs/pstore
+mkdir -p /dev/snd
+chmod 700 /dev/snd
 node() {
     [ -c "/dev/$1" ] || mknod -m "$2" "/dev/$1" c "$3" "$4"
 }
@@ -28,7 +34,7 @@ fi
 mdev -s
 if [ -c /dev/fb0 ] && [ -c /dev/tty1 ]; then
     # A slow local VT must never hold up the ACM supervisor.
-    (printf '\nBL8000 0.4.1.1 | Linux %s | Alpine %s\nUSB console: ACM\n' \
+    (printf '\nBL8000 | Linux %s | Alpine %s\nUSB console: ACM\n' \
         "$(uname -r)" "$(cat /etc/alpine-release)" >/dev/tty1 || :) &
 fi
 chmod 1777 /tmp
@@ -38,7 +44,7 @@ ip link set lo up
 if [ -r /etc/bl8000/authorized_keys ]; then
     cp /etc/bl8000/authorized_keys /run/bl8000/authorized_keys
 fi
-echo 'BL8000 Alpine init started (0.4.1.1)' > /dev/kmsg
+echo "BL8000 Alpine init started ($(uname -r))" > /dev/kmsg
 
 # If the supervisor cannot execute, stay alive and keep the original
 # local maintenance console. Never start the network service in this path.

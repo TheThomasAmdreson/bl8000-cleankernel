@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config MTK_BL8000_WMT
+	bool "BL8000 Wi-Fi power and session owner"
+	depends on MTK_BL8000_CONNINFRA && MTK_BL8000_CONNFEM
+	depends on BL8000_NVDATA_RO && PM_SLEEP && SYSFS
+	help
+	  Serialize the single MT6877 WLAN client and its private calibration,
+	  whole-chip recovery and power-off before system suspend. No radio
+	  starts at boot. Requires a separately selected Gen4m station driver.

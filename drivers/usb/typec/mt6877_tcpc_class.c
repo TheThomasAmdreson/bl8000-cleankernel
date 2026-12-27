@@ -19,6 +19,7 @@ struct mt6877_tcpc_port {
 	struct typec_partner *partner;
 	u32 default_role;
 	u32 rp_level;
+	bool u3_disabled;
 };
 
 static struct class *tcpc_class;
@@ -26,6 +27,27 @@ static BLOCKING_NOTIFIER_HEAD(tcpc_chain);
 static DEFINE_MUTEX(report_lock);
 static struct mt6877_tcpc_port *provider;
 static struct mt6877_tcpc_state current_state;
+
+int mt6877_tcpc_suspend_ready(void)
+{
+	int ret = -ENODEV;
+
+	/* The provider and its I2C parent stay alive until unregister,
+	 * which takes report_lock before dropping their references.
+	 */
+	if (!mutex_trylock(&report_lock))
+		return -EBUSY;
+	if (provider) {
+		if (current_state.attach != MT6877_TCPC_NONE ||
+		    current_state.sink || current_state.vbus ||
+		    !READ_ONCE(provider->u3_disabled))
+			ret = -EBUSY;
+		else
+			ret = mt6360_tcpc_suspend_ready(provider->dev.parent);
+	}
+	mutex_unlock(&report_lock);
+	return ret;
+}
 
 int mt6877_tcpc_register_notifier(struct notifier_block *nb)
 {
@@ -146,10 +168,14 @@ int mt6877_port_u3(struct mt6877_tcpc_port *port, bool cc1, bool cc2)
 {
 	int ret;
 
-	if (!cc1 && !cc2)
-		return pinctrl_select_state(port->pins, port->disable);
+	if (!cc1 && !cc2) {
+		ret = pinctrl_select_state(port->pins, port->disable);
+		WRITE_ONCE(port->u3_disabled, !ret);
+		return ret;
+	}
 
 	/* Image +0xb346c8: enable first. Both Rp leave GPIO29 unchanged. */
+	WRITE_ONCE(port->u3_disabled, false);
 	ret = pinctrl_select_state(port->pins, port->enable);
 	if (ret || (cc1 && cc2))
 		return ret;
@@ -158,6 +184,60 @@ int mt6877_port_u3(struct mt6877_tcpc_port *port, bool cc1, bool cc2)
 		pinctrl_select_state(port->pins, port->disable);
 	return ret;
 }
+
+#ifdef CONFIG_BL8000_PORT_LAB
+/* The ordinary charger notifier remains detached throughout an explicit
+ * trial. Never feed locally generated VBUS back into the BC1.2 path.
+ */
+int mt6877_port_trial_end(struct mt6877_tcpc_port *port)
+{
+	int ret, err;
+
+	if (port->partner) {
+		typec_unregister_partner(port->partner);
+		port->partner = NULL;
+	}
+	typec_set_pwr_opmode(port->port, TYPEC_PWR_MODE_USB);
+	typec_set_data_role(port->port, TYPEC_DEVICE);
+	typec_set_pwr_role(port->port, TYPEC_SINK);
+	ret = typec_set_orientation(port->port, TYPEC_ORIENTATION_NONE);
+	err = mt6877_usb3_switch_set(port->sw, false, false);
+	return ret ?: err;
+}
+
+int mt6877_port_trial(struct mt6877_tcpc_port *port, bool source,
+		      bool data, bool cc2)
+{
+	struct typec_partner_desc desc = { .usb_pd = !source };
+	struct typec_partner *partner;
+	int ret;
+
+	if (port->partner)
+		return -EBUSY;
+	if (data) {
+		ret = mt6877_usb3_switch_set(port->sw, true, cc2);
+		if (ret)
+			return ret;
+	}
+	ret = typec_set_orientation(port->port, cc2 ?
+			TYPEC_ORIENTATION_REVERSE : TYPEC_ORIENTATION_NORMAL);
+	if (ret)
+		goto rollback;
+	typec_set_pwr_role(port->port, source ? TYPEC_SOURCE : TYPEC_SINK);
+	typec_set_data_role(port->port, source ? TYPEC_HOST : TYPEC_DEVICE);
+	typec_set_pwr_opmode(port->port, source ? TYPEC_PWR_MODE_USB :
+			     TYPEC_PWR_MODE_PD);
+	partner = typec_register_partner(port->port, &desc);
+	if (!IS_ERR(partner)) {
+		port->partner = partner;
+		return 0;
+	}
+	ret = PTR_ERR(partner);
+rollback:
+	mt6877_port_trial_end(port);
+	return ret;
+}
+#endif
 
 /* The read-only attributes describe DT defaults, not negotiated power. */
 static ssize_t role_def_show(struct device *dev, struct device_attribute *attr,
@@ -272,6 +352,12 @@ struct mt6877_tcpc_port *mt6877_port_register(struct device *dev,
 
 	port->caps.type = TYPEC_PORT_SNK;
 	port->caps.data = TYPEC_PORT_UFP;
+#ifdef CONFIG_BL8000_PORT_LAB
+	/* No class callbacks for raw role writes or swaps. */
+	port->caps.type = TYPEC_PORT_DRP;
+	port->caps.data = TYPEC_PORT_DRD;
+	port->caps.pd_revision = 0x0300;
+#endif
 	port->caps.prefer_role = TYPEC_SINK;
 	port->caps.revision = USB_TYPEC_REV_1_2;
 	port->caps.fwnode = of_fwnode_handle(np);

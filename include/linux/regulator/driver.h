@@ -263,6 +263,8 @@ enum regulator_type {
  *
  * @continuous_voltage_range: Indicates if the regulator can set any
  *                            voltage within constrains range.
+ * @disable_requires_use_count: Driver rejects disable with no active
+ *                              reference. Do not try boot cleanup on it.
  * @n_voltages: Number of selectors available for ops.list_voltage().
  *
  * @min_uV: Voltage given by the lowest selector (if linear mapping)
@@ -325,6 +327,7 @@ struct regulator_desc {
 			    struct regulator_config *);
 	int id;
 	unsigned int continuous_voltage_range:1;
+	unsigned int disable_requires_use_count:1;
 	unsigned n_voltages;
 	const struct regulator_ops *ops;
 	int irq;

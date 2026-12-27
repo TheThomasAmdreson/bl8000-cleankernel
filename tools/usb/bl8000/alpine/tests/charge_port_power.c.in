@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Coupled synthetic supplies and Type-C traffic, no actual device. */
+
+void pm_start(bool reliable)
+{
+  setup();
+  if(!reliable)gauge_error=-ENODATA;
+}
+void pm_levels(bool vbus)
+{
+  int prior=bc.detected;
+  if(!power_bc)return;
+  if(vbus){
+    pm.reg[0xe7]=16;bc.detected=1;vin_uv=5000000;
+    ibus_ua=455000;
+  }else{
+    pm.reg[0xe7]=0;bc.detected=0;vin_uv=0;ibus_ua=0;
+    bc.usbchgen=bc.attach=bc.online=0;bc.type=0;
+  }
+  if(bc.detected!=prior){
+    pm.epoch++;
+    mutex_lock(&bc.lock);bl8000_power_cable_changed(&bc);mutex_unlock(&bc.lock);
+  }
+}
+void pm_input(int mv,int ma)
+{
+  vin_uv=1000*mv;ibus_ua=1000*ma;
+  if(ma>200)battery_ua=1500000;
+}
+void pm_period(unsigned ms)
+{
+  now_ns+=ms*NSEC_PER_MSEC;
+  if(bp_guard.scheduled && bp_guard.ms<=ms){
+    bp_guard.scheduled=false;bp_guard_fn(NULL);
+  }
+}
+bool pm_active(void){return !!session.active;}
+bool pm_pump(void){return !!(chip.reg[0xf]&16);}
+void pm_cleanup(void)
+{
+ assert(!pm_pump()&&!(pm.reg[0x11]&5)&&!session.active&&!bc.claimed&&session.owner==BP_NONE&&!dev.awake);
+}
+void pm_fault(int mode)
+{
+ switch(mode){
+ case 1: cell_decic=480;break;
+ case 2: chip.reg[0xa]=0x8c;break;
+ case 3: meter_error=-ETIMEDOUT;break;
+ case 4: pm.reg[0xe1]=128;break;
+ case 5: old_soc=1;break;
+ case 6: chip.reg[0x1b]=4;break;
+ case 8: chip.reg[0xa]|=128;break;
+ case 9: old_soc=1;break;
+ case 10: sc_error=-EIO;break;
+ }
+}

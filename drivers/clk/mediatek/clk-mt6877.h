@@ -51,8 +51,9 @@ static inline int mt6877_add_clk(struct device *dev,
 }
 
 /*
- * Gate and MFG PLL status use OR of the two SPM samples (Image +640138).
- * This differs from SCPSYS itself, which requires both acknowledgements.
+ * The Image gate check (+640138) uses OR of the two SPM samples.
+ * The explicit BL8000 MFG owner requires both acknowledgements before
+ * touching the GPU bank, as does SCPSYS during a transition.
  */
 struct mt6877_power_status {
 	u16 status;
@@ -72,6 +73,19 @@ static inline bool mt6877_clk_powered(struct regmap *map,
 		return false;
 	return (first & power->mask) == power->mask ||
 	       (second & power->mask) == power->mask;
+}
+
+static inline bool mt6877_mfg_accessible(struct regmap *spm,
+					   const struct mt6877_power_status *power)
+{
+	unsigned int first, second;
+
+	if (!spm || !power->mask ||
+	    regmap_read(spm, power->status, &first) ||
+	    regmap_read(spm, power->status_2nd, &second))
+		return false;
+	return first != U32_MAX && second != U32_MAX &&
+	       (first & second & power->mask) == power->mask;
 }
 
 int mt6877_apmixed_probe(struct platform_device *pdev);
