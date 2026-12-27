@@ -7,6 +7,14 @@ case "${BL8000_OVERLAY_CONTROL:-0}" in
     0|1) ;;
     *) echo 'BL8000_OVERLAY_CONTROL must be 0 or 1.' >&2; exit 2 ;;
 esac
+case "${BL8000_ONLY_NCM_USB2:-0}" in
+    0|1) ;;
+    *) echo 'BL8000_ONLY_NCM_USB2 must be 0 or 1.' >&2; exit 2 ;;
+esac
+case "${BL8000_RESUME_BUILD:-0}" in
+    0|1) ;;
+    *) echo 'BL8000_RESUME_BUILD must be 0 or 1.' >&2; exit 2 ;;
+esac
 
 usage() {
     echo "Usage: $0 [--power-lab | --iram standard-report factory-DEF] base-dir-or-img apk-dir new-output-dir [lab-ed25519.pub]" >&2
@@ -51,9 +59,14 @@ else
     echo "Mali r1p0 needs BL8000_FACTORY_IMAGE for its factory WA. Other drivers remain available." >&2
 fi
 if (( $# == 4 )); then key=(--authorized-key "$(realpath -- "$4")"); fi
-[[ -d $apks && ( -d $base || -f $base ) && ! -e $out && ! -L $out ]] || {
+[[ -d $apks && ( -d $base || -f $base ) && ( ! -e $out || ${BL8000_RESUME_BUILD:-0} == 1 ) && ! -L $out ]] || {
     echo 'Check input files and select a fresh output directory.' >&2; exit 1
 }
+if [[ ${BL8000_RESUME_BUILD:-0} == 1 ]]; then
+    [[ -d $out && -f $out/linux/.config ]] || {
+        echo 'Resume requires an existing output with a kernel .config.' >&2; exit 1
+    }
+fi
 prefix=${CROSS_COMPILE:-aarch64-linux-gnu-}
 target=${TARGET_CC:-aarch64-linux-gnu-gcc}
 for cmd in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump \
@@ -85,7 +98,9 @@ if not sys.argv[4].endswith("-iram"):
 if len(sys.argv) > 5:
     pack.public_key(pack.read(Path(sys.argv[6]), 8192))
 PY
-mkdir -- "$out"
+if [[ ${BL8000_RESUME_BUILD:-0} == 0 ]]; then
+    mkdir -- "$out"
+fi
 opts=(ARCH=arm64 O="$out/linux" LLVM=1 LLVM_IAS=1 CROSS_COMPILE="$prefix" LOCALVERSION=)
 make -C "$root" "${opts[@]}" bl8000_factory_defconfig 2>&1 | tee "$out/kernel.log"
 if (( ${#lab[@]} )); then
@@ -120,20 +135,27 @@ check_image.check_profile(Path(sys.argv[2]).read_bytes(), sys.argv[3].endswith("
 PY
 make -C "$root" "${opts[@]}" -j"${JOBS:-4}" Image.gz dtbs 2>&1 | tee -a "$out/kernel.log"
 export BL8000_BASE="$base" BL8000_APKS="$apks"
-make -C "$src" OUT="$out/lab" TARGET_CC="$target" all check 2>&1 | tee "$out/userspace.log"
+bench_checks=(check)
+[[ ${BL8000_ONLY_NCM_USB2:-0} == 1 ]] && bench_checks=()
+make -C "$src" OUT="$out/lab" TARGET_CC="$target" all "${bench_checks[@]}" 2>&1 | tee "$out/userspace.log"
 img=$out/linux/arch/arm64/boot/Image
 package_profile() {
     local mode=$1 dest=$out/BL8000-$release-$2.img
     shift 2
     python3 -B "$src/pack.py" --kernel "$img.gz" --phone "$out/lab/phone" \
         --usb "$mode" --base "$base" --apks "$apks" --out "$dest" "${key[@]}" "${pack_touch[@]}" "${stock[@]}" "$@"
+    [[ ${BL8000_ONLY_NCM_USB2:-0} == 1 ]] && return 0
     python3 -B "$src/check_image.py" --config "$out/linux/.config" --raw "$img" \
         --phone "$out/lab/phone" --usb "$mode" "${iram[@]}" "${lab[@]}" "${stock[@]}" "$@" "$dest"
 }
-for mode in ncm ecm acm; do
-    package_profile "$mode" "$mode"
-done
-package_profile ncm ncm-usb2 --usb2-only
+if [[ ${BL8000_ONLY_NCM_USB2:-0} == 1 ]]; then
+    package_profile ncm ncm-usb2 --usb2-only
+else
+    for mode in ncm ecm acm; do
+        package_profile "$mode" "$mode"
+    done
+    package_profile ncm ncm-usb2 --usb2-only
+fi
 if [[ ${BL8000_OVERLAY_CONTROL:-0} == 1 ]]; then
     package_profile ncm ncm-keep --keep-overlay
 fi

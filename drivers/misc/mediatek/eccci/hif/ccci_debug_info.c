@@ -5,6 +5,7 @@
  */
 #include <linux/atomic.h>
 #include <linux/kernel.h>
+#include <linux/ratelimit.h>
 #include "ccif_hif_platform.h"
 #include "ccci_debug_info.h"
 

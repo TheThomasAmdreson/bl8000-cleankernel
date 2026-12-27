@@ -2392,7 +2392,6 @@ int main_thread(void *data)
 	DBGLOG(INIT, INFO, "%s:%u starts running...\n",
 	       KAL_GET_CURRENT_THREAD_NAME(), KAL_GET_CURRENT_THREAD_ID());
 
-	rtc_update = jiffies;	/* update rtc_update time base */
 
 	while (TRUE) {
 

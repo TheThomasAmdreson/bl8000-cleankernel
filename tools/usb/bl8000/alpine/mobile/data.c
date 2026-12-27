@@ -182,7 +182,7 @@ static bool revoked(const struct mobile_data *d, int aid)
 
 /* A DEACT can arrive on the URC path before the DATA parser receives
  * the final OK. Do not take ownership of that AID even if it is reused. */
-static void revoke(struct mobile_data *d, int aid)
+static void revoke_aid(struct mobile_data *d, int aid)
 {
 	if (aid < 0 || revoked(d, aid))
 		return;
@@ -249,7 +249,7 @@ bool data_event(struct session *s, int dlci, unsigned int slot, const char *text
 	leg = by_aid(d, r.aid);
 	if (r.kind == BL_PDN_ME_DEACT || r.kind == BL_PDN_NW_DEACT) {
 		/* Never transfer the current ownership to a later re-use. */
-		revoke(d, r.aid);
+		revoke_aid(d, r.aid);
 		if (leg) {
 			leg->lost = true;
 			leg->owned = false;
@@ -264,7 +264,7 @@ bool data_event(struct session *s, int dlci, unsigned int slot, const char *text
 			d->uncertain = true;
 		} else if (!leg && (!d->activating || r.kind == BL_PDN_NW_ACT ||
 			   !s->pending[bl_radio_slot_dlci(slot, s->major, BL_RADIO_DATA)])) {
-			revoke(d, r.aid);
+			revoke_aid(d, r.aid);
 		}
 		/* An unsolicited activation is not a reply to our request. */
 	}

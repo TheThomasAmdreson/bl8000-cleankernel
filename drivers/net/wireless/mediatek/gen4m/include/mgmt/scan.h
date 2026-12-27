@@ -259,6 +259,7 @@ enum ENUM_SCAN_LOG_PREFIX {
 /*----------------------------------------------------------------------------*/
 /* BSS Descriptors                                                            */
 /*----------------------------------------------------------------------------*/
+#define WIFI_AC_MAX 4 /* ESP access category is a two-bit field */
 struct BSS_DESC {
 	struct LINK_ENTRY rLinkEntry;
 	/* Support AP Selection*/

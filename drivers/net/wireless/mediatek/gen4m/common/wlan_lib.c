@@ -745,7 +745,6 @@ static uint32_t wlanOnPostFirmwareReady(IN struct ADAPTER *prAdapter,
 
 	/* QA_TOOL and ICAP info struct */
 	prAdapter->rIcapInfo.eIcapState = ICAP_STATE_INIT;
-	prAdapter->rIcapInfo.u2DumpIndex = 0;
 	prAdapter->rIcapInfo.u4CapNode = 0;
 
 	/* MGMT Initialization */

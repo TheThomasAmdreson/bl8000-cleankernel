@@ -1936,9 +1936,7 @@ struct EVENT_COEX_STATUS {
 	uint8_t aucReserved1[5]; /* 4 byte alignment */
 };
 
-struct EVENT_REPORT_U_EVENT {
-	uint8_t aucData[MAX_UEVENT_LEN];
-};
+struct EVENT_REPORT_U_EVENT;
 
 /*
  * Important: Used for Communication between Host and WM-CPU,

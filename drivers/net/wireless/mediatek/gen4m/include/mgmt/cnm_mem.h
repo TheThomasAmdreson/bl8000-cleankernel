@@ -229,6 +229,7 @@ struct STA_PMF_CFG {
 /* Define STA record structure */
 struct STA_RECORD {
 	struct LINK_ENTRY rLinkEntry;
+	uint32_t u4RxVector0, u4RxVector1, u4RxVector2, u4RxVector3, u4RxVector4;
 	uint8_t ucIndex;	/* Not modify it except initializing */
 	uint8_t ucWlanIndex;	/* WLAN table index */
 

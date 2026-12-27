@@ -203,21 +203,14 @@ static int kbasep_vinstr_client_dump(
 	write_idx = atomic_read(&vcli->write_idx);
 	read_idx = atomic_read(&vcli->read_idx);
 
-	if (ds5_used) {
-		/* Check if there is a place to copy HWC block into. */
-		if (write_idx - read_idx == vcli->dump_bufs.buf_cnt)
-			return -EBUSY;
-		write_idx %= vcli->dump_bufs.buf_cnt;
+	/* Check if there is a place to copy HWC block into. */
+	if (write_idx - read_idx == vcli->dump_bufs.buf_cnt)
+		return -EBUSY;
+	write_idx %= vcli->dump_bufs.buf_cnt;
 
-		dump_buf = &vcli->dump_bufs.bufs[write_idx];
-		meta = &vcli->dump_bufs_meta[write_idx];
-		tmp_buf = &vcli->tmp_buf;
-	} else {
-		dump_buf = &vcli->dump_bufs.bufs[0];
-		meta = &vcli->dump_bufs_meta[0];
-		tmp_buf = &vcli->tmp_buf;
-	}
-
+	dump_buf = &vcli->dump_bufs.bufs[write_idx];
+	meta = &vcli->dump_bufs_meta[write_idx];
+	tmp_buf = &vcli->tmp_buf;
 
 	errcode = kbase_hwcnt_virtualizer_client_dump(
 		vcli->hvcli, &ts_start_ns, &ts_end_ns, tmp_buf);
@@ -1148,7 +1141,7 @@ static int kbasep_vinstr_hwcnt_reader_release(struct inode *inode,
 	struct file *filp)
 {
 	struct kbase_vinstr_client *vcli = filp->private_data;
-	if (ds5_used) {
+
 	mutex_lock(&vcli->vctx->lock);
 
 	vcli->vctx->client_count--;
@@ -1157,6 +1150,5 @@ static int kbasep_vinstr_hwcnt_reader_release(struct inode *inode,
 	mutex_unlock(&vcli->vctx->lock);
 
 	kbasep_vinstr_client_destroy(vcli);
-	}
 	return 0;
 }

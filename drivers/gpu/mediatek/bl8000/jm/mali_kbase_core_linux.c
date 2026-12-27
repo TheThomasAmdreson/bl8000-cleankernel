@@ -1257,26 +1257,8 @@ static int kbase_api_fence_validate(struct kbase_context *kctx,
 static int kbase_api_mem_profile_add(struct kbase_context *kctx,
 		struct kbase_ioctl_mem_profile_add *data)
 {
-	char *buf;
-	int err;
-
-	if (data->len > KBASE_MEM_PROFILE_MAX_BUF_SIZE) {
-		dev_err(kctx->kbdev->dev, "mem_profile_add: buffer too big\n");
-		return -EINVAL;
-	}
-
-	buf = kmalloc(data->len, GFP_KERNEL);
-	if (ZERO_OR_NULL_PTR(buf))
-		return -ENOMEM;
-
-	err = copy_from_user(buf, u64_to_user_ptr(data->buffer),
-			data->len);
-	if (err) {
-		kfree(buf);
-		return -EFAULT;
-	}
-
-	return kbasep_mem_profile_debugfs_insert(kctx, buf, data->len);
+	/* This build has no debugfs memory profile backend. */
+	return -EOPNOTSUPP;
 }
 
 #if !MALI_USE_CSF

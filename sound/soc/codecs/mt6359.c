@@ -36,6 +36,7 @@
 #define VAUD18_EN		0x1c9a
 #define VAUD18_STATUS		0x1c9e
 #define AUD_TOP_CKPDN_CON0	0x230c
+#define AFE_NCP_CFG0        0x24de /* factory mt_ncp_event +0x14 */
 #define AFE_UL_DL_CON0		0x2388
 #define AFE_DL_SRC2_CON0_L	0x238a
 #define AFE_UL_SRC_CON0_L	0x238e
