@@ -17,6 +17,7 @@
 #include <linux/slab.h>
 #include <linux/soc/mediatek/mt6877-emi.h>
 #include <linux/soc/mediatek/mt6877-md.h>
+#include <linux/string.h>
 #include <linux/vmalloc.h>
 #include "ccci_util_lib_main.h"
 #include "bl8000-lk.h"
@@ -349,7 +350,7 @@ int bl8000_lk_dma_result(const char **detail)
  * owns a data session and must pass the same live check on each use.
  * Only the fixed DPMAIF selectors consume this address. No CPU mapping.
  */
-int bl8000_md_verified_remap(phys_addr_t *base)
+static int md_check_bank(phys_addr_t *base, const char **observed)
 {
 	const char *detail = "lk";
 	int ret;
@@ -372,8 +373,37 @@ int bl8000_md_verified_remap(phys_addr_t *base)
 	}
 	dma_result = detail;
 	dma_error = ret;
+	if (observed)
+		*observed = detail;
 	mutex_unlock(&dma_check_lock);
 	return ret;
+}
+
+int bl8000_md_verified_remap(phys_addr_t *base)
+{
+	return md_check_bank(base, NULL);
+}
+
+/* The one-shot CCIF transport has no DPMAIF remap. Require a fresh,
+ * consistent read of all visible rules regardless of what the shell
+ * did beforehand. A generic -EOPNOTSUPP (e.g. emi-off) is not enough.
+ * Never translate the saved DMA verdict or return a bank address here.
+ */
+static int ccif_probe_result(int err, const char *detail)
+{
+	if (!err)
+		return detail && !strcmp(detail, "ok") ? 0 : -ENODATA;
+	if (err == -EOPNOTSUPP && detail && !strcmp(detail, "emi-swlock-shape"))
+		return 0;
+	return err;
+}
+
+int bl8000_lk_ccif_probe_check(void)
+{
+	const char *detail = NULL;
+	int ret = md_check_bank(NULL, &detail);
+
+	return ccif_probe_result(ret, detail);
 }
 
 static int __init get_info(struct lk_info *info)

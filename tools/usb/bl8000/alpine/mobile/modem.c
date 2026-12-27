@@ -21,13 +21,18 @@
 #include "../phone.h"
 #include "bl_fs.h"
 #include "session.h"
-#include "../../../../../include/uapi/linux/bl8000-nvdata.h"
 
 #define MD_SYS "/sys/kernel/bl8000_md/"
 #define MD_LOCK RUN "md.lock"
 #define MD_FS_STAT RUN "md-fs.status"
 
 static volatile sig_atomic_t stopping;
+
+/* One fixed-size acknowledgement over our private parent/child pipe. */
+struct fs_ready {
+	int result;
+	struct bl_nv_status nv;
+};
 
 int ensure_standard_fds(void)
 {
@@ -85,13 +90,15 @@ static int snapshot(char *buf, size_t len)
 
 static void record_stats(int fd, const struct bl_fs *s, int error)
 {
-	char line[256];
+	char line[384];
 	int len = snprintf(line, sizeof(line),
 		"fs_error=%d requests=%llu replies=%llu missing=%llu denied=%llu unsupported=%llu "
-		"nv_indexed=%u nv_fetched=%u\n",
+		"nv_indexed=%u nv_fetched=%u nv_step=%s nv_detail=%s nv_error=%d\n",
 		error, (unsigned long long)s->requests, (unsigned long long)s->responses,
 		(unsigned long long)s->missing, (unsigned long long)s->denied,
-		(unsigned long long)s->unsupported, s->nv_indexed, s->nv_fetched);
+		(unsigned long long)s->unsupported, s->nv_indexed, s->nv_fetched,
+		s->nv.step[0] ? s->nv.step : "none", s->nv.detail[0] ? s->nv.detail : "none",
+		s->nv.error);
 
 	if (fd >= 0 && len > 0 && (size_t)len < sizeof(line) &&
 	    pwrite(fd, line, (size_t)len, 0) == len && ftruncate(fd, len))
@@ -101,6 +108,7 @@ static void record_stats(int fd, const struct bl_fs *s, int error)
 static int fsd(int report, const char *root)
 {
 	struct bl_fs s = BL_FS_INIT;
+	struct fs_ready ready = {};
 	struct rlimit zero = { 0, 0 };
 	struct sigaction sa = { .sa_handler = stop_fsd };
 	int nullfd, last = 0, stats = -1, ret = 0;
@@ -131,7 +139,9 @@ static int fsd(int report, const char *root)
 	record_stats(stats, &s, ret);
 	/* A pipe inherited from the parent cannot refer to an earlier
 	 * daemon. Success is published only after the FS port was claimed. */
-	if (write(report, &ret, sizeof(ret)) != (ssize_t)sizeof(ret))
+	ready.result = ret;
+	ready.nv = s.nv;
+	if (write(report, &ready, sizeof(ready)) != (ssize_t)sizeof(ready))
 		ret = -EPIPE;
 	close(report);
 	while (!ret && !stopping) {
@@ -153,7 +163,8 @@ static int fsd(int report, const char *root)
 static int wait_ready(int fd)
 {
 	struct pollfd p = { .fd = fd, .events = POLLIN };
-	int ret, status;
+	struct fs_ready status;
+	int ret;
 
 	ret = poll(&p, 1, 30000);
 	if (ret < 0)
@@ -163,7 +174,10 @@ static int wait_ready(int fd)
 	if (!(p.revents & POLLIN) ||
 	    read(fd, &status, sizeof(status)) != (ssize_t)sizeof(status))
 		return -EPIPE;
-	return status;
+	if (status.result && status.nv.error)
+		fprintf(stderr, "nv_step=%s nv_detail=%s nv_error=%d\n",
+			status.nv.step, status.nv.detail, status.nv.error);
+	return status.result;
 }
 
 /* Verify the specific GPT, private mount and file metadata. There is
@@ -181,13 +195,132 @@ static int check_nvdata(void)
 	if (ret)
 		return ret;
 	ret = bl_fs_start_nvdata(&s);
-	if (!ret && ioctl(s.fd, BL_NV_FINISH, 0UL))
+	if (!ret && ioctl(s.fd, BL_NV_FINISH, 0UL)) {
 		ret = -errno;
+		s.nv.error = ret;
+		memcpy(s.nv.step, "client", sizeof("client"));
+		memcpy(s.nv.detail, "index_finish", sizeof("index_finish"));
+	}
 	bl_fs_stop(&s);
 	stop = control("stop");
-	printf("nv_indexed=%u nv_fetched=%u scan=%d stop=%d\n",
-	       s.nv_indexed, s.nv_fetched, ret, stop);
+	printf("nv_indexed=%u nv_fetched=%u scan=%d stop=%d "
+	       "nv_step=%s nv_detail=%s nv_error=%d\n",
+	       s.nv_indexed, s.nv_fetched, ret, stop,
+	       s.nv.step[0] ? s.nv.step : "none",
+	       s.nv.detail[0] ? s.nv.detail : "none", s.nv.error);
 	return ret ?: stop;
+}
+
+static bool probe_off(const char *state)
+{
+	return strstr(state, " ready=0 prepared=0 fs=0 power=0 power_error=0 grant=0 ") &&
+	       strstr(state, " cleanup=0 ") && strstr(state, " ccif_probe=0 ") &&
+	       strstr(state, " ccif_only=0\n");
+}
+
+/* One foreground owner serves only the existing CCCI FS protocol. Keep
+ * the command lock until the final readback. No radio client, daemon,
+ * AT command, status ping or network setup is started here.
+ */
+static int probe_ccif(void)
+{
+	struct sigaction sa = { .sa_handler = stop_fsd };
+	struct rlimit zero = { 0, 0 };
+	struct bl_fs fs = BL_FS_INIT;
+	char buf[1024] = {}, final[1024] = {};
+	const char *step = "prepare";
+	unsigned long generation = 0;
+	bool only = false, hs2 = false, released = false;
+	int ret, stop, status;
+	int64_t start, now;
+
+	sigemptyset(&sa.sa_mask);
+	if (setrlimit(RLIMIT_CORE, &zero) || prctl(PR_SET_DUMPABLE, 0) ||
+	    sigaction(SIGHUP, &sa, NULL) || sigaction(SIGINT, &sa, NULL) ||
+	    sigaction(SIGTERM, &sa, NULL) || sigaction(SIGQUIT, &sa, NULL) ||
+	    signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+		return -errno;
+	ret = snapshot(buf, sizeof(buf));
+	if (ret)
+		return ret;
+	if (stopping || !probe_off(buf) || strncmp(buf, "lk=verified lk_error=0 ",
+						    sizeof("lk=verified lk_error=0 ") - 1))
+		return -EBUSY;
+	ret = control("prepare-ccif-once");
+	if (ret)
+		return ret; /* No stop of an unrelated owner. */
+
+	step = "index";
+	ret = stopping ? -EINTR : bl_fs_start_nvdata(&fs);
+	if (ret)
+		goto stop;
+	if (!fs.nv_indexed || fs.nv_fetched || fs.fd < 0) {
+		ret = -EPROTO;
+		goto stop;
+	}
+	step = "start";
+	ret = stopping ? -EINTR : control("start-ccif-once");
+	if (ret)
+		goto stop;
+	start = session_now();
+	step = "handshake";
+	for (;;) {
+		now = session_now();
+		if (stopping || start < 0 || now < start || now - start >= 65000) {
+			ret = stopping ? -EINTR : start < 0 || now < start ? -EIO : -ETIMEDOUT;
+			break;
+		}
+		ret = snapshot(buf, sizeof(buf));
+		if (ret)
+			break;
+		if (!strstr(buf, " ccif_probe=1 ") || !strstr(buf, " ccif_only=1\n") ||
+		    !strstr(buf, " prepared=1 fs=1 ") || !strstr(buf, " grant=1 ")) {
+			ret = -ENOLINK;
+			break;
+		}
+		if (strstr(buf, " stage=ready ")) {
+			ret = md_ready_identity(buf, &generation, &only);
+			if (!ret && (!only || !generation))
+				ret = -EPROTO;
+			if (!ret) {
+				hs2 = true;
+				step = "ready";
+			}
+			break;
+		}
+		ret = bl_fs_read(&fs, 100);
+		if (ret < 0) {
+			step = "service";
+			break;
+		}
+	}
+stop:
+	/* This command targets the task that obtained prepare-ccif-once.
+	 * If the kernel already stopped after an HS failure, preserve the
+	 * failure point and do not stop a new generation on its behalf.
+	 */
+	stop = control("stop-ccif-once");
+	bl_fs_stop(&fs);
+	status = snapshot(final, sizeof(final));
+	if (!status && strstr(final, " stage=stopped ") && probe_off(final)) {
+		released = true;
+		if (stop == -ESTALE && ret)
+			stop = 0;
+		if (!ret && !strstr(final, " failed_at=none error=0 cleanup=0 "))
+			ret = -EIO;
+	}
+	if (!ret && stopping)
+		ret = -EINTR;
+	if (!ret && (!hs2 || !released || status || stop))
+		ret = stop ?: status ?: -EIO;
+	/* No console output can delay release of the test session. */
+	printf("ccif_test=%s step=%s hs2=%u result=%d stop=%d released=%u "
+	       "nv_indexed=%u nv_fetched=%u nv_step=%s nv_detail=%s nv_error=%d\n",
+	       ret ? "failed" : "ok", step, hs2 ? 1U : 0U, ret, stop,
+	       released ? 1U : 0U, fs.nv_indexed, fs.nv_fetched,
+	       fs.nv.step[0] ? fs.nv.step : "none",
+	       fs.nv.detail[0] ? fs.nv.detail : "none", fs.nv.error);
+	return ret;
 }
 
 static int claim(const char *root, int lock, bool ccif_only)
@@ -285,6 +418,8 @@ int modem_command(int argc, char **argv)
 		ret = claim(NULL, lock, true);
 	else if (argc == 3 && !strcmp(argv[2], "check-nvdata"))
 		ret = check_nvdata();
+	else if (argc == 3 && !strcmp(argv[2], "check-ccif"))
+		ret = probe_ccif();
 	else if (argc == 3 && !strcmp(argv[2], "check-dma"))
 		ret = control("check-dma");
 	else if (argc == 3 && !strcmp(argv[2], "ping"))
@@ -292,7 +427,7 @@ int modem_command(int argc, char **argv)
 	else if (argc == 3 && !strcmp(argv[2], "stop"))
 		ret = control("stop");
 	else {
-		fputs("phone modem [status|check-dma|check-nvdata|start-nvdata|start-ccif-nvdata|ping|stop]\n"
+		fputs("phone modem [status|check-dma|check-nvdata|check-ccif|start-nvdata|start-ccif-nvdata|ping|stop]\n"
 		      "phone modem {start|start-ccif} /run/<private-root>\n", stderr);
 		close(lock);
 		return 2;
@@ -302,6 +437,10 @@ status:
 	rc = snapshot(buf, sizeof(buf));
 	if (!rc)
 		fputs(buf, stdout);
+	if (!rc && argc == 3 && !strcmp(argv[2], "check-dma") &&
+	    strstr(buf, " dma_check=emi-swlock-shape dma_error=-95 "))
+		fputs("MD1: readable permissions match. Firmware lock confirmation "
+		      "is unavailable. IP DMA remains disabled.\n", stderr);
 	if (!ret)
 		ret = rc;
 	if (ret)

@@ -40,14 +40,14 @@ case "$profile" in
         else
             [ "$mode" = passive ] || stop 'Active probes require 0.5.1 or newer.'
         fi ;;
-    0.6|0.7|0.8.[1-6]|0.9.[1-6]|0.10.[1-8]|0.11.[1-9]|0.12|0.13)
+    0.6|0.7|0.8.[1-6]|0.9.[1-6]|0.10.[1-8]|0.11.[1-9]|0.12|0.13|0.13.[123])
         current=yes
         sessions=yes
         case "$profile" in 0.6) ;; *) sleep_status=yes ;; esac
         case "$profile" in 0.6|0.7) ;; *) sim=yes ;; esac
         case "$profile" in 0.6|0.7|0.8.1) ;; *) modem=yes ;; esac
-        case "$profile" in 0.10.[5-8]|0.11.*|0.12|0.13) wifi=yes ;; esac
-        case "$profile" in 0.11.*|0.12|0.13) gpu=yes ;; esac ;;
+        case "$profile" in 0.10.[5-8]|0.11.*|0.12|0.13|0.13.[123]) wifi=yes ;; esac
+        case "$profile" in 0.11.*|0.12|0.13|0.13.[123]) gpu=yes ;; esac ;;
     *) stop 'Expected a supported BL8000 Alpine build.' ;;
 esac
 [ -x /sbin/phone ] && [ -d /run/bl8000 ] || stop 'Incomplete Alpine environment.'
@@ -64,6 +64,22 @@ section() {
         failed=$((failed+1))
     fi
 }
+# Read the five fixed PID 1 markers only. Never copy host identity, keys,
+# the sshd pid, addresses or general /run contents into a report.
+link_times() {
+    printf '\n--- usb startup ---\n'
+    for mark in net acm key ssh pid; do
+        stamp=na
+        if [ -f /run/bl8000/"${mark}_ms" ]; then
+            read -r stamp < /run/bl8000/"${mark}_ms" || stamp=na
+        fi
+        case "$stamp" in ''|*[!0-9]*) stamp=na ;; esac
+        [ "${#stamp}" -le 13 ] || stamp=na
+        printf '%s_ms=%s ' "$mark" "$stamp"
+    done
+    printf '\n'
+}
+
 # Do not copy arbitrary kernel log lines, IDs, MAC addresses or command lines.
 kernel_counts() {
     printf '\n--- boot counters ---\n'
@@ -78,11 +94,15 @@ kernel_counts() {
         /usb0 supply (vusb33|vbus) not found/ { dummy++ }
         /Ilitek PID .*IRAM verified/ { touch++ }
         /mtu3.*(timed out|failed|timeout)/ { usb++ }
+        /BL8000 LU2: ready after reset attention/ { lu_ready++ }
+        /BL8000 LU2: LK GPT layout verified without MBR/ { lu_gpt++ }
+        /BL8000 LU2: both GPT copies and slot A verified without DiskGUID/ { lu_noid++ }
+        /BL8000 LU2: displaced backup GPT array verified/ { lu_sgpt++ }
         /(BUG:|Oops:|WARNING: CPU:|Kernel panic)/ { severe++ }
         END {
             if (!NR) { print "boot_log=unavailable"; exit }
-            printf "log_rows=%u rail_refused=%u pmic_link=%u mt6360_meta=%u ufs_reset=%u ufs_limits=%u ufs_icc_error=%u ufs_fixed=%u usb_dummy=%u ili_boot=%u usb_fault=%u severe=%u\n",
-                NR, rails, icc, meta, resets, limits, icc_error, fixed, dummy, touch, usb, severe
+            printf "log_rows=%u rail_refused=%u pmic_link=%u mt6360_meta=%u ufs_reset=%u ufs_limits=%u ufs_icc_error=%u ufs_fixed=%u usb_dummy=%u ili_boot=%u usb_fault=%u lu2_ready_after_reset=%u lu2_lk_gpt=%u lu2_no_disk_guid=%u lu2_sgpt=%u severe=%u\n",
+                NR, rails, icc, meta, resets, limits, icc_error, fixed, dummy, touch, usb, lu_ready, lu_gpt, lu_noid, lu_sgpt, severe
         }'
 }
 
@@ -178,6 +198,7 @@ sensor_samples() {
             section gpu
             section gpu limits
         fi
+        case "$profile" in 0.13.2|0.13.3) link_times ;; esac
         kernel_counts
         case "$mode" in
             --meter) section usb-meter ;;

@@ -96,6 +96,12 @@ void bl_gpu_fault(void)
 	bl_trip(0);
 }
 
+void bl_gpu_rail_fault(void)
+{
+	WRITE_ONCE(domain.rail_fault, true);
+	bl_gpu_fault();
+}
+
 void bl_gpu_wa_fault(int error)
 {
 	bl_trip(error);
@@ -145,6 +151,20 @@ int bl_gpu_check_raise(unsigned int idx)
 	if (ret)
 		return ret;
 	return idx < cap ? -EAGAIN : 0;
+}
+
+/* Only for putting the original VSEL back, with every MFG domain off.
+ * No higher clock is requested. A stale or inhibited thermal snapshot
+ * or a real rail trip must not lead to an unmonitored voltage change.
+ */
+int bl_gpu_restore_permit(void)
+{
+	unsigned int cap;
+
+	lockdep_assert_held(&owner_lock);
+	if (READ_ONCE(shutting_down) || READ_ONCE(domain.rail_fault))
+		return -ESHUTDOWN;
+	return bl_gpu_limit(&policy, false, &cap);
 }
 
 bool bl_gpu_permitted(void)
@@ -340,6 +360,11 @@ static int bl_start(void)
 	phase = BL_STARTING;
 	reason = "silicon";
 	domain.power_step = "none";
+	domain.rail_entry = "unread";
+	domain.rail_return = "none";
+	domain.old_core_uv = 0;
+	domain.old_sram_uv = 0;
+	WRITE_ONCE(domain.rail_fault, false);
 	ret = bl_gpu_policy_init(&policy);
 	if (ret)
 		return bl_stop(reason, ret);
@@ -348,7 +373,7 @@ static int bl_start(void)
 	if (ret)
 		return bl_stop(bl_limit_error(ret), ret);
 	reason = "power";
-	ret = bl_gpu_power_up(&domain, &policy.opp[BL_GPU_FLOOR_IDX]);
+	ret = bl_gpu_power_up(&domain, &policy);
 	if (ret)
 		return bl_stop(reason, ret);
 	bl_publish(true);
@@ -507,11 +532,13 @@ static ssize_t state_show(struct kobject *kobj, struct kobj_attribute *attr,
 	len = scnprintf(buf, PAGE_SIZE,
 			"state=%s mode=%s clients=%u khz=%u ceiling_khz=%u "
 			"dynamic_mw=%u reason=%s error=%d cleanup_error=%d "
-			"opp_table=%u power_step=%s\n",
+			"opp_table=%u power_step=%s rail_entry=%s "
+			"initial_core_uv=%u initial_sram_uv=%u rail_return=%s\n",
 			state, dynamic ? "auto" : "min", n,
 			last_load.current_khz, cap, last_load.dynamic_mw,
 			reason, last_error, cleanup_error, policy.table_id,
-			domain.power_step ?: "none");
+			domain.power_step ?: "none", domain.rail_entry ?: "unread",
+			domain.old_core_uv, domain.old_sram_uv, domain.rail_return ?: "none");
 	mutex_unlock(&owner_lock);
 	return len;
 }

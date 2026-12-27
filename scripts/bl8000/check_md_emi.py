@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Bench-only check of the two MD1 policy functions. No device or firmware I/O."""
+"""Bench-only check of MD1 policy functions. No device or firmware I/O."""
 import os
 from pathlib import Path
 import shlex
@@ -27,6 +27,7 @@ def main():
         part(defs, "struct _free_padding_block {", "#define MAX_MD_NUM_AT_LK") +
         part(lk, "struct lk_bank {", "static struct lk_md lk ") +
         "static struct lk_md lk;\n" +
+        part(lk, "static int ccif_probe_result(", "int bl8000_lk_ccif_probe_check(") +
         part(lk, "static int __init reject(", "static bool __init separate(") +
         part(lk, "static bool __init owned_interval(", "static int __init check_slots(") +
         part(lk, "static bool __init md_rule_owned(", "static int __init check_nc(") +

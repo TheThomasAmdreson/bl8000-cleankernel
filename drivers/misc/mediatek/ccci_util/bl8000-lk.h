@@ -13,6 +13,7 @@ struct bl8000_lk_report {
 int bl8000_lk_status(void);
 int bl8000_lk_dpmaif_status(void);
 int bl8000_lk_dma_result(const char **detail);
+int bl8000_lk_ccif_probe_check(void);
 const struct bl8000_lk_report *bl8000_lk_report(void);
 void bl8000_md_hs1_required(unsigned int feature);
 void bl8000_lk_unmap(void __iomem *ptr, phys_addr_t base);
@@ -24,6 +25,7 @@ int bl8000_md_run(void);
 int bl8000_md_stop(void);
 bool bl8000_md_fs_connected(void);
 int bl8000_ports_begin(void);
+bool bl8000_md_probe_port_ok(bool fs);
 void bl8000_ports_end(void);
 void bl8000_port_counters(u32 counts[6]);
 int bl8000_md_service(struct sk_buff *skb);

@@ -24,6 +24,14 @@ assert not re.search(r"\b(?:write[bwlq]|iowrite\w+|writel_relaxed|regmap_write|"
 assert source.count("c->first_frame = true;") == 1
 assert "idle_register(c, dir, video, v);" in source
 
+dcm = (root / "drivers/soc/mediatek/mt6877-dcm/dcm.c").read_text()
+dcm_probe = (root / "include/linux/soc/mediatek/mt6877-dcm.h").read_text()
+dcm_probe += dcm[dcm.index("enum dcm_bank {"):dcm.index("#define ARMCORE_DCM")]
+dcm_probe += dcm[dcm.index("enum emi_boot_state {"):dcm.index("static void __init dcm_sync_hw_state(")]
+assert dcm_probe.count("readl_relaxed(") == 1
+assert not re.search(r"\b(?:write[bwlq]|iowrite\w+|writel_relaxed|regmap_write|"
+                     r"regmap_update_bits|memcpy_toio|memset_io)\s*\(", dcm_probe)
+
 code = r'''
 #include <assert.h>
 #include <errno.h>
@@ -53,6 +61,14 @@ typedef uint32_t u32;
 #define __iomem
 #define __init
 #define __ro_after_init
+#define __initconst
+#define READ_ONCE(v) (v)
+#define WRITE_ONCE(v,x) ((v) = (x))
+#define pr_debug(...) ((void)0)
+#define CONFIG_MTK_MT6877_DCM 1
+typedef uint64_t phys_addr_t;
+static u32 readl_relaxed(void *addr);
+''' + dcm_probe + r'''
 #define DEFINE_MUTEX(n) int n
 #define mutex_lock(p) do { assert(!*(p)); *(p) = 1; } while (0)
 #define mutex_unlock(p) do { assert(*(p)); *(p) = 0; } while (0)
@@ -265,6 +281,7 @@ static void test_vectors(void)
     assert(strstr(out, "eligible=1 sample=ok err=0 hz=120"));
     assert(strstr(out, "sodi=match") && strstr(out, "infra=match"));
     assert(strstr(out, "golden=lk60"));
+    assert(strstr(out, "infra_dcm_boot=unknown"));
     assert(strstr(out, "gmc=83cb03a6,83a6035b,100 fifo=88c00000 low=108"));
     assert(strstr(out, "threshold=8bf0416,3a703a6"));
     assert(strstr(out, "irq=67,0,0"));
@@ -431,12 +448,93 @@ static void test_refresh_guard(void)
     assert(bl8000_rate_planes_begin(120) == -ESTALE && !plane_lock);
 }
 
+/* Reuse the production DCM pass on host arrays. The LCD observation
+ * itself may read exactly its original pair, never these extra words.
+ */
+static u32 boot_regs[NR_BANKS][0x5000 / sizeof(u32)];
+static unsigned int boot_reads;
+
+static u32 readl_relaxed(void *addr)
+{
+    const struct dcm_reg *r;
+    assert(boot_reads < ARRAY_SIZE(dump_regs));
+    r = &dump_regs[boot_reads++];
+    assert(r->bank < NR_BANKS && r->offset < dcm_banks[r->bank].size);
+    assert(addr == &boot_regs[r->bank][r->offset / sizeof(u32)]);
+    return *(u32 *)addr;
+}
+
+static void test_dcm_boot(void)
+{
+    static const struct {
+        u32 cfg0, cfg1, cfg3;
+        const char *result;
+    } cases[] = {
+        { 0x7f, 0x40388000, 0xff, "reference" },
+        { 0xff, 0x40388000, 0xff, "reference" },
+        { 0x7e, 0x40388000, 0xff, "other" },
+        { 0x7f, 0x40388001, 0xff, "other" },
+        { 0x7f, 0x40388000, 0x1ff, "other" },
+        { U32_MAX, 0x40388000, 0xff, "partial" },
+        { 0x7f, U32_MAX, U32_MAX, "partial" },
+        { U32_MAX, U32_MAX, U32_MAX, "all_ones" },
+        { 0, 0, 0, "all_zero" },
+    };
+    struct emi_boot_sample incomplete = { 0 };
+    void *bases[NR_BANKS];
+
+    assert(!strcmp(mt6877_dcm_emi_boot(), "unknown"));
+    assert(ARRAY_SIZE(dump_regs) == 20);
+    assert(dcm_banks[INFRA_MEM].start == 0x10002000 &&
+           dcm_banks[INFRA_MEM].size == 0x1000);
+    for (unsigned int i = 0; i < NR_BANKS; i++)
+        bases[i] = boot_regs[i];
+    emi_boot_record(&incomplete, 0x28, 0x7f);
+    emi_boot_record(&incomplete, 0x2c, 0x40388000);
+    assert(emi_boot_classify(&incomplete) == EMI_BOOT_UNKNOWN);
+    emi_boot_record(&incomplete, 0x2c, 0x40388000);
+    emi_boot_record(&incomplete, 0x34, 0xff);
+    assert(emi_boot_classify(&incomplete) == EMI_BOOT_UNKNOWN);
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+        const char *out;
+        char marker[64];
+
+        reset();
+        idle_register(&comp, &directory, &video, &mode);
+        boot_reads = 0;
+        boot_regs[INFRA_MEM][0x28 / 4] = cases[i].cfg0;
+        boot_regs[INFRA_MEM][0x2c / 4] = cases[i].cfg1;
+        boot_regs[INFRA_MEM][0x34 / 4] = cases[i].cfg3;
+        dcm_dump_regs(bases);
+        assert(boot_reads == 20 && !strcmp(mt6877_dcm_emi_boot(), cases[i].result));
+        snprintf(marker, sizeof(marker), "infra_dcm_boot=%s\n", cases[i].result);
+        /* Values in the discarded boot mapping cannot affect a live read. */
+        memset(boot_regs, 0, sizeof(boot_regs));
+        syscon.f4 = 0xf000;
+        syscon.f8 = 0x3ffc0000;
+        infra_regs[0] = infra_regs[1] = U32_MAX;
+        out = sample();
+        assert(strstr(out, "eligible=1 sample=partial err=0 hz=120 "));
+        assert(strstr(out, "infra=unavailable infra_err=-5 infra_178_17c=- "));
+        assert(strstr(out, "infra_invalid=3 infra_cause=all_ones "));
+        assert(strstr(out, "sodi=different") && strstr(out, "golden=lk60"));
+        assert(strstr(out, marker) && boot_reads == 20 && map_reads == 2);
+
+        infra_regs[0] = infra_regs[1] = 0;
+        out = sample();
+        assert(strstr(out, "sample=ok") && strstr(out, "infra=match"));
+        assert(strstr(out, marker) && boot_reads == 20 && map_reads == 4);
+    }
+}
+
 int main(void)
 {
     test_vectors();
     test_rejections();
     test_infra();
     test_refresh_guard();
+    test_dcm_boot();
     puts("BL8000 idle: read-only register vectors, live gate, stale samples, map failures passed.");
     return 0;
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * BL8000 native userspace, kbase JM 11.38. Four typed DDK requests, a
- * read-only file, no job submission and no GPU memory requests.
+ * kbase JM 11.38. The info command keeps its read-only monitor context.
+ * The separate frame command must explicitly request a rendering context.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -18,25 +18,7 @@
 #include <sys/sysmacros.h>
 #include "char-node.h"
 
-/* musl defines its own ioctl encoders. Let the included Linux UAPI
- * provide the encoders in this translation unit without redefinitions.
- */
-#if defined(_IOC) && !defined(_IOC_TYPECHECK)
-#undef _IOC
-#undef _IO
-#undef _IOR
-#undef _IOW
-#undef _IOWR
-#endif
-#if defined(__GLIBC__)
-#define JM_REQUEST(cmd) ((unsigned long)(cmd))
-#else
-/* Linux musl declares ioctl(int, int, ...). Keep all 32 request bits. */
-#define JM_REQUEST(cmd) ((int)(unsigned int)(cmd))
-#endif
-
-#define MALI_USE_CSF 0
-#include "../../../../drivers/gpu/mediatek/bl8000/jm/include/uapi/gpu/arm/midgard/mali_kbase_ioctl.h"
+#include "gpu-jm.h"
 
 #define INFO_NODE	"/dev/mali0"
 #define INFO_CLASS	"/sys/class/misc/mali0"
@@ -58,6 +40,8 @@ struct info_properties {
 	unsigned int slices;
 	unsigned int slots;
 	unsigned int maximum_khz;
+	bool fragment_slot;
+	bool expected_slots;
 };
 
 static int same_directory(const char *first, const char *second)
@@ -127,7 +111,7 @@ static uint64_t packed_le(const unsigned char *p, size_t n)
 static int parse_properties(const unsigned char *p, size_t remaining,
 			    struct info_properties *out)
 {
-	enum { MODEL = 1, CORES = 2, L2 = 4, SLOTS = 8, MAXIMUM = 16 };
+	enum { MODEL = 1, CORES = 2, L2 = 4, SLOTS = 8, MAXIMUM = 16, JS0 = 32 };
 	unsigned int seen = 0;
 
 	while (remaining) {
@@ -168,7 +152,15 @@ static int parse_properties(const unsigned char *p, size_t remaining,
 			if (width != 4 || !value)
 				return -EPROTO;
 			out->slots = (unsigned int)__builtin_popcountll(value);
+			out->expected_slots = value == 7;
 			field = SLOTS;
+			break;
+		case KBASE_GPUPROP_RAW_JS_FEATURES_0:
+			/* JS_FEATURE_FRAGMENT_JOB, mali_kbase_gpu_regmap_jm.h. */
+			if (width != 4)
+				return -EPROTO;
+			out->fragment_slot = !!(value & (UINT32_C(1) << 9));
+			field = JS0;
 			break;
 		case KBASE_GPUPROP_GPU_FREQ_KHZ_MAX:
 			if (width != 4 || (value != 902000 && value != 950000))
@@ -183,13 +175,14 @@ static int parse_properties(const unsigned char *p, size_t remaining,
 		p += width;
 		remaining -= width;
 	}
-	return seen == (MODEL | CORES | L2 | SLOTS | MAXIMUM) ? 0 : -ENODATA;
+	return (seen & ~JS0) == (MODEL | CORES | L2 | SLOTS | MAXIMUM) ? 0 : -ENODATA;
 }
 
-static int query_info(int fd, struct info_properties *props, const char **step)
+static int query_info(int fd, struct info_properties *props, const char **step,
+		      bool frame)
 {
 	struct kbase_ioctl_version_check version = { 0 };
-	struct kbase_ioctl_set_flags flags = { .create_flags = INFO_NO_SUBMIT };
+	struct kbase_ioctl_set_flags flags = { .create_flags = frame ? 0 : INFO_NO_SUBMIT };
 	struct kbase_ioctl_get_ddk_version ddk = { 0 };
 	struct kbase_ioctl_get_gpuprops request = { 0 };
 	unsigned char properties[2048] = { 0 };
@@ -205,7 +198,7 @@ static int query_info(int fd, struct info_properties *props, const char **step)
 	    version.minor != BASE_UK_VERSION_MINOR)
 		return -EPROTONOSUPPORT;
 
-	*step = "monitor";
+	*step = frame ? "context" : "monitor";
 	ret = ioctl(fd, JM_REQUEST(KBASE_IOCTL_SET_FLAGS), &flags);
 	if (ret < 0)
 		return -errno;
@@ -239,31 +232,62 @@ static int query_info(int fd, struct info_properties *props, const char **step)
 	return parse_properties(properties, (size_t)n, props);
 }
 
-int gpu_info(void)
+static int checked_context(struct info_properties *props, const char **step,
+			   bool frame)
 {
-	struct info_properties props = { 0 };
 	struct stat node;
-	const char *step = "endpoint";
 	int ret, fd;
 
+	*step = "endpoint";
 	if (getuid() || geteuid())
-		return 2;
+		return -EPERM;
 	ret = bl_wait_char_node(INFO_NODE, INFO_CLASS, 2000, &node);
 	if (!ret)
 		ret = check_endpoint(&node);
 	if (ret)
-		goto error;
-	step = "open";
-	fd = open(INFO_NODE, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-	if (fd < 0) {
-		ret = -errno;
-		goto error;
-	}
-	step = "identity";
+		return ret;
+	*step = "open";
+	fd = open(INFO_NODE, (frame ? O_RDWR : O_RDONLY) |
+		  O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0)
+		return -errno;
+	*step = "identity";
 	ret = check_open_file(fd, &node);
 	if (!ret)
-		ret = query_info(fd, &props, &step);
-	if (close(fd) && !ret) {
+		ret = query_info(fd, props, step, frame);
+	if (!ret && frame && (!props->fragment_slot || !props->expected_slots ||
+			       props->cores != 4 || props->slices != 2)) {
+		*step = "fragment-slot";
+		ret = -ENODEV;
+	}
+	if (ret) {
+		close(fd);
+		return ret;
+	}
+	return fd;
+}
+
+int gpu_frame_context(const char **step)
+{
+	struct info_properties props = { 0 };
+
+	return checked_context(&props, step, true);
+}
+
+int gpu_info(void)
+{
+	struct info_properties props = { 0 };
+	const char *step = "endpoint";
+	int ret = 0, fd;
+
+	if (getuid() || geteuid())
+		return 2;
+	fd = checked_context(&props, &step, false);
+	if (fd < 0) {
+		ret = fd;
+		goto error;
+	}
+	if (close(fd)) {
 		ret = -errno;
 		step = "close";
 	}

@@ -570,6 +570,40 @@ int history_cmd(int argc, char **argv)
 	return show_history(true);
 }
 
+/* Preserve the original 1024-byte history layout. Optional diagnostics
+ * must fit together or the original row goes out unchanged.
+ */
+static void append_infra_evidence(char *line, size_t size,
+				  const char *idle, const char *infra)
+{
+	static const char *const known[] = {
+		"reference", "other", "partial", "all_ones", "all_zero", "unknown",
+	};
+	char mask[2], cause[12], boot[12], suffix[80];
+	size_t used = strlen(line);
+	bool observation = false, detail;
+	int n;
+
+	token(idle, "infra_invalid", mask, sizeof(mask));
+	token(idle, "infra_cause", cause, sizeof(cause));
+	token(idle, "infra_dcm_boot", boot, sizeof(boot));
+	for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++)
+		if (!strcmp(boot, known[i]))
+			observation = true;
+	detail = !strcmp(infra, "unavailable") &&
+		 ((!strcmp(cause, "all_ones") && mask[0] >= '1' && mask[0] <= '3') ||
+		  (!strcmp(cause, "mapping") && !strcmp(mask, "0")));
+	if (!observation && !detail)
+		return;
+	n = snprintf(suffix, sizeof(suffix), "%s%s%s%s%s%s",
+		     detail ? " infra_invalid=" : "", detail ? mask : "",
+		     detail ? " infra_cause=" : "", detail ? cause : "",
+		     observation ? " infra_dcm_boot=" : "", observation ? boot : "");
+	if (n > 0 && (size_t)n < sizeof(suffix) &&
+	    used < size && (size_t)n < size - used)
+		memcpy(line + used, suffix, (size_t)n + 1);
+}
+
 static void record_sample(int fd, unsigned int seq, int64_t ms,
 			  const struct observer *o, const struct reading *r, const char *idle)
 {
@@ -653,7 +687,10 @@ static void record_sample(int fd, unsigned int seq, int64_t ms,
 		     o->phase == SETTLE ? (long long)(o->window.deadline - ms) : 0LL,
 		     policies[o->trial.mode], hz, changes, uf, abnormal, dsi, relay,
 		     frames, bad, session, stream_view, plane_view, bw_err, o->retry);
-	if (n < 0 || (size_t)n >= sizeof(line) || flock(fd, LOCK_EX | LOCK_NB))
+	if (n < 0 || (size_t)n >= sizeof(line))
+		return;
+	append_infra_evidence(line, sizeof(line), idle, infra);
+	if (flock(fd, LOCK_EX | LOCK_NB))
 		return;
 	ssize_t done = pwrite(fd, line, sizeof(line), (off_t)slot * RECORD_SIZE);
 	if (done > 0 && done < (ssize_t)sizeof(line)) {

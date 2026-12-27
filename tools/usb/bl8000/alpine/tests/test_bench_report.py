@@ -256,3 +256,51 @@ for source, changed in (("dma_error=0", "dma_error=-13"), ("power=1 power_error"
 line = "stage=restore error=-110 blocked=1 channel=8 elapsed_ms=201 detail=report cleanup=-16"
 lines, watts, die = report.meter_summary([line, "result=unavailable rc=1"], True)
 assert watts is None and die is None and "cleanup=-16" in " ".join(lines) and "СТОП." in " ".join(lines)
+sticky = "stage=conversion error=-11 blocked=0 channel=8 elapsed_ms=173 detail=sticky cleanup=0"
+for suffix in ("", " pause=clear", " pause=PRIVATE_TOKEN"):
+    notes, power, temp = report.meter_summary([sticky + suffix, "result=unavailable rc=1"], True)
+    assert power is None and temp is None and "IBUS" in " ".join(notes)
+    assert "PRIVATE_TOKEN" not in " ".join(notes)
+
+# 0.13.1 separates a permission mismatch from unavailable lock evidence.
+patch = now.replace("-0.13\n", "-0.13.1\n").replace("scsi_reset", "upiu_good_segment")
+assert "upiu_good_segment" in output(patch)
+paired = patch.replace("power_step=none", "power_step=pair_ramp rail_entry=paired "
+                       "initial_core_uv=750000 initial_sram_uv=750000 rail_return=restored")
+assert "750000/750000" in output(paired) and "pair_ramp" in output(paired)
+assert "СТОП." in output(paired.replace("rail_return=restored", "rail_return=failed"))
+assert "PRIVATE_TOKEN" not in output(paired.replace("rail_entry=paired", "rail_entry=PRIVATE_TOKEN"))
+blocked = md.replace("dma_check=ok dma_error=0", "dma_check=emi-swlock-shape dma_error=-95")
+assert "программной блокировки" in output(patch.replace(old_md, blocked))
+assert "Оба этапа" not in output(patch.replace(old_md, blocked))
+index_line = ("nv_indexed=0 nv_fetched=0 scan=-74 stop=0 nv_step=gpt_primary "
+              "nv_detail=header_crc nv_error=-74")
+assert "header_crc" in " ".join(report.index_summary([index_line]))
+assert "PRIVATE_TOKEN" not in " ".join(report.index_summary([index_line.replace("header_crc", "PRIVATE_TOKEN")]))
+assert "СТОП." in " ".join(report.index_summary([index_line.replace("nv_fetched=0", "nv_fetched=1")]))
+assert "до ext4" in " ".join(report.index_summary([index_line.replace("header_crc", "header_id")]))
+assert "до ext4" in " ".join(report.wifi_summary(
+    ["state=off first_step=gpt_primary first_error=-74 nv_step=header_id nv_error=-74"], True))
+assert "слота A" in " ".join(report.gpt_note("gpt_select", "factory_layout"))
+assert not report.gpt_note("ext4", "header_id")
+assert "0.13.2" in " ".join(report.gpt_note("gpt_backup", "array_window"))
+assert "EEA" in " ".join(report.gpt_note("gpt_select", "slot_offset"))
+assert "SGPT" in " ".join(report.ufs_marks({"lu2_sgpt": "1"}))
+assert not report.ufs_marks({"lu2_sgpt": "0"})
+assert "OVL" in " ".join(report.handoff_summary([
+    "planes    stage=verify-done err=-11 status=live write=1 retired=0"]))
+assert "RDMA 2" in " ".join(report.handoff_summary([
+    "planes    stage=linux err=0 status=live write=1 retired=1 verify_retries=2"]))
+assert not report.handoff_summary(["planes   stage=linux err=0 write=1 retired=0 verify_retries=0"])
+
+ibus = "stage=conversion error=-110 blocked=0 channel=5 elapsed_ms=777 detail=deadline cleanup=0 pause=none"
+telemetry = (" timeout=channel at=before_poll polls=5 ready=1 tagged=5 matched=1 "
+             "fenced=1 candidate=0 prev_pauses=3 retry=none die_ms=220 vbus_ms=225 "
+             "fail_ms=774 phase_ms=329 armed_ms=244 guard_ms=79 first_ms=82 ack_ms=83")
+for s, prefix in (("", "окно канала IBUS"), (telemetry, "Опросов 5"),
+                  (telemetry.replace("ready=1", "ready=0"), "противоречат"),
+                  (telemetry.replace("at=before_poll", "at=PRIVATE_TOKEN"), "Неполная"),
+                  (telemetry.replace("candidate=0", "candidate=1"), "отброшен")):
+    notes, power, temp = report.meter_summary([ibus + s, "result=unavailable rc=1"], True)
+    assert power is None and temp is None and prefix in " ".join(notes)
+    assert "PRIVATE_TOKEN" not in " ".join(notes)

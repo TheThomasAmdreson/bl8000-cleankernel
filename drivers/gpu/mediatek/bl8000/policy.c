@@ -135,7 +135,7 @@ int bl_gpu_limit(struct bl_gpu_policy *policy, bool dynamic, unsigned int *cap)
 	if (!l.pbm_valid || !l.leakage_valid || !l.leakage_mw ||
 	    !l.battery_valid || l.hottest_mc >= BL_GPU_TARGET_MC)
 		dynamic = false;
-	for (i = dynamic ? policy->top : BL_GPU_FLOOR_IDX;
+	for (i = dynamic ? max(policy->top, policy->rail_top) : BL_GPU_FLOOR_IDX;
 	     i < BL_GPU_MAX_OPPS; i++) {
 		const struct bl_gpu_opp *p = &policy->opp[i];
 

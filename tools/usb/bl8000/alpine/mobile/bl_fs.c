@@ -27,7 +27,6 @@
 #include <time.h>
 #include <unistd.h>
 #include "../char-node.h"
-#include "../../../../../include/uapi/linux/bl8000-nvdata.h"
 
 /* Linux UAPI, include/uapi/linux/falloc.h in the 4.19 target tree. */
 #ifndef FALLOC_FL_KEEP_SIZE
@@ -533,7 +532,25 @@ static int load_tree(struct bl_fs_private *p, int dir, int parent,
 	return ret;
 }
 
-static int calibration_index(struct bl_fs_private *p, int fd)
+static bool nv_label(const char *name, size_t size)
+{
+	const char *end = memchr(name, 0, size);
+
+	return end && end != name &&
+		strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789_") == (size_t)(end - name);
+}
+
+static int nv_local(struct bl_nv_status *v, const char *why, int error)
+{
+	if (error && !v->error) {
+		v->error = error;
+		memcpy(v->step, "client", sizeof("client"));
+		snprintf(v->detail, sizeof(v->detail), "%s", why);
+	}
+	return error;
+}
+
+static int calibration_index(struct bl_fs_private *p, int fd, struct bl_nv_status *v)
 {
 #define NV_NAME(i, name, offset) [i] = name,
 	static const char names[BL_NV_RECORDS][9] = { BL_NV_NAMES(NV_NAME) };
@@ -542,19 +559,34 @@ static int calibration_index(struct bl_fs_private *p, int fd)
 	unsigned int i;
 	int z, nv, cal;
 
-	if (ioctl(fd, BL_NV_INDEX, &index))
-		return -errno;
+	_Static_assert(sizeof(struct bl_nv_status) == 56, "BL_NV_LAST_ERROR layout");
+	if (ioctl(fd, BL_NV_INDEX, &index)) {
+		struct bl_nv_status status = {};
+		int original = -errno;
+
+		/* Query this open file before teardown. A diagnostic failure
+		 * never replaces the original errno or repeats the index.
+		 */
+		if (ioctl(fd, BL_NV_LAST_ERROR, &status))
+			return nv_local(v, "index_ioctl", original);
+		if (status.reserved || status.error >= 0 || status.error < -4095 ||
+		    !nv_label(status.step, sizeof(status.step)) ||
+		    !nv_label(status.detail, sizeof(status.detail)))
+			return nv_local(v, "index_reply", original);
+		*v = status;
+		return original;
+	}
 	if (index.layout != BL_NV_LAYOUT || !index.count || index.count > BL_NV_RECORDS)
-		return -EPROTO;
+		return nv_local(v, "index_layout", -EPROTO);
 	z = add_object(p, -1, "Z", true);
 	if (z < 0)
-		return z;
+		return nv_local(v, "index_root", z);
 	nv = add_object(p, z, "NVRAM", true);
 	if (nv < 0)
-		return nv;
+		return nv_local(v, "index_root", nv);
 	cal = add_object(p, nv, "CALIBRAT", true);
 	if (cal < 0)
-		return cal;
+		return nv_local(v, "index_root", cal);
 	for (i = 0; i < BL_NV_RECORDS; ++i) {
 		int id;
 
@@ -562,22 +594,23 @@ static int calibration_index(struct bl_fs_private *p, int fd)
 			continue;
 		if (index.size[i] > BL_NV_MAX_BYTES || index.size[i] > FS_CAPACITY - p->bytes ||
 		    !valid_name(names[i], false))
-			return -ERANGE;
+			return nv_local(v, "index_size", -ERANGE);
 		id = add_object(p, cal, names[i], false);
 		if (id < 0)
-			return id;
+			return nv_local(v, "index_object", id);
 		p->files[id].size = index.size[i];
 		p->files[id].source = i + 1;
 		p->bytes += index.size[i];
 		p->source_files++;
 	}
 	if ((unsigned int)p->source_files != index.count)
-		return -EBADMSG;
+		return nv_local(v, "index_count", -EBADMSG);
 	p->calibration_fd = fd;
 	return 0;
 }
 
-static int snapshot(struct bl_fs_private *p, const char *root, int calibration)
+static int snapshot(struct bl_fs_private *p, const char *root, int calibration,
+		    struct bl_nv_status *v)
 {
 	struct stat st, after;
 	char relative[FS_MAX_PATH + 1], *pos, *name;
@@ -611,7 +644,7 @@ static int snapshot(struct bl_fs_private *p, const char *root, int calibration)
 		goto out;
 	}
 	if (calibration >= 0) {
-		ret = calibration_index(p, calibration);
+		ret = calibration_index(p, calibration, v);
 		goto out;
 	}
 	memcpy(relative, root + 5, strlen(root + 5) + 1);
@@ -1740,19 +1773,23 @@ static int start_source(struct bl_fs *s, const char *root, bool nvdata)
 		return -EPERM;
 	p = calloc(1, sizeof(*p));
 	if (!p)
-		return -ENOMEM;
+		return nvdata ? nv_local(&s->nv, "index_alloc", -ENOMEM) : -ENOMEM;
 	p->store = -1;
 	p->calibration_fd = -1;
 	s->owner = getpid();
 	s->private_data = p;
-	ret = nvdata ? 0 : snapshot(p, root, -1);
+	ret = nvdata ? 0 : snapshot(p, root, -1, NULL);
 	if (!ret) {
 		ret = acquire_port();
 		if (ret >= 0) {
 			s->fd = ret;
-			ret = nvdata ? snapshot(p, NULL, s->fd) : 0;
+			ret = nvdata ? snapshot(p, NULL, s->fd, &s->nv) : 0;
+			if (ret && nvdata)
+				nv_local(&s->nv, "index_tmpfs", ret);
 			if (!ret && nvdata)
 				s->nv_indexed = (unsigned int)p->source_files;
+		} else if (nvdata) {
+			nv_local(&s->nv, "index_port", ret);
 		}
 	}
 	if (ret < 0) {

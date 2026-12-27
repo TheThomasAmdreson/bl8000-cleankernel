@@ -25,6 +25,7 @@ fi
 usage() {
     echo "Usage: $0 [--power-lab | --iram standard-report factory-DEF] base-dir-or-img apk-dir output-dir [lab-ed25519.pub]" >&2
     echo 'Optional BL8000_ONLY_NCM_USB2=1 or BL8000_RESUME_BUILD=1. All profiles retain checks.' >&2
+    echo 'BL8000_LAB_PUBKEY may supply the lab Ed25519 public key instead of the last argument.' >&2
     exit 2
 }
 release=$(sed -n 's/^#define BL8000_RELEASE "\([0-9.]*\)"$/\1/p' "$(dirname "$0")/version.h")
@@ -66,7 +67,14 @@ if [[ -n ${BL8000_FACTORY_IMAGE:-} ]]; then
 else
     echo "Mali r1p0 needs BL8000_FACTORY_IMAGE for its factory WA. Other drivers remain available." >&2
 fi
-if (( $# == 4 )); then key=(--authorized-key "$(realpath -- "$4")"); fi
+if (( $# == 4 )) && [[ -n ${BL8000_LAB_PUBKEY:-} ]]; then
+    echo 'Supply the public key once, by argument or BL8000_LAB_PUBKEY.' >&2
+    exit 2
+fi
+if (( $# == 4 )) || [[ -n ${BL8000_LAB_PUBKEY:-} ]]; then
+    pub=$(realpath -- "${4-${BL8000_LAB_PUBKEY:-}}")
+    key=(--authorized-key "$pub")
+fi
 [[ -d $apks && ( -d $base || -f $base ) && ( ! -e $out || $resume == 1 ) && ! -L $out ]] || {
     echo 'Check input files and select a fresh output directory.' >&2; exit 1
 }
@@ -128,10 +136,24 @@ stage=$(mktemp -d "$out/.checking.XXXXXXXX")
 cleanup() {
     # This directory was created by this process. Never remove a published image.
     rm -f -- "$stage/"*.img "$stage/fixture-bl8000-ili.bin" "$stage/bl8000_ili_def.h" \
-        "$stage/arch-link.sh" "$stage/SHA256SUMS"
+        "$stage/arch-link.sh" "$stage/arch-phone.py" "$stage/lab_ed25519.pub" "$stage/SHA256SUMS"
     rmdir -- "$stage" || :
 }
 trap cleanup EXIT
+# Snapshot the one validated public record (without comments) for all
+# profiles. A later change to the input cannot switch hosts between builds.
+verify_key=(--no-authorized-key)
+if (( ${#key[@]} )); then
+    python3 -B - "$src" "$pub" > "$stage/lab_ed25519.pub" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+import pack
+sys.stdout.buffer.write(pack.public_key(pack.read(Path(sys.argv[2]), 8192)))
+PY
+    key=(--authorized-key "$stage/lab_ed25519.pub")
+    verify_key=("${key[@]}")
+fi
 publish() {
     local from=$1 to=$2
     if [[ -e $to || -L $to ]]; then
@@ -189,7 +211,7 @@ package_profile() {
         --usb "$mode" --base "$base" --apks "$apks" --out "$dest" "${key[@]}" "${pack_touch[@]}" "${stock[@]}" "$@" \
         2>&1 | tee -a "$out/pack.log"
     python3 -B "$src/check_image.py" --config "$out/linux/.config" --raw "$img" \
-        --phone "$out/lab/phone" --usb "$mode" "${iram[@]}" "${lab[@]}" "${stock[@]}" "$@" "$dest" \
+        --phone "$out/lab/phone" --usb "$mode" "${iram[@]}" "${lab[@]}" "${stock[@]}" "${verify_key[@]}" "$@" "$dest" \
         2>&1 | tee -a "$out/pack.log"
     images+=("$name")
 }
@@ -208,6 +230,8 @@ for name in "${images[@]}"; do
 done
 cp "$src/arch-link.sh" "$stage/arch-link.sh"
 publish "$stage/arch-link.sh" "$out/arch-link.sh"
-(cd "$out" && sha256sum -- "${images[@]}" arch-link.sh linux/.config lab/phone > "$stage/SHA256SUMS")
+cp "$src/arch-phone.py" "$stage/arch-phone.py"
+publish "$stage/arch-phone.py" "$out/arch-phone.py"
+(cd "$out" && sha256sum -- "${images[@]}" arch-link.sh arch-phone.py linux/.config lab/phone > "$stage/SHA256SUMS")
 publish "$stage/SHA256SUMS" "$out/SHA256SUMS"
 echo "Ready for review: $out"

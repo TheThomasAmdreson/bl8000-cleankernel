@@ -8,6 +8,7 @@
  */
 #include <linux/blkdev.h>
 #include <linux/crc32.h>
+#include <linux/ctype.h>
 #include <linux/device.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
@@ -17,6 +18,7 @@
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/pm_runtime.h>
+#include <linux/ratelimit.h>
 #include <linux/sched.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -49,6 +51,14 @@
 #define BL_GPT_LIMIT		128U
 #define BL_GPT_BYTES		(BL_GPT_LIMIT * BL_GPT_ENTRY)
 #define BL_GPT_BLOCKS		(BL_GPT_BYTES / BL_SECTOR)
+/* MT6877 RU scatter, UFS_LU2. Use 32 KiB including the header
+ * as a placement ceiling, never as an inferred EEA array address.
+ * The actual extent must come from both checked on-device headers.
+ */
+#define BL_SGPT_BYTES		0x8000U
+#define BL_SGPT_BLOCKS		(BL_SGPT_BYTES / BL_SECTOR)
+#define BL_RU_NVDATA_OFFSET	0x0a208000U
+#define BL_RU_NVDATA_BYTES	0x04000000U
 #define BL_GPT_NAME_BYTES	72U
 #define BL_GPT_NAME_OFF		56U
 
@@ -61,15 +71,83 @@ struct bl_nv_lun_private {
 	u64 disk_last;
 	u64 first, last, bytes;
 	bool bound, capacity10, read10;
+	bool blank_lba0;
 	const char *step;
 	int error;
 };
 
 struct bl_nv_table {
 	u64 first, last, array_lba;
-	u32 entries, array_crc;
+	u32 header_bytes, entries, array_crc;
 	u8 disk_guid[16];
+	bool backup, authorized;
 };
+
+struct bl_nv_slice {
+	u64 first, last;
+};
+
+/* Bound the span without ever adding an untrusted LBA to a length.
+ * An apparent 512-byte address is diagnostic only. Both LK and the
+ * UFS commands address this LU in 4096-byte units.
+ */
+static const char *nv_array_bounds(u64 disk_last, const struct bl_nv_table *g)
+{
+	const u64 pos = g->array_lba;
+	u32 blocks;
+
+	if (disk_last < 3 + 2 * BL_GPT_BLOCKS || !g->entries ||
+	    g->entries > BL_GPT_LIMIT || g->first < 2 + BL_GPT_BLOCKS ||
+	    g->last < g->first || g->last >= disk_last - BL_GPT_BLOCKS)
+		return "array_window";
+	blocks = DIV_ROUND_UP(g->entries * BL_GPT_ENTRY, BL_SECTOR);
+	if (!g->backup)
+		return pos < 2 || pos - 2 > BL_GPT_BLOCKS - blocks ?
+			"array_window" : NULL;
+
+	if (!pos)
+		return "array_zero";
+	if (pos == 1 || pos == disk_last)
+		return "array_header";
+	if (pos < 2 + BL_GPT_BLOCKS)
+		return "array_primary";
+	if (pos < g->first)
+		return "array_before_data";
+	if (pos <= g->last)
+		return "array_usable";
+	if (pos > disk_last) {
+		const unsigned int ratio = BL_SECTOR / 512U;
+		u64 candidate = pos / ratio;
+
+		if (!(pos % ratio) && candidate > g->last && candidate < disk_last &&
+		    disk_last - candidate < BL_SGPT_BLOCKS &&
+		    disk_last - candidate >= blocks)
+			return "array_512_units";
+		return "array_past_end";
+	}
+	if (disk_last - pos < blocks)
+		return "array_over_header";
+	if (disk_last - pos >= BL_SGPT_BLOCKS)
+		return pos - g->last == 1 ? "array_far_edge" : "array_far_gap";
+	if (disk_last - pos > BL_GPT_BLOCKS && disk_last - g->last < BL_SGPT_BLOCKS)
+		return "array_tail_short";
+	return NULL;
+}
+
+/* Plain pre-bind requests see only the three fixed metadata blocks.
+ * An array read needs its exact, short-lived checked descriptor. No
+ * scanning of gaps, alternate address selection or partition fallback.
+ */
+static bool nv_metadata_lba(u64 disk_last, const struct bl_nv_table *g, u64 lba)
+{
+	if (disk_last < 3 + 2 * BL_GPT_BLOCKS || lba > disk_last)
+		return false;
+	if (!g)
+		return lba <= 1 || lba == disk_last;
+	if (!g->authorized || nv_array_bounds(disk_last, g) || lba < g->array_lba)
+		return false;
+	return lba - g->array_lba < DIV_ROUND_UP(g->entries * BL_GPT_ENTRY, BL_SECTOR);
+}
 
 static DEFINE_MUTEX(bl_nv_mutex);
 static struct bl_nv_lun_private *bl_nv_owner;
@@ -95,9 +173,26 @@ static int nv_problem(struct bl_nv_lun_private *d, const char *detail, int error
 enum nv_response {
 	NV_NO_RESPONSE,
 	NV_MULTIPLE,
-	NV_BAD_UPIU,
+	NV_NO_UPIU,
+	NV_REQ_HEADER,
+	NV_REQ_FLAGS,
+	NV_REQ_FORMAT,
+	NV_REQ_LENGTH,
+	NV_REQ_CDB,
+	NV_RSP_TYPE,
+	NV_RSP_TAG,
+	NV_RSP_EHS,
+	NV_RSP_FLAGS,
 	NV_RESIDUAL,
+	NV_RSP_CODE,
+	NV_RSP_STATUS,
+	NV_RSP_COMMAND,
+	NV_GOOD_SEGMENT,
+	NV_GOOD_SENSE,
+	NV_BAD_SEGMENT,
+	NV_BAD_SENSE_LEN,
 	NV_BAD_SENSE,
+	NV_TUR_RESET,
 	NV_CHECK,
 	NV_COMPLETE,
 };
@@ -125,7 +220,9 @@ static void nv_expect(struct scsi_device *sdev, const u8 *cdb, unsigned int len)
 
 /* ufshcd.c sends the CDB zero-padded to 16 bytes. Check the actual
  * UPIU, not just the original SCSI request. The response must belong
- * to this task and carry neither an error response nor a residual.
+ * to this task and carry no residual. A task failure can only signal
+ * that a fresh, data-less TEST UNIT READY is needed. It never counts
+ * as a completed transfer or authorizes a different CDB.
  */
 static enum nv_response nv_observe(const struct ufshcd_lrb *lrb)
 {
@@ -133,29 +230,64 @@ static enum nv_response nv_observe(const struct ufshcd_lrb *lrb)
 	const struct utp_upiu_rsp *rsp = lrb->ucd_rsp_ptr;
 	u8 flags = nv_reply.length ? UPIU_CMD_FLAGS_READ : UPIU_CMD_FLAGS_NONE;
 	u32 header, result, segment;
+	bool tur_failed;
 	const u8 *sense;
 	u16 len;
 
-	if (!req || !rsp ||
-	    req->header.dword_0 != UPIU_HEADER_DWORD(UPIU_TRANSACTION_COMMAND,
-			flags, BL_USER_LUN, lrb->task_tag) ||
-	    req->header.dword_1 || req->header.dword_2 ||
-	    be32_to_cpu(req->sc.exp_data_transfer_len) != nv_reply.length ||
-	    memcmp(req->sc.cdb, nv_reply.cdb, sizeof(nv_reply.cdb)))
-		return NV_BAD_UPIU;
+	if (!req || !rsp)
+		return NV_NO_UPIU;
+	/* Match the exact no-data or read header emitted by
+	 * ufshcd_prepare_utp_scsi_cmd_upiu(), including LU2 and tag.
+	 */
+	header = be32_to_cpu(req->header.dword_0);
+	if (((header >> 16) & 0xff) != flags)
+		return NV_REQ_FLAGS;
+	if (req->header.dword_0 != UPIU_HEADER_DWORD(UPIU_TRANSACTION_COMMAND,
+				flags, BL_USER_LUN, lrb->task_tag))
+		return NV_REQ_HEADER;
+	if (req->header.dword_1 || req->header.dword_2)
+		return NV_REQ_FORMAT;
+	if (be32_to_cpu(req->sc.exp_data_transfer_len) != nv_reply.length)
+		return NV_REQ_LENGTH;
+	if (memcmp(req->sc.cdb, nv_reply.cdb, sizeof(nv_reply.cdb)))
+		return NV_REQ_CDB;
+
 	header = be32_to_cpu(rsp->header.dword_0);
-	result = be32_to_cpu(rsp->header.dword_1) & MASK_RSP_UPIU_RESULT;
+	result = be32_to_cpu(rsp->header.dword_1);
 	segment = be32_to_cpu(rsp->header.dword_2) & MASK_RSP_UPIU_DATA_SEG_LEN;
-	if ((header >> 24) != UPIU_TRANSACTION_RESPONSE ||
-	    (header & 0xff) != (u32)lrb->task_tag ||
-	    (be32_to_cpu(rsp->header.dword_2) >> 24))
-		return NV_BAD_UPIU;
-	if ((header & GENMASK(23, 16)) || rsp->sr.residual_transfer_count)
+	if ((header >> 24) != UPIU_TRANSACTION_RESPONSE)
+		return NV_RSP_TYPE;
+	if ((header & 0xff) != (u32)lrb->task_tag)
+		return NV_RSP_TAG;
+	if (be32_to_cpu(rsp->header.dword_2) >> 24)
+		return NV_RSP_EHS;
+	if (header & GENMASK(23, 16))
+		return NV_RSP_FLAGS;
+	if (rsp->sr.residual_transfer_count)
 		return NV_RESIDUAL;
-	if (result == SAM_STAT_GOOD)
-		return (segment || rsp->sr.sense_data_len) ? NV_BAD_UPIU : NV_COMPLETE;
-	if (be32_to_cpu(rsp->header.dword_1) != SAM_STAT_CHECK_CONDITION)
-		return NV_BAD_UPIU;
+	if (result & ~MASK_RSP_UPIU_RESULT)
+		return NV_RSP_COMMAND;
+	/* LK +677ce..+677fa separates a failed TUR with unit attention.
+	 * Accept only task failure 1 + CHECK CONDITION for that path.
+	 * Linux 4.19 returns the status byte alone to the SCSI midlayer.
+	 */
+	tur_failed = !nv_reply.length && nv_reply.cdb[0] == TEST_UNIT_READY &&
+		     result == (BIT(UPIU_RSP_CODE_OFFSET) | SAM_STAT_CHECK_CONDITION);
+	if ((result & MASK_TASK_RESPONSE) && !tur_failed)
+		return NV_RSP_CODE;
+	if (result == SAM_STAT_GOOD) {
+		/* The response data segment is separate from DMA. Both
+		 * absent and an explicit big-endian zero-length field mean
+		 * zero sense bytes. No padding or extra payload is accepted.
+		 */
+		if (rsp->sr.sense_data_len)
+			return NV_GOOD_SENSE;
+		if (segment && segment != sizeof(rsp->sr.sense_data_len))
+			return NV_GOOD_SEGMENT;
+		return NV_COMPLETE;
+	}
+	if ((result & MASK_SCSI_STATUS) != SAM_STAT_CHECK_CONDITION)
+		return NV_RSP_STATUS;
 
 	/* The SCSI core normalizes the sense separately. A short prefix
 	 * must never imply a zero ASCQ, nor can deferred sense authorize
@@ -163,9 +295,10 @@ static enum nv_response nv_observe(const struct ufshcd_lrb *lrb)
 	 */
 	len = be16_to_cpu(rsp->sr.sense_data_len);
 	sense = rsp->sr.sense_data;
-	if (len < 8 || len > sizeof(rsp->sr.sense_data) || segment != (u32)len + 2 ||
-	    8 + sense[7] > len)
-		return NV_BAD_SENSE;
+	if (segment != (u32)len + sizeof(rsp->sr.sense_data_len))
+		return NV_BAD_SEGMENT;
+	if (len < 8 || len > sizeof(rsp->sr.sense_data) || 8 + sense[7] > len)
+		return NV_BAD_SENSE_LEN;
 	switch (sense[0] & 0x7f) {
 	case 0x70:
 		if (len < 14 || sense[7] < 6 || (sense[2] & 0xe0))
@@ -175,6 +308,16 @@ static enum nv_response nv_observe(const struct ufshcd_lrb *lrb)
 		break;
 	default:
 		return NV_BAD_SENSE;
+	}
+	/* +678d4 and +6a36c: fixed-format ASC/ASCQ at offsets 12/13.
+	 * No descriptor, deferred error, media change or missing byte can
+	 * trigger this special retry. Do not retain the raw sense.
+	 */
+	if (tur_failed) {
+		if ((sense[0] & 0x7f) != 0x70 || 8 + sense[7] != len ||
+		    sense[2] != UNIT_ATTENTION || sense[12] != 0x29 || sense[13])
+			return NV_RSP_CODE;
+		return NV_TUR_RESET;
 	}
 	return NV_CHECK;
 }
@@ -427,17 +570,61 @@ static void nv_end(struct bl_nv_lun_private *d)
 }
 
 static const char *nv_io_detail(enum nv_response observed, int result,
-				int residual)
+				int residual, const struct scsi_sense_hdr *sense)
 {
 	switch (observed) {
 	case NV_MULTIPLE:
 		return "upiu_duplicate";
-	case NV_BAD_UPIU:
-		return "upiu_invalid";
+	case NV_NO_UPIU:
+		return "upiu_pointer";
+	case NV_REQ_HEADER:
+		return "upiu_req_header";
+	case NV_REQ_FLAGS:
+		return "upiu_req_flags";
+	case NV_REQ_FORMAT:
+		return "upiu_req_format";
+	case NV_REQ_LENGTH:
+		return "upiu_req_length";
+	case NV_REQ_CDB:
+		return "upiu_req_cdb";
+	case NV_RSP_TYPE:
+		return "upiu_rsp_type";
+	case NV_RSP_TAG:
+		return "upiu_rsp_tag";
+	case NV_RSP_EHS:
+		return "upiu_rsp_ehs";
+	case NV_RSP_FLAGS:
+		return "upiu_rsp_flags";
+	case NV_RSP_CODE:
+		return "upiu_rsp_code";
+	case NV_RSP_STATUS:
+		return "upiu_rsp_status";
+	case NV_RSP_COMMAND:
+		return "upiu_rsp_command";
+	case NV_GOOD_SEGMENT:
+		return "upiu_good_segment";
+	case NV_GOOD_SENSE:
+		return "upiu_good_sense";
+	case NV_BAD_SEGMENT:
+		return "upiu_check_segment";
+	case NV_BAD_SENSE_LEN:
+		return "upiu_sense_length";
 	case NV_RESIDUAL:
 		return "upiu_short";
 	case NV_BAD_SENSE:
 		return "upiu_sense";
+	case NV_TUR_RESET:
+	case NV_CHECK:
+		if (residual)
+			return "scsi_resid";
+		if (result != ((DRIVER_SENSE << 24) | SAM_STAT_CHECK_CONDITION))
+			return "scsi_check_result";
+		if (observed == NV_TUR_RESET ||
+		    (sense->response_code != 0x70 && sense->response_code != 0x72))
+			return "scsi_check_sense";
+		if (sense->sense_key == UNIT_ATTENTION)
+			return "scsi_attention";
+		return "scsi_status";
 	default:
 		break;
 	}
@@ -494,11 +681,25 @@ static int nv_unit_ready(struct bl_nv_lun_private *d)
 		ret = scsi_execute(d->sdev, cdb, DMA_NONE, NULL, 0, NULL, &sense,
 				   BL_TIMEOUT, 0, REQ_FAILFAST_MASK, 0, &residual);
 		observed = nv_received();
-		if (!ret && !residual && observed == NV_COMPLETE)
-			return nv_problem(d, "ufs_ready", nv_ready(d));
+		if (!ret && !residual && observed == NV_COMPLETE) {
+			ret = nv_ready(d);
+			if (!ret && i)
+				pr_info_ratelimited("BL8000 LU2: ready after reset attention\n");
+			return nv_problem(d, "ufs_ready", ret);
+		}
+		/* LK +684ae..+684c4 retries a failed readiness probe.
+		 * Require the independently normalized SCSI result to agree
+		 * with the exact reset classified in nv_observe. Only a later
+		 * standalone GOOD may leave this loop with success.
+		 */
+		if (observed == NV_TUR_RESET && !residual &&
+		    ret == ((DRIVER_SENSE << 24) | SAM_STAT_CHECK_CONDITION) &&
+		    sense.response_code == 0x70 && sense.sense_key == UNIT_ATTENTION &&
+		    sense.asc == 0x29 && !sense.ascq)
+			continue;
 		if (!nv_current_check(observed, ret, residual, &sense) ||
 		    sense.sense_key != UNIT_ATTENTION || sense.asc != 0x29)
-			return nv_problem(d, nv_io_detail(observed, ret, residual),
+			return nv_problem(d, nv_io_detail(observed, ret, residual, &sense),
 					  ret < 0 ? ret : -EIO);
 	}
 	return nv_problem(d, "scsi_reset", -EIO);
@@ -511,7 +712,8 @@ static int nv_unit_ready(struct bl_nv_lun_private *d)
  * Neither command width authorizes a different device or extent.
  * No generic retry on an I/O error and no replay after a media change.
  */
-static int nv_transfer(struct bl_nv_lun_private *d, bool capacity, u64 lba)
+static int nv_transfer(struct bl_nv_lun_private *d, bool capacity, u64 lba,
+		       const struct bl_nv_table *array)
 {
 	bool ten = !capacity && d->read10;
 	unsigned int resets = 0;
@@ -519,16 +721,15 @@ static int nv_transfer(struct bl_nv_lun_private *d, bool capacity, u64 lba)
 	int ret;
 
 	if (capacity) {
-		if (lba || d->disk_last || d->bound)
+		if (array || lba || d->disk_last || d->bound)
 			return nv_problem(d, "bounds", -EPERM);
 	} else {
 		if (!d->disk_last || lba > d->disk_last)
 			return nv_problem(d, "bounds", -ERANGE);
 		if (d->bound) {
-			if (lba < d->first || lba > d->last)
+			if (array || lba < d->first || lba > d->last)
 				return nv_problem(d, "bounds", -ERANGE);
-		} else if (lba > 1 + BL_GPT_BLOCKS &&
-			   lba < d->disk_last - BL_GPT_BLOCKS) {
+		} else if (!nv_metadata_lba(d->disk_last, array, lba)) {
 			return nv_problem(d, "bounds", -EPERM);
 		}
 	}
@@ -565,7 +766,10 @@ static int nv_transfer(struct bl_nv_lun_private *d, bool capacity, u64 lba)
 			}
 		}
 
-		memset(d->sector, 0, BL_SECTOR);
+		/* Neither a zero-filled staging page nor a skipped DMA may
+		 * impersonate an empty sector zero. This is RAM only.
+		 */
+		memset(d->sector, !capacity && !lba ? 0x5a : 0, BL_SECTOR);
 		residual = len;
 		nv_expect(d->sdev, cdb, len);
 		ret = scsi_execute(d->sdev, cdb, DMA_FROM_DEVICE, d->sector, len,
@@ -581,7 +785,7 @@ static int nv_transfer(struct bl_nv_lun_private *d, bool capacity, u64 lba)
 			return nv_problem(d, "ufs_ready", nv_ready(d));
 		}
 		memzero_explicit(d->sector, BL_SECTOR);
-		detail = nv_io_detail(observed, ret, residual);
+		detail = nv_io_detail(observed, ret, residual, &sense);
 		/* The midlayer sets DRIVER_SENSE in scsi_finish_command.
 		 * Accept only a complete, matched CHECK CONDITION with a
 		 * current, well-formed sense header. No retry on ASC 24h
@@ -619,7 +823,7 @@ static int nv_geometry(struct bl_nv_lun_private *d)
 	u64 last;
 	int ret;
 
-	ret = nv_transfer(d, true, 0);
+	ret = nv_transfer(d, true, 0, NULL);
 	if (ret)
 		return ret;
 	if (d->capacity10) {
@@ -642,30 +846,100 @@ static int nv_geometry(struct bl_nv_lun_private *d)
 	return 0;
 }
 
+/* LK +29594..+2959a and +55718..+5571e, /chosen/bootargs on this
+ * BL8000. No module parameter, userspace override or second choice.
+ */
+static bool nv_lk_gpt(void)
+{
+	const char *cmd;
+	int len;
+	bool found = false;
+
+	if (!of_chosen)
+		return false;
+	cmd = of_get_property(of_chosen, "bootargs", &len);
+	if (!cmd || len < 6 || len > SZ_4K ||
+	    strnlen(cmd, len) != (size_t)len - 1)
+		return false;
+	while (*cmd) {
+		const char *word;
+		size_t n;
+
+		cmd = skip_spaces(cmd);
+		word = cmd;
+		while (*cmd && !isspace(*cmd)) {
+			if (*cmd == '"' || *cmd == '\'')
+				return false;
+			cmd++;
+		}
+		n = cmd - word;
+		if (n == 2 && !memcmp(word, "--", 2))
+			break;
+		if (n >= 3 && !memcmp(word, "gpt", 3) &&
+		    (n == 3 || word[3] == '=')) {
+			if (found || n != 5 || memcmp(word, "gpt=1", 5))
+				return false;
+			found = true;
+		}
+	}
+	return found;
+}
+
 /* A hybrid map can describe a second owner of the very same sectors.
  * No fallback to looking up an MBR partition, even on a valid signature.
  */
 static int nv_protective_mbr(struct bl_nv_lun_private *d)
 {
 	unsigned int i, protective = 0;
-	int ret = nv_transfer(d, false, 0);
+	int ret = nv_transfer(d, false, 0, NULL);
 
 	if (ret)
 		return ret;
+	/* Image +5c20e4..+5c212c allows GPT directly for gpt=1. Here an
+	 * absent MBR must be entirely blank, with a second identical
+	 * read. The known BL8000 layout is also required before binding.
+	 * Never ignore a malformed or hybrid map on a nonblank sector.
+	 */
+	if ((!memchr_inv(d->sector, 0, BL_SECTOR) ||
+	     !memchr_inv(d->sector, 0xff, BL_SECTOR)) && nv_lk_gpt()) {
+		u8 fill = d->sector[0];
+
+		ret = nv_transfer(d, false, 0, NULL);
+		if (ret)
+			return ret;
+		if (memchr_inv(d->sector, fill, BL_SECTOR))
+			return nv_problem(d, "pmbr_changed", -ESTALE);
+		d->blank_lba0 = true;
+		return 0;
+	}
+	if (!memchr_inv(d->sector, 0, 512))
+		return nv_problem(d, "pmbr_empty", -EBADMSG);
+	if (!memchr_inv(d->sector, 0xff, 512))
+		return nv_problem(d, "pmbr_erased", -EBADMSG);
 	if (get_unaligned_le16(d->sector + 510) != 0xaa55)
-		return -EBADMSG;
+		return nv_problem(d, "pmbr_signature", -EBADMSG);
 	for (i = 0; i < 4; i++) {
 		const u8 *p = d->sector + 446 + i * 16;
 		u32 blocks = get_unaligned_le32(p + 12);
 
 		if (!p[4] && !blocks)
 			continue;
-		if (p[4] != 0xee || get_unaligned_le32(p + 8) != 1 ||
-		    (blocks != U32_MAX && blocks < d->disk_last))
-			return -EBADMSG;
-		protective++;
+		if (p[4] != 0xee)
+			return nv_problem(d, "pmbr_other", -EBADMSG);
+		if (get_unaligned_le32(p + 8) != 1)
+			return nv_problem(d, "pmbr_start", -EBADMSG);
+		/* This count is only a coverage check, never an I/O limit.
+		 * A 512-byte count as in Image +5c236c and the 4 KiB count
+		 * both cover the LU. Do not accept a truncated extent.
+		 */
+		if (!blocks)
+			return nv_problem(d, "pmbr_zero_size", -EBADMSG);
+		if (blocks != U32_MAX && blocks < d->disk_last)
+			return nv_problem(d, "pmbr_short", -EBADMSG);
+		if (++protective > 1)
+			return nv_problem(d, "pmbr_duplicate", -EBADMSG);
 	}
-	return protective == 1 ? 0 : -EBADMSG;
+	return protective ? 0 : nv_problem(d, "pmbr_missing", -EBADMSG);
 }
 
 /* block/partitions/efi.h (GPT v1.0), Image +5c2b68..+5c2dd4.
@@ -676,47 +950,74 @@ static int nv_header(struct bl_nv_lun_private *d, bool backup,
 		     struct bl_nv_table *g)
 {
 	u64 lba = backup ? d->disk_last : 1;
+	const char *reason;
 	u8 *p = d->sector;
-	u32 crc, blocks;
-	int ret = nv_transfer(d, false, lba);
+	u32 crc;
+	int ret = nv_transfer(d, false, lba, NULL);
 
 	if (ret)
 		return ret;
-	if (memcmp(p, "EFI PART", 8) || get_unaligned_le32(p + 8) != 0x10000 ||
-	    get_unaligned_le32(p + 12) != BL_GPT_HEADER ||
-	    get_unaligned_le32(p + 20) ||
-	    memchr_inv(p + BL_GPT_HEADER, 0, BL_SECTOR - BL_GPT_HEADER))
-		return -EBADMSG;
+	if (memcmp(p, "EFI PART", 8))
+		return nv_problem(d, "header_magic", -EBADMSG);
+	if (get_unaligned_le32(p + 8) != 0x10000)
+		return nv_problem(d, "header_revision", -EBADMSG);
+	/* Image +5c2af8..+5c2bd8 bounds the declared header size,
+	 * LK +54da6 uses that length for CRC. Only v1 with zero extra
+	 * bytes is understood. Do not interpret or skip OEM extensions.
+	 */
+	g->header_bytes = get_unaligned_le32(p + 12);
+	if (g->header_bytes < BL_GPT_HEADER || g->header_bytes > BL_SECTOR)
+		return nv_problem(d, "header_size", -EBADMSG);
+	if (get_unaligned_le32(p + 20))
+		return nv_problem(d, "header_reserved", -EBADMSG);
+	if (g->header_bytes > BL_GPT_HEADER &&
+	    memchr_inv(p + BL_GPT_HEADER, 0, g->header_bytes - BL_GPT_HEADER))
+		return nv_problem(d, "header_extension", -EBADMSG);
+	if (g->header_bytes < BL_SECTOR) {
+		const u8 *tail = p + g->header_bytes;
+		size_t bytes = BL_SECTOR - g->header_bytes;
+
+		if (!memchr_inv(tail, 0xff, bytes))
+			return nv_problem(d, "header_erased_tail", -EBADMSG);
+		if (memchr_inv(tail, 0, bytes))
+			return nv_problem(d, "header_padding", -EBADMSG);
+	}
 	crc = get_unaligned_le32(p + 16);
 	put_unaligned_le32(0, p + 16);
-	if ((crc32_le(~0U, p, BL_GPT_HEADER) ^ ~0U) != crc)
+	if ((crc32_le(~0U, p, g->header_bytes) ^ ~0U) != crc)
 		return nv_problem(d, "header_crc", -EBADMSG);
-	if (get_unaligned_le64(p + 24) != lba ||
-	    get_unaligned_le64(p + 32) != (backup ? 1 : d->disk_last))
-		return -EBADMSG;
+	if (get_unaligned_le64(p + 24) != lba)
+		return nv_problem(d, "header_self", -EBADMSG);
+	if (get_unaligned_le64(p + 32) != (backup ? 1 : d->disk_last))
+		return nv_problem(d, "header_peer", -EBADMSG);
 	g->first = get_unaligned_le64(p + 40);
 	g->last = get_unaligned_le64(p + 48);
 	memcpy(g->disk_guid, p + 56, sizeof(g->disk_guid));
 	g->array_lba = get_unaligned_le64(p + 72);
 	g->entries = get_unaligned_le32(p + 80);
 	g->array_crc = get_unaligned_le32(p + 88);
-	if (!memchr_inv(g->disk_guid, 0, sizeof(g->disk_guid)) ||
-	    !g->entries || g->entries > BL_GPT_LIMIT ||
-	    get_unaligned_le32(p + 84) != BL_GPT_ENTRY ||
-	    g->first < 2 + BL_GPT_BLOCKS || g->last < g->first ||
+	/* Image +5c221c..+5c2230 compares the two DiskGUIDs. A zero
+	 * DiskGUID needs the checked slot A layout before binding.
+	 */
+	if (!g->entries || g->entries > BL_GPT_LIMIT)
+		return nv_problem(d, "entry_count", -EBADMSG);
+	if (get_unaligned_le32(p + 84) != BL_GPT_ENTRY)
+		return nv_problem(d, "entry_size", -EBADMSG);
+	if (g->first < 2 + BL_GPT_BLOCKS || g->last < g->first ||
 	    g->last >= d->disk_last - BL_GPT_BLOCKS)
-		return -EBADMSG;
-	blocks = DIV_ROUND_UP(g->entries * BL_GPT_ENTRY, BL_SECTOR);
-	if (!backup)
-		return g->array_lba == 2 ? 0 : -EBADMSG;
-	if (g->array_lba < d->disk_last - BL_GPT_BLOCKS ||
-	    g->array_lba > d->disk_last - blocks)
-		return -EBADMSG;
-	return 0;
+		return nv_problem(d, "usable_range", -EBADMSG);
+
+	/* These booleans are local, not decoded from the media. The
+	 * matching header and primary contents are checked in nv_verify.
+	 */
+	g->backup = backup;
+	g->authorized = false;
+	reason = nv_array_bounds(d->disk_last, g);
+	return reason ? nv_problem(d, reason, -EBADMSG) : 0;
 }
 
 static int nv_array(struct bl_nv_lun_private *d, const struct bl_nv_table *g,
-		    u8 *table, bool compare)
+		    u8 *table)
 {
 	unsigned int len = g->entries * BL_GPT_ENTRY;
 	unsigned int i;
@@ -724,12 +1025,12 @@ static int nv_array(struct bl_nv_lun_private *d, const struct bl_nv_table *g,
 
 	for (i = 0; i < len; i += BL_SECTOR) {
 		unsigned int n = min_t(unsigned int, BL_SECTOR, len - i);
-		int ret = nv_transfer(d, false, g->array_lba + i / BL_SECTOR);
+		int ret = nv_transfer(d, false, g->array_lba + i / BL_SECTOR, g);
 
 		if (ret)
 			return ret;
 		crc = crc32_le(crc, d->sector, n);
-		if (compare) {
+		if (g->backup) {
 			if (memcmp(table + i, d->sector, n))
 				return nv_problem(d, "array_mismatch", -EBADMSG);
 		} else {
@@ -778,13 +1079,62 @@ static bool nv_equal_name(const u8 *a, const u8 *b)
 	return true;
 }
 
+/* EEA V09 confirms these slot A lengths. The candidate byte offsets
+ * are from the RU scatter, not measured EEA addresses. They are only
+ * an extra rejection condition for a displaced backup. Never use them
+ * to locate any partition or to issue I/O.
+ */
+static const char *nv_factory_mismatch(const u8 *table, unsigned int entries,
+				       bool extended)
+{
+	static const struct {
+		const char *name;
+		u32 offset, bytes;
+	} expected[] = {
+		{ "lk_a",     0x2a300000U,   2 * SZ_1M },
+		{ "tee_a",    0x33500000U,   5 * SZ_1M },
+		{ "dtbo_a",   0x32d00000U,   8 * SZ_1M },
+		{ "md1img_a", 0x18000000U, 200 * SZ_1M },
+	};
+	unsigned int i, j, k;
+	unsigned long seen = 0;
+
+	for (i = 0; i < entries; ++i) {
+		const u8 *p = table + i * BL_GPT_ENTRY;
+		const u8 *name = p + BL_GPT_NAME_OFF;
+
+		if (!memchr_inv(p, 0, 16))
+			continue;
+		for (j = 0; j < ARRAY_SIZE(expected); ++j) {
+			const char *s = expected[j].name;
+			u64 blocks;
+
+			for (k = 0; k < BL_GPT_NAME_BYTES / 2 && s[k] &&
+			     get_unaligned_le16(name + 2 * k) == (u8)s[k]; k++)
+				;
+			if (k == BL_GPT_NAME_BYTES / 2 || s[k] ||
+			    memchr_inv(name + 2 * k, 0, BL_GPT_NAME_BYTES - 2 * k))
+				continue;
+			blocks = get_unaligned_le64(p + 40) - get_unaligned_le64(p + 32) + 1;
+			if ((seen & BIT(j)) || blocks != expected[j].bytes / BL_SECTOR)
+				return "factory_layout";
+			if (extended &&
+			    get_unaligned_le64(p + 32) != expected[j].offset / BL_SECTOR)
+				return "slot_offset";
+			seen |= BIT(j);
+		}
+	}
+	return seen == BIT(ARRAY_SIZE(expected)) - 1 ? NULL : "factory_layout";
+}
+
 /* Validate every in-use entry before making the selected range visible.
  * The table is at most 128 entries, so a pairwise check needs no scratch
  * allocation sized by a field from the media.
  */
-static int nv_select(struct bl_nv_lun_private *d, const struct bl_nv_table *g,
-		     const u8 *table)
+static int nv_validate_entries(struct bl_nv_lun_private *d, const struct bl_nv_table *g,
+			       const u8 *table, bool extended, struct bl_nv_slice *slice)
 {
+	bool no_disk_id = !memchr_inv(g->disk_guid, 0, sizeof(g->disk_guid));
 	u64 first = 0, last = 0;
 	unsigned int i, j;
 
@@ -794,51 +1144,69 @@ static int nv_select(struct bl_nv_lun_private *d, const struct bl_nv_table *g,
 		int named = nv_name(p + BL_GPT_NAME_OFF);
 
 		if (named < 0)
-			return named;
+			return nv_problem(d, "entry_name", named);
 		if (!memchr_inv(p, 0, 16)) {
 			if (named)
-				return -EBADMSG;
+				return nv_problem(d, "entry_inactive", -EBADMSG);
+			/* LK +5505a and +55332 walk by starting LBA. Do not
+			 * enlarge the accepted tail on ambiguous inactive slots.
+			 */
+			if (extended && (get_unaligned_le64(p + 32) ||
+					 get_unaligned_le64(p + 40)))
+				return nv_problem(d, "entry_inactive_range", -EBADMSG);
 			continue;
 		}
 		start = get_unaligned_le64(p + 32);
 		end = get_unaligned_le64(p + 40);
-		if (!memchr_inv(p + 16, 0, 16) || start > end ||
-		    start < g->first || end > g->last)
-			return -EBADMSG;
+		if (!memchr_inv(p + 16, 0, 16))
+			return nv_problem(d, "entry_id", -EBADMSG);
+		if (start > end || start < g->first || end > g->last)
+			return nv_problem(d, "entry_range", -EBADMSG);
 		for (j = 0; j < i; j++) {
 			const u8 *q = table + j * BL_GPT_ENTRY;
 
 			if (!memchr_inv(q, 0, 16))
 				continue;
-			if (!memcmp(p + 16, q + 16, 16) ||
-			    nv_equal_name(p + BL_GPT_NAME_OFF, q + BL_GPT_NAME_OFF))
-				return -EEXIST;
+			if (!memcmp(p + 16, q + 16, 16))
+				return nv_problem(d, "duplicate_id", -EEXIST);
+			if (nv_equal_name(p + BL_GPT_NAME_OFF, q + BL_GPT_NAME_OFF))
+				return nv_problem(d, "duplicate_name", -EEXIST);
 			if (start <= get_unaligned_le64(q + 40) &&
 			    end >= get_unaligned_le64(q + 32))
-				return -EBADMSG;
+				return nv_problem(d, "entry_overlap", -EBADMSG);
 		}
 		if (named) {
 			if (first)
-				return -EEXIST;
+				return nv_problem(d, "duplicate_name", -EEXIST);
 			first = start;
 			last = end;
 		}
 	}
 	if (!first)
 		return nv_problem(d, "no_partition", -ENOENT);
-	d->first = first;
-	d->last = last;
-	d->bytes = (last - first + 1) * BL_SECTOR;
-	d->bound = true;
+	if (d->blank_lba0 || no_disk_id || extended) {
+		const char *why = nv_factory_mismatch(table, g->entries, extended);
+
+		if (why)
+			return nv_problem(d, why, -EBADMSG);
+	}
+	if (extended && (first != BL_RU_NVDATA_OFFSET / BL_SECTOR ||
+			 last - first + 1 != BL_RU_NVDATA_BYTES / BL_SECTOR))
+		return nv_problem(d, "nvdata_layout", -EBADMSG);
+	slice->first = first;
+	slice->last = last;
 	return 0;
 }
 
 static int nv_verify(struct bl_nv_lun_private *d, u8 *table)
 {
 	struct bl_nv_table primary, alternate;
+	struct bl_nv_slice slice = {};
+	bool extended;
 	int ret;
 
 	BUILD_BUG_ON(BL_GPT_BYTES != SZ_16K);
+	BUILD_BUG_ON(BL_GPT_BLOCKS != 4 || BL_SGPT_BLOCKS != 8);
 	BUILD_BUG_ON(BL_GPT_NAME_OFF + BL_GPT_NAME_BYTES != BL_GPT_ENTRY);
 	d->step = "ufs_tur";
 	ret = nv_unit_ready(d);
@@ -861,25 +1229,65 @@ static int nv_verify(struct bl_nv_lun_private *d, u8 *table)
 	if (ret)
 		goto out;
 	d->step = "gpt_compare";
-	if (primary.first != alternate.first || primary.last != alternate.last ||
-	    primary.entries != alternate.entries ||
-	    primary.array_crc != alternate.array_crc ||
-	    memcmp(primary.disk_guid, alternate.disk_guid, sizeof(primary.disk_guid))) {
-		ret = -EBADMSG;
-		goto out;
-	}
-	d->step = "gpt_entries";
-	ret = nv_array(d, &primary, table, false);
+	if (primary.header_bytes != alternate.header_bytes)
+		ret = nv_problem(d, "copies_size", -EBADMSG);
+	else if (primary.first != alternate.first || primary.last != alternate.last)
+		ret = nv_problem(d, "copies_range", -EBADMSG);
+	else if (primary.entries != alternate.entries)
+		ret = nv_problem(d, "copies_count", -EBADMSG);
+	else if (primary.array_crc != alternate.array_crc)
+		ret = nv_problem(d, "copies_crc", -EBADMSG);
+	else if (memcmp(primary.disk_guid, alternate.disk_guid, sizeof(primary.disk_guid)))
+		ret = nv_problem(d, "copies_id", -EBADMSG);
 	if (ret)
 		goto out;
+	/* Both CRC-checked headers now agree on the usable interval.
+	 * A position outside the old four-block window needs independent
+	 * corroboration from the primary entries before any tail read.
+	 */
+	extended = d->disk_last - alternate.array_lba > BL_GPT_BLOCKS;
+	d->step = "gpt_entries";
+	primary.authorized = true;
+	ret = nv_array(d, &primary, table);
+	primary.authorized = false;
+	if (ret)
+		goto out;
+	if (extended) {
+		d->step = "gpt_select";
+		ret = nv_validate_entries(d, &primary, table, true, &slice);
+		if (ret)
+			goto out;
+	}
+
 	d->step = "gpt_backup_entries";
-	ret = nv_array(d, &alternate, table, true);
+	alternate.authorized = true;
+	ret = nv_array(d, &alternate, table);
+	alternate.authorized = false;
 	if (ret)
 		goto out;
 	d->step = "gpt_select";
-	ret = nv_select(d, &primary, table);
+	if (!extended) {
+		ret = nv_validate_entries(d, &primary, table, false, &slice);
+		if (ret)
+			goto out;
+	}
+	/* The primary contents were not modified by comparison. Only now
+	 * may the partition lease replace the short-lived metadata gates.
+	 */
+	if (d->blank_lba0)
+		pr_info_ratelimited("BL8000 LU2: LK GPT layout verified without MBR\n");
+	if (!memchr_inv(primary.disk_guid, 0, sizeof(primary.disk_guid)))
+		pr_info_ratelimited("BL8000 LU2: both GPT copies and slot A "
+				    "verified without DiskGUID\n");
+	if (extended)
+		pr_info_ratelimited("BL8000 LU2: displaced backup GPT array verified\n");
+	d->first = slice.first;
+	d->last = slice.last;
+	d->bytes = (slice.last - slice.first + 1) * BL_SECTOR;
+	d->bound = true;
 out:
 	nv_problem(d, "gpt_layout", ret);
+	memzero_explicit(&slice, sizeof(slice));
 	memzero_explicit(&primary, sizeof(primary));
 	memzero_explicit(&alternate, sizeof(alternate));
 	memzero_explicit(d->sector, BL_SECTOR);
@@ -997,7 +1405,7 @@ int bl_nv_read(struct bl_nv_lun *lun, u64 off, void *buf, size_t count)
 			size_t n = min_t(size_t, count - done, BL_SECTOR - skip);
 			u64 lba = d->first + off / BL_SECTOR;
 
-			ret = nv_transfer(d, false, lba);
+			ret = nv_transfer(d, false, lba, NULL);
 			if (ret)
 				break;
 			memcpy(out + done, d->sector + skip, n);

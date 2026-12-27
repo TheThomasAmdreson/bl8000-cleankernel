@@ -10,8 +10,10 @@
 #include <linux/kernel.h>
 #include <linux/kobject.h>
 #include <linux/mutex.h>
+#include <linux/pid.h>
 #include <linux/pm.h>
 #include <linux/reboot.h>
+#include <linux/sched.h>
 #include <linux/skbuff.h>
 #include <linux/soc/mediatek/mt6877-md.h>
 #include <linux/suspend.h>
@@ -26,6 +28,8 @@
 #define HS_TIMEOUT	(30 * HZ)
 #define POLL_PERIOD	(15 * HZ)
 #define SERVICE_LIMIT	64
+#define PROBE_PREPARE_TIMEOUT	(60 * HZ)
+#define PROBE_READY_TIMEOUT	(5 * HZ)
 
 static DEFINE_MUTEX(owner);
 static struct sk_buff_head service;
@@ -35,6 +39,10 @@ static const char *stage = "idle", *failure_point = "none";
 static int last_error, cleanup_error;
 static unsigned long deadline, boots;
 static bool pending_poll, data_grant;
+/* A short CCIF handshake belongs to the foreground FS thread. It has
+ * no data grant, speech service, CMUX client or renewable ready timer.
+ */
+static struct pid *ccif_probe;
 static atomic_t stop_reason = ATOMIC_INIT(0);
 static atomic_t rejected = ATOMIC_INIT(0);
 static void service_workfn(struct work_struct *work);
@@ -69,6 +77,16 @@ bool bl8000_md_data_enabled(void)
 bool bl8000_md_prepared(void)
 {
 	return smp_load_acquire(&prepared);
+}
+
+bool bl8000_md_probe_port_ok(bool fs)
+{
+	struct pid *who = READ_ONCE(ccif_probe);
+
+	/* No dereference outside owner. An epoch check in the port driver
+	 * is independently required for every opened stream.
+	 */
+	return !who || (fs && who == task_pid(current));
 }
 
 bool bl8000_md_is_running(void)
@@ -143,6 +161,12 @@ static int stop_locked(int reason)
 	}
 	smp_store_release(&state, GATED);
 	ccci_port_md_status_notify(0, GATED);
+	if (ccif_probe) {
+		struct pid *who = ccif_probe;
+
+		WRITE_ONCE(ccif_probe, NULL);
+		put_pid(who);
+	}
 	smp_store_release(&data_grant, false);
 	smp_store_release(&memory_grant, false);
 	atomic_set(&stop_reason, 0);
@@ -172,11 +196,13 @@ int bl8000_md_shutdown_sync(void)
 	return ret;
 }
 
-static int prepare_locked(bool only_ccif)
+static int prepare_locked(bool only_ccif, bool probe)
 {
 	int ret;
 
-	if (memory_grant)
+	if (probe && !only_ccif)
+		return -EINVAL;
+	if (memory_grant || ccif_probe)
 		return -EBUSY;
 	last_error = cleanup_error = 0;
 	failure_point = "none";
@@ -186,7 +212,12 @@ static int prepare_locked(bool only_ccif)
 		goto fail;
 	/* An unsafe MD-side remap is not an implicit request to drop
 	 * networking. Require a separate, explicit CCIF-only prepare. */
-	if (!only_ccif) {
+	if (probe) {
+		stage = "probe-emi";
+		ret = bl8000_lk_ccif_probe_check();
+		if (ret)
+			goto fail;
+	} else if (!only_ccif) {
 		stage = "dpmaif-remap";
 		ret = bl8000_md_verified_remap(NULL);
 		if (ret)
@@ -208,10 +239,17 @@ static int prepare_locked(bool only_ccif)
 	if (ret)
 		goto fail;
 	/* A missing optional audio endpoint must not prevent SIM/data/SMS. */
-	if (bl8000_speech_begin())
+	if (!probe && bl8000_speech_begin())
 		pr_warn_ratelimited("BL8000: MD1 speech port unavailable\n");
 	smp_store_release(&state, GATED);
 	stage = "prepared";
+	if (probe) {
+		WRITE_ONCE(ccif_probe, get_pid(task_pid(current)));
+		/* A terminal can disappear even before the FS descriptor is
+		 * acquired. The normal HS1 and HS2 timers take over on start. */
+		deadline = jiffies + PROBE_PREPARE_TIMEOUT;
+		mod_delayed_work(system_wq, &timeout_work, PROBE_PREPARE_TIMEOUT);
+	}
 	smp_store_release(&prepared, true);
 	return 0;
 fail:
@@ -231,6 +269,18 @@ static int start_locked(void)
 		return -EBUSY;
 	if (!bl8000_md_fs_connected())
 		return -ENOTCONN;
+	if (ccif_probe) {
+		/* Indexing the local calibration can take time. Revalidate
+		 * before permitting any HIF or MD1 activity. */
+		stage = "probe-emi";
+		ret = bl8000_lk_ccif_probe_check();
+		if (!ret && time_after_eq(jiffies, deadline)) {
+			stage = "probe-timeout";
+			ret = -ETIMEDOUT;
+		}
+		if (ret)
+			goto fail;
+	}
 	stage = "prepare-scp";
 	smp_store_release(&start_grant, true);
 	ret = bl8000_md_start_permit(0);
@@ -317,7 +367,12 @@ static int control(struct sk_buff *skb)
 			return ret;
 		stage = "ready";
 		boots++;
-		cancel_delayed_work(&timeout_work);
+		if (ccif_probe) {
+			deadline = jiffies + PROBE_READY_TIMEOUT;
+			mod_delayed_work(system_wq, &timeout_work, PROBE_READY_TIMEOUT);
+		} else {
+			cancel_delayed_work(&timeout_work);
+		}
 		return 0;
 	case MD_EX:
 	case MD_EX_REC_OK:
@@ -409,8 +464,14 @@ static void timeout_workfn(struct work_struct *work)
 	unsigned long now;
 
 	mutex_lock(&owner);
-	if (!start_grant || (state == READY && !pending_poll))
+	if (ccif_probe) {
+		/* Keep a failed quiesce visible. Only a manual stop may
+		 * retry it. Never act on a later ordinary session. */
+		if (!memory_grant || !prepared)
+			goto out;
+	} else if (!start_grant || (state == READY && !pending_poll)) {
 		goto out;
+	}
 	now = jiffies;
 	if (time_before(now, deadline))
 		mod_delayed_work(system_wq, &timeout_work, deadline - now);
@@ -444,7 +505,8 @@ static ssize_t state_show(struct kobject *obj, struct kobj_attribute *a,
 		"power=%d power_error=%d grant=%d session=%lu poll_wait=%d failed_at=%s error=%d "
 		"cleanup=%d fs_rx=%u fs_tx=%u mux_rx=%u mux_tx=%u rpc=%u "
 		"drops=%u unsupported=%d lk_header=%s lk_bank=%s lk_slots=%s "
-		"lk_dpmaif=%s lk_nc=%s lk_cache=%s dma_check=%s dma_error=%d ccif_only=%u\n",
+		"lk_dpmaif=%s lk_nc=%s lk_cache=%s ccif_probe=%u "
+		"dma_check=%s dma_error=%d ccif_only=%u\n",
 		bl8000_lk_stage(), bl8000_lk_status(), stage, state,
 		state == READY && !bl8000_md_start_permit(0), prepared,
 		bl8000_md_fs_connected(), md ? mt6877_md_power_active(md) : 0,
@@ -452,7 +514,7 @@ static ssize_t state_show(struct kobject *obj, struct kobj_attribute *a,
 		failure_point, last_error, cleanup_error, n[0], n[1], n[2],
 		n[3], n[4], n[5], atomic_read(&rejected),
 		lk->header, lk->bank, lk->slots, lk->dpmaif, lk->nc, lk->cache,
-		dma, dma_ret, (unsigned int)(memory_grant && !data_grant));
+		ccif_probe ? 1U : 0U, dma, dma_ret, (unsigned int)(memory_grant && !data_grant));
 	mutex_unlock(&owner);
 	return len;
 }
@@ -467,14 +529,30 @@ static ssize_t command_store(struct kobject *obj, struct kobj_attribute *a,
 	mutex_lock(&owner);
 	if (sysfs_streq(buf, "stop"))
 		ret = stop_locked(atomic_read(&stop_reason));
+	else if (sysfs_streq(buf, "stop-ccif-once"))
+		ret = ccif_probe == task_pid(current) ?
+		      stop_locked(atomic_read(&stop_reason)) : -ESTALE;
 	else if (closing || pm_busy)
+		ret = -EBUSY;
+	else if (sysfs_streq(buf, "start-ccif-once")) {
+		if (ccif_probe != task_pid(current) || data_grant)
+			ret = -ESTALE;
+		else if (start_grant)
+			ret = -EBUSY;
+		else if (time_after_eq(jiffies, deadline))
+			ret = -ETIMEDOUT;
+		else
+			ret = start_locked();
+	} else if (ccif_probe)
 		ret = -EBUSY;
 	else if (sysfs_streq(buf, "check-dma"))
 		ret = memory_grant ? -EBUSY : bl8000_md_verified_remap(NULL);
 	else if (sysfs_streq(buf, "prepare"))
-		ret = prepare_locked(false);
+		ret = prepare_locked(false, false);
 	else if (sysfs_streq(buf, "prepare-ccif"))
-		ret = prepare_locked(true);
+		ret = prepare_locked(true, false);
+	else if (sysfs_streq(buf, "prepare-ccif-once"))
+		ret = prepare_locked(true, true);
 	else if (sysfs_streq(buf, "start"))
 		ret = start_locked();
 	else if (sysfs_streq(buf, "ping") && state == READY && !pending_poll) {

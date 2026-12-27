@@ -62,6 +62,7 @@ struct mt6877_emimpu {
 	u64 start;
 	u64 end;
 	bool ap_installed;
+	u32 ap_ack; /* confirmed groups of the single AP initialization */
 };
 
 static DEFINE_MUTEX(emi_lock);
@@ -84,6 +85,7 @@ static bool emi_matches(struct device_node *np, const char *name,
 static int emi_set_region(u32 region, u64 first, u64 last, const u32 *apc)
 {
 	struct arm_smccc_res res;
+	u32 ack = 0;
 	int group, d;
 
 	lockdep_assert_held(&emi_lock);
@@ -107,12 +109,19 @@ static int emi_set_region(u32 region, u64 first, u64 last, const u32 *apc)
 			      (region << 24) | (first >> EMI_ALIGN),
 			      (group << 24) | (last >> EMI_ALIGN),
 			      permissions, 0, 0, 0, &res);
+		/* Observe only the two existing AP commands. An explicit
+		 * zero result is necessary but does not prove lock state. */
+		if (region == EMI_REGION_AP && !res.a0 &&
+		    (group || (permissions & EMI_LOCK)))
+			ack |= BIT(group);
 		if ((s32)res.a0 < 0) {
 			dev_err(emi->dev, "firmware refused EMI region %u group %d\n",
 				region, group);
 			return -EIO;
 		}
 	}
+	if (region == EMI_REGION_AP)
+		emi->ap_ack = ack;
 	return 0;
 }
 
@@ -207,6 +216,41 @@ struct emi_md_observed {
 	u32 sa, ea, apc[2];
 };
 
+/* This only classifies a rejected read. Image +7fc330..+7fc390 uses
+ * DRAM-relative SA/EA; SET takes a different address representation.
+ * Never use an apparent absolute match to change the accepted origin.
+ */
+static bool emi_md_absolute(const struct mt6877_md_emi_bank *bank,
+			    const struct emi_md_observed *v)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(bank->rules); i++) {
+		const struct mt6877_md_emi_rule *r = &bank->rules[i];
+		unsigned int id = i < 7 ? 10 + i : 22;
+
+		if (r->id != id || v[id].sa != (r->first >> EMI_ALIGN) ||
+		    v[id].ea != (r->last >> EMI_ALIGN))
+			return false;
+	}
+	return true;
+}
+
+/* A constant return for every register and group cannot attest the
+ * active policy. A set bit 31 alone is NOT a signed firmware errno.
+ */
+static bool emi_md_flat(const struct emi_md_observed *v)
+{
+	unsigned int i;
+	u32 word = v[0].sa;
+
+	for (i = 0; i <= EMI_REGION_AP; i++)
+		if (v[i].sa != word || v[i].ea != word ||
+		    v[i].apc[0] != word || v[i].apc[1] != word)
+			return false;
+	return true;
+}
+
 static u32 emi_md_read(unsigned int field, unsigned int id, unsigned int group)
 {
 	struct arm_smccc_res result;
@@ -226,70 +270,147 @@ static void emi_md_read_rule(unsigned int id, struct emi_md_observed *v)
 static int emi_md_policy(const struct mt6877_md_emi_bank *bank,
 			 const struct emi_md_observed *v, const char **reason)
 {
+	const struct emi_md_observed *ap = &v[EMI_REGION_AP];
 	const struct mt6877_md_emi_rule *r;
 	u64 limit = (u64)bank->base + SZ_512M;
-	u32 ap[2] = { EMI_LOCK, 0 };
-	unsigned int i, id, seen = 0;
+	const u32 fields = GENMASK(23, 0);
+	const u32 all = GENMASK(ARRAY_SIZE(bank->rules) - 1, 0);
+	u32 expected[2] = {}, seen = 0, missing_lock = 0;
+	unsigned int i, id;
+	bool ap_locked;
 
 	lockdep_assert_held(&emi_lock);
-	/* The AP policy is the deny-by-default rule for domain 1. Require
-	 * the actual locked range and both complete permission groups.
-	 */
-	*reason = "emi-ap";
-	for (i = 0; i < EMI_DOMAIN_CNT; i++)
-		ap[i / 8] |= ap_apc[i] << (3 * (i % 8));
-	if (v[EMI_REGION_AP].sa ||
-	    v[EMI_REGION_AP].ea != ((emi->end - emi->start) >> EMI_ALIGN) ||
-	    v[EMI_REGION_AP].apc[0] != ap[0] ||
-	    v[EMI_REGION_AP].apc[1] != ap[1] ||
-	    ((ap[0] >> 3) & 7) != 5)
+	if (emi_md_flat(v)) {
+		*reason = ap->sa ? "emi-read-invalid" : "emi-read-empty";
 		return -EACCES;
+	}
+	if (ap->sa == (emi->start >> EMI_ALIGN) &&
+	    ap->ea == (emi->end >> EMI_ALIGN)) {
+		*reason = emi_md_absolute(bank, v) ? "emi-ap-views" :
+						    "emi-ap-origin";
+		return -EACCES;
+	}
+	if (ap->sa) {
+		*reason = "emi-ap-start";
+		return -EACCES;
+	}
+	if (ap->ea != ((emi->end - emi->start) >> EMI_ALIGN)) {
+		*reason = "emi-ap-end";
+		return -EACCES;
+	}
+
+	/* READ consumes eight 3-bit fields in each group, +7fc3ec..+7fc418.
+	 * Check the entire permission payload and the reserved bits. A
+	 * lock which is not independently visible still vetoes DMA below.
+	 */
+	for (i = 0; i < EMI_DOMAIN_CNT; i++)
+		expected[i / 8] |= ap_apc[i] << (3 * (i % 8));
+	if ((ap->apc[0] & fields) == expected[1] &&
+	    (ap->apc[1] & fields) == expected[0] && expected[0] != expected[1]) {
+		*reason = "emi-ap-order";
+		return -EACCES;
+	}
+	if ((ap->apc[0] & GENMASK(30, 24)) || (ap->apc[1] & ~fields)) {
+		*reason = "emi-ap-format";
+		return -EACCES;
+	}
+	if (((ap->apc[0] >> 3) & 7) != 5 || ap_apc[1] != 5) {
+		*reason = "emi-ap-d1";
+		return -EACCES;
+	}
+	if ((ap->apc[0] & fields) != expected[0]) {
+		*reason = "emi-ap-low";
+		return -EACCES;
+	}
+	if (ap->apc[1] != expected[1]) {
+		*reason = "emi-ap-high";
+		return -EACCES;
+	}
+	ap_locked = !!(ap->apc[0] & EMI_LOCK);
+	if (emi_md_absolute(bank, v)) {
+		*reason = "emi-md-origin";
+		return -EACCES;
+	}
 
 	for (id = 0; id < EMI_REGION_AP; id++) {
 		u64 first, last;
 		u32 d1;
 
 		*reason = "emi-range";
-		if (v[id].sa > v[id].ea || v[id].ea > v[EMI_REGION_AP].ea)
+		if (v[id].sa > v[id].ea || v[id].ea > ap->ea)
 			return -ERANGE;
 		first = emi->start + ((u64)v[id].sa << EMI_ALIGN);
 		last = emi->start + ((u64)v[id].ea << EMI_ALIGN) + SZ_64K - 1;
 		if (first >= limit || last < bank->base)
 			continue;
 
-		/* Check every overlapping rule. Do not rely on priority to
-		 * cover a permissive alias over a returned page or DPM.
+		/* No lower rule may grant domain 1 access to a returned page
+		 * or DPM. Never rely on priority between overlapping rules.
 		 */
 		*reason = "emi-permission";
 		if ((v[id].apc[0] & GENMASK(30, 24)) ||
-		    (v[id].apc[1] & GENMASK(31, 24)))
+		    (v[id].apc[1] & ~fields))
 			return -EBADMSG;
 		d1 = (v[id].apc[0] >> 3) & 7;
-		if (d1 == 5)
-			continue;
 		*reason = "emi-owner";
 		if (id >= 10 && id <= 16)
 			i = id - 10;
 		else if (id == 22)
 			i = 7;
+		else if (d1 == 5)
+			continue;
 		else
 			return -EACCES;
 		r = &bank->rules[i];
 		if (r->id != id || r->first != first || r->last != last ||
 		    first < bank->base || last >= limit)
 			return -ERANGE;
-		*reason = "emi-lock";
-		if (!(v[id].apc[0] & EMI_LOCK))
+		*reason = "emi-md-d1";
+		if ((d1 != 0 && d1 != 4) || d1 != ((r->apc[0] >> 3) & 7))
 			return -EACCES;
 		*reason = "emi-permission";
-		if (v[id].apc[0] != r->apc[0] || v[id].apc[1] != r->apc[1] ||
-		    (d1 != 0 && d1 != 4))
+		if (!(r->apc[0] & EMI_LOCK) || (r->apc[0] & GENMASK(30, 24)) ||
+		    (v[id].apc[0] & fields) != (r->apc[0] & fields) ||
+		    v[id].apc[1] != r->apc[1])
 			return -EACCES;
+		if (!(v[id].apc[0] & EMI_LOCK))
+			missing_lock |= BIT(i);
 		seen |= BIT(i);
 	}
-	if (seen != GENMASK(ARRAY_SIZE(bank->rules) - 1, 0)) {
+	if (seen != all) {
 		*reason = "emi-coverage";
 		return -ENODATA;
+	}
+
+	/* Defer just the lock verdict so a lack of visible lock bits
+	 * cannot hide a different D1, wrong owner or incomplete coverage.
+	 * No request, cached LK word or prior SET status substitutes for
+	 * observing all nine locks in the two matching READ snapshots.
+	 */
+	if (!ap_locked || missing_lock) {
+		/* Stock BL31 +caf4 stores a private flag and +cb50 strips
+		 * it from APC. Matching this shape is not proof that this
+		 * boot accepted all LK locks. No call is made to test them.
+		 */
+		if (!ap_locked && missing_lock == all && emi->ap_ack == GENMASK(1, 0)) {
+			/* Every readable permission matched. This is a missing
+			 * attestation capability, not a domain permission fault.
+			 * No selectors may be programmed from this result.
+			 */
+			*reason = "emi-swlock-shape";
+			return -EOPNOTSUPP;
+		}
+		if (!ap_locked && missing_lock == all)
+			*reason = "emi-lock-unseen";
+		else if (!ap_locked)
+			*reason = missing_lock ? "emi-lock-mixed" : "emi-ap-lock";
+		else
+			*reason = missing_lock == all ? "emi-md-lock" : "emi-lock";
+		return -EACCES;
+	}
+	if (emi->ap_ack != GENMASK(1, 0)) {
+		*reason = "emi-ap-ack";
+		return -EACCES;
 	}
 	*reason = "ok";
 	return 0;

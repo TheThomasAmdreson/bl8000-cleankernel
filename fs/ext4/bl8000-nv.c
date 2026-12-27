@@ -506,16 +506,23 @@ static void execute(struct kthread_work *work)
 	ret = mount_nv(j);
 	if (ret)
 		goto done;
-	j->detail = "wifi_directory";
+	j->detail = j->action == NV_WIFI ? "wifi_directory" : "index_directory";
 	parent = folder(j->action == NV_WIFI);
 	if (IS_ERR(parent)) {
 		ret = PTR_ERR(parent);
 		goto done;
 	}
-	if (j->action == NV_SCAN)
+	if (j->action == NV_SCAN) {
 		ret = enumerate(j->md, parent);
-	else
+		if (ret == -ENODATA)
+			j->detail = "index_empty";
+		else if (ret == -EFBIG)
+			j->detail = "index_limit";
+		else
+			j->detail = "index_catalog";
+	} else {
 		ret = copy_record(j, parent);
+	}
 	dput(parent);
 done:
 	/* Prefer the underlying I/O cause over a generic VFS error. Keep
@@ -525,6 +532,8 @@ done:
 	ret = ret ?: j->first.error;
 	if (j->action == NV_WIFI)
 		bl_nv_fail(&j->first, "wifi", j->detail, ret);
+	else if (j->action == NV_SCAN)
+		bl_nv_fail(&j->first, "index", j->detail, ret);
 	if (temporary || (ret && j->action == NV_SCAN)) {
 		close_error = unmount_nv();
 		bl_nv_disk_status(&disk, &j->first);
@@ -597,21 +606,30 @@ int bl8000_nv_md_release(struct bl_nv_session *md)
 	return ret;
 }
 
-static long start_index(struct bl_nv_session **session, void __user *arg)
+static long start_index(struct bl_nv_session **session, void __user *arg,
+			struct bl_nv_failure *first)
 {
 	struct bl_nv_session *md;
-	struct nv_job job = { .action = NV_SCAN };
+	struct nv_job job = { .action = NV_SCAN, .detail = "index_worker" };
 	int ret;
 
+	if (!first)
+		return -EINVAL;
+	*first = (struct bl_nv_failure){};
 	if (*session)
 		return -EALREADY;
 	md = kvzalloc(sizeof(*md), GFP_KERNEL);
 	if (!md)
-		return -ENOMEM;
+		return bl_nv_fail(first, "index", "index_alloc", -ENOMEM);
 	job.md = md;
 	md->reader = get_pid(task_pid(current));
 	ret = run(&job);
 	if (ret) {
+		/* Keep the transport failure even if VFS returned -EIO.
+		 * The only pointers copied here are immutable kernel tokens.
+		 */
+		*first = job.first;
+		bl_nv_fail(first, "index", "index_worker", ret);
 		put_pid(md->reader);
 		kvfree_sensitive(md, sizeof(*md));
 		return ret;
@@ -619,18 +637,18 @@ static long start_index(struct bl_nv_session **session, void __user *arg)
 	if (!bl8000_md_prepared() || bl8000_md_is_running() ||
 	    bl8000_md_hif_permit(0)) {
 		bl8000_nv_md_release(md);
-		return -ESTALE;
+		return bl_nv_fail(first, "index", "index_state", -ESTALE);
 	}
 	if (copy_to_user(arg, &md->index, sizeof(md->index))) {
 		bl8000_nv_md_release(md);
-		return -EFAULT;
+		return bl_nv_fail(first, "index", "index_copy", -EFAULT);
 	}
 	*session = md;
 	return 0;
 }
 
 long bl8000_nv_md_ioctl(struct bl_nv_session **session, unsigned int cmd,
-			unsigned long arg)
+			unsigned long arg, struct bl_nv_failure *index_error)
 {
 	struct bl_nv_session *md = *session;
 	struct bl_nv_copy request;
@@ -642,7 +660,7 @@ long bl8000_nv_md_ioctl(struct bl_nv_session **session, unsigned int cmd,
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
 	if (cmd == BL_NV_INDEX)
-		return start_index(session, uarg);
+		return start_index(session, uarg, index_error);
 	if (cmd == BL_NV_FINISH) {
 		if (!md || md->reader != task_pid(current) || arg ||
 		    bl8000_md_is_running())

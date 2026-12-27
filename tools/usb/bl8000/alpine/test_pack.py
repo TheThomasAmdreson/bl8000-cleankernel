@@ -118,6 +118,19 @@ class Checks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pack.public_key(bad)
 
+    def test_handoff_key(self):
+        name = "etc/bl8000/authorized_keys"
+        pub = pack.Node(1, 0o100644, data=KEY + b"\n")
+        other = b"ssh-ed25519 " + base64.b64encode(
+            b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + bytes(reversed(range(32))))
+        self.assertEqual(check_image.verify_enrollment({}, b""), "enroll via ACM")
+        self.assertEqual(check_image.verify_enrollment({name: pub}, KEY + b" pc"), "one public key")
+        for nodes, key in (({}, KEY), ({name: pub}, b""), ({name: pub}, other),
+                           ({name: replace(pub, mode=0o100666)}, KEY),
+                           ({name: replace(pub, uid=2200)}, KEY)):
+            with self.assertRaises(ValueError):
+                check_image.verify_enrollment(nodes, key)
+
     def test_newc(self):
         root = pack.Node(1, stat.S_IFDIR | 0o755, links=2)
         link = pack.Node(2, stat.S_IFLNK | 0o777, data=b"/bin/busybox")
@@ -260,9 +273,9 @@ class PinnedArchive(unittest.TestCase):
         self.assertEqual(len(before), 516)
         with tempfile.TemporaryDirectory() as tmp:
             assets = Path(tmp)
-            for name in ("init", "phone-collect", "usb.sh", "ssh.sh", "sshd_config", "mdev.conf"):
+            for name in ("init", "phone-collect", "phone-check", "usb.sh", "ssh.sh", "sshd_config", "mdev.conf"):
                 (assets / name).write_bytes(b"# " + name.encode() + b"\n")
-            for mode, key in (("ncm", None), ("ecm", KEY), ("acm", None)):
+            for mode, key in (("ncm", None), ("ncm", KEY), ("ecm", KEY), ("acm", None)):
                 with self.subTest(mode=mode):
                     image = pack.assemble(base, kernel, example_elf(), apks, mode, key, assets)
                     new, zipped, archive, tree = pack.split_boot(image)
@@ -300,8 +313,9 @@ class PinnedArchive(unittest.TestCase):
                     self.assertEqual(nodes["etc/mdev.conf"].mode, 0o100644)
                     self.assertEqual(nodes["var/empty"].mode, 0o40755)
                     for name in ("init", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "sbin/phone",
-                                 "sbin/phone-collect"):
+                                 "sbin/phone-collect", "sbin/phone-check"):
                         self.assertEqual(nodes[name].mode, 0o100755)
+                    self.assertEqual(nodes["sbin/phone-check"].data, b"# phone-check\n")
                     for path, data in pack.ssh_programs(apks):
                         self.assertEqual(nodes[path].mode, 0o100755)
                         self.assertEqual(nodes[path].data, data)

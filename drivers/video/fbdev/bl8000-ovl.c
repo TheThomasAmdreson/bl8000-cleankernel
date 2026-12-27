@@ -19,6 +19,7 @@
 #include <linux/of_address.h>
 #include <linux/regmap.h>
 #include <linux/soc/mediatek/bl8000-display.h>
+#include <linux/soc/mediatek/mt6877-dcm.h>
 #include <linux/sysfs.h>
 #include <linux/timekeeping.h>
 #include <dt-bindings/clock/mt6877-clk.h>
@@ -88,6 +89,7 @@ struct bl8000_compositor {
 	unsigned int slots;
 	unsigned int paced;
 	unsigned int missed;
+	unsigned int verify_retries;
 	const char *step;
 	int error;
 	bool sampled;
@@ -271,7 +273,10 @@ static int frame_end(struct bl8000_compositor *c)
 	int ret;
 
 	writel((u32)~FRAME_MASK, irq);
-	if (readl(irq) & FRAME_MASK)
+	status = readl(irq);
+	if (status == U32_MAX)
+		return -EIO;
+	if (status & FRAME_MASK)
 		return -EAGAIN;
 	ret = readl_poll_timeout(irq, status, status & FRAME_START,
 				 30, 35000);
@@ -283,12 +288,17 @@ static int frame_end(struct bl8000_compositor *c)
 	if (status == U32_MAX)
 		return -EIO;
 	writel((u32)~FRAME_MASK, irq);
-	if (readl(irq) & FRAME_MASK)
+	status = readl(irq);
+	if (status == U32_MAX)
+		return -EIO;
+	if (status & FRAME_MASK)
 		return -EAGAIN;
 	ret = readl_poll_timeout(irq, status, status & FRAME_MASK,
 				 20, 35000);
 	if (ret)
 		return ret;
+	if (status == U32_MAX)
+		return -EIO;
 	return (status & FRAME_MASK) == FRAME_DONE ? 0 : -EAGAIN;
 }
 
@@ -297,11 +307,28 @@ static bool same_route(struct bl8000_compositor *c, struct bl8000_route *r)
 	return !memcmp(&c->boot, r, sizeof(*r));
 }
 
+/* A completed OVL write cannot be replayed. A fresh RDMA observation
+ * is allowed only while the live route differs from LK by precisely
+ * the expected change to the auxiliary source mask.
+ */
+static int check_retired_route(struct bl8000_compositor *c)
+{
+	struct bl8000_route r;
+	int ret = read_route(c, &r);
+
+	if (ret)
+		return ret;
+	if (r.aux.src || known_layers(&r, c->base) != 1)
+		return -EIO;
+	r.aux.src = c->boot.aux.src;
+	return same_route(c, &r) ? 0 : -ESTALE;
+}
+
 /*
  * LK +b282..+b294 updates SRC_CON with a CPU store. The main plane
  * is upstream on OVL0_2L. Change exactly the L1 bit on OVL0. Neither
  * video memory belonging to the auxiliary plane nor its DMA config
- * is written. No automatic retry is allowed after submission.
+ * is written. The OVL write itself is never retried after submission.
  */
 static int retire_aux(struct bl8000_compositor *c)
 {
@@ -343,17 +370,19 @@ static int retire_aux(struct bl8000_compositor *c)
 	if (ret)
 		return ret;
 	c->step = "verify-done";
-	ret = frame_end(c);
+	for (;;) {
+		ret = frame_end(c);
+		if (ret != -EAGAIN || c->verify_retries >= 2)
+			break;
+		ret = check_retired_route(c);
+		if (ret)
+			return ret;
+		c->verify_retries++;
+	}
+	if (!ret)
+		ret = check_retired_route(c);
 	if (ret)
 		return ret;
-	ret = read_route(c, &r);
-	if (ret)
-		return ret;
-	if (r.aux.src || known_layers(&r, c->base) != 1)
-		return -EIO;
-	r.aux.src = c->boot.aux.src;
-	if (!same_route(c, &r))
-		return -ESTALE;
 	c->retired = true;
 	c->step = "linux";
 	return 0;
@@ -528,10 +557,10 @@ static ssize_t planes_show(struct kobject *kobj, struct kobj_attribute *attr,
 			 a->dma, a->en, a->roi, a->size, a->path, a->ext,
 			 a->offset, a->pitch_hi, a->clip);
 	ret += scnprintf(buf + ret, PAGE_SIZE - ret,
-			 "wcg=%x,%x irq0=%x,%x irq=%x,%x added=%x,%x\n",
+			 "wcg=%x,%x irq0=%x,%x irq=%x,%x added=%x,%x verify_retries=%u\n",
 			 r.wcg0, r.wcg1, c->main_irq, c->aux_irq, mi, ai,
 			 mi & ~c->main_irq & (u32)OVL_FRAME_ERRORS,
-			 ai & ~c->aux_irq & (u32)OVL_FRAME_ERRORS);
+			 ai & ~c->aux_irq & (u32)OVL_FRAME_ERRORS, c->verify_retries);
 out:
 	mutex_unlock(&plane_lock);
 	return ret;
@@ -753,11 +782,13 @@ static ssize_t idle_show(struct kobject *kobj, struct kobj_attribute *attr,
 		      s.infra_invalid ? "all_ones" : s.infra_error ?
 		      "mapping" : "none");
 	n += scnprintf(buf + n, PAGE_SIZE - n,
-		       "golden=%s gmc=%x,%x,%x fifo=%x low=%x threshold=%x,%x b0=%x dvfs=%x,%x,%x,%x e8=%x line=%x option=%x irq=%x,%x,%x rdma_uf=%u rdma_abnormal=%u\n",
+		       "golden=%s gmc=%x,%x,%x fifo=%x low=%x threshold=%x,%x b0=%x dvfs=%x,%x,%x,%x e8=%x line=%x option=%x irq=%x,%x,%x rdma_uf=%u rdma_abnormal=%u "
+		       "infra_dcm_boot=%s\n",
 		       idle_golden(&s), r[0], r[1], r[2], r[3], s.fifo_min,
 		       r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11],
 		       s.line, s.option, s.irq, s.main_irq, s.aux_irq,
-		       !!(s.irq & BIT(4)), !!(s.irq & BIT(3)));
+		       !!(s.irq & BIT(4)), !!(s.irq & BIT(3)),
+		       mt6877_dcm_emi_boot());
 	return n;
 }
 static struct kobj_attribute idle_attr = __ATTR_RO(idle);

@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Only metadata in memory. An attempted partition data read fails immediately. */
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define BL_SECTOR 4096U
+#define SZ_1M (1024U * 1024)
+#define SZ_16K (16U * 1024)
+#define BIT(n) (1UL << (n))
+#define U32_MAX UINT32_MAX
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define DIV_ROUND_UP(n,d) (((n) + (d) - 1) / (d))
+#define min_t(t,a,b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+#define pr_info_ratelimited(...) ((void)0)
+#define memzero_explicit(p,n) memset(p, 0, n)
+#define BUILD_BUG_ON(b) _Static_assert(!(b), "GPT bounds")
+
+/* CONSTANTS */
+
+#define LAST 262143U
+static u8 mbr[BL_SECTOR], primary[BL_SECTOR], backup[BL_SECTOR];
+static u8 entries[BL_GPT_BYTES], other[BL_GPT_BYTES], scratch[BL_GPT_BYTES];
+static u8 buf[BL_SECTOR];
+static unsigned int reads, primary_reads, backup_reads;
+static unsigned int array_blocks;
+static u64 backup_start;
+static bool forced, displaced;
+
+struct bl_nv_lun_private {
+	u64 disk_last, first, last, bytes;
+	const char *step, *detail;
+	bool blank_lba0, bound;
+	u8 *sector;
+};
+
+static const u8 *memchr_inv(const u8 *s, int v, size_t n)
+{
+	for (size_t i = 0; i < n; ++i)
+		if (s[i] != v)
+			return s + i;
+	return NULL;
+}
+static u16 get_unaligned_le16(const u8 *p) { return p[0] | p[1] << 8; }
+static u32 get_unaligned_le32(const u8 *p)
+{
+	return get_unaligned_le16(p) | ((u32)get_unaligned_le16(p + 2) << 16);
+}
+static u64 get_unaligned_le64(const u8 *p)
+{
+	return get_unaligned_le32(p) | ((u64)get_unaligned_le32(p + 4) << 32);
+}
+static void put_unaligned_le32(u32 n, u8 *p)
+{
+	for (unsigned int i = 0; i < 4; ++i)
+		p[i] = n >> (8 * i);
+}
+static u32 crc32_le(u32 crc, const u8 *p, size_t n)
+{
+	while (n--) {
+		crc ^= *p++;
+		for (unsigned int i = 0; i < 8; ++i)
+			crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320U : 0);
+	}
+	return crc;
+}
+static int nv_problem(struct bl_nv_lun_private *d, const char *why, int err)
+{
+	if (err && !d->detail)
+		d->detail = why;
+	return err;
+}
+static bool nv_lk_gpt(void) { return forced; }
+static int nv_unit_ready(struct bl_nv_lun_private *d) { assert(!d->bound); return 0; }
+static int nv_geometry(struct bl_nv_lun_private *d) { d->disk_last = LAST; return 0; }
+static int nv_transfer(struct bl_nv_lun_private *d, bool capacity, u64 lba,
+		       const struct bl_nv_table *array)
+{
+	const u8 *src;
+
+	assert(!capacity && !d->bound && ++reads <= 12);
+	assert(!d->first && !d->last && !d->bytes);
+	assert(nv_metadata_lba(d->disk_last, array, lba));
+	if (!array) {
+		assert(!primary_reads && !backup_reads);
+		assert(lba == 0 || lba == 1 || lba == LAST);
+		src = !lba ? mbr : lba == 1 ? primary : backup;
+	} else if (!array->backup) {
+		assert(!backup_reads && primary_reads < array_blocks);
+		assert(lba == 2 + primary_reads);
+		src = entries + primary_reads++ * BL_SECTOR;
+	} else {
+		/* Even in the expanded placement case the only legal reads
+		 * are the exact consecutive blocks indicated by this fixture.
+		 */
+		assert(primary_reads == array_blocks && backup_reads < array_blocks);
+		assert(lba == backup_start + backup_reads);
+		assert(lba >= LAST - 7 && lba < LAST);
+		src = other + backup_reads++ * BL_SECTOR;
+	}
+	memcpy(d->sector, src, BL_SECTOR);
+	return 0;
+}
+
+/* PARSER */
+
+static void seal_header(u8 *p)
+{
+	put_unaligned_le32(0, p + 16);
+	put_unaligned_le32(~crc32_le(~0U, p, BL_GPT_HEADER), p + 16);
+}
+static void seal_tables(void)
+{
+	unsigned int bytes = get_unaligned_le32(primary + 80) * BL_GPT_ENTRY;
+	u32 crc;
+
+	assert(bytes && bytes <= sizeof(entries));
+	array_blocks = DIV_ROUND_UP(bytes, BL_SECTOR);
+	crc = ~crc32_le(~0U, entries, bytes);
+
+	memcpy(other, entries, sizeof(entries));
+	put_unaligned_le32(crc, primary + 88);
+	put_unaligned_le32(crc, backup + 88);
+	seal_header(primary);
+	seal_header(backup);
+}
+static void entry(unsigned int n, const char *name, u32 start, u32 blocks)
+{
+	u8 *p = entries + n * BL_GPT_ENTRY;
+
+	memset(p, 0, BL_GPT_ENTRY);
+	*p = 1;
+	p[16] = n + 1;
+	put_unaligned_le32(start, p + 32);
+	put_unaligned_le32(start + blocks - 1, p + 40);
+	for (size_t i = 0; name[i]; ++i)
+		p[BL_GPT_NAME_OFF + 2 * i] = name[i];
+}
+static void setup(bool identified)
+{
+	forced = false;
+	displaced = false;
+	backup_start = LAST - 4;
+	memset(mbr, 0, sizeof(mbr));
+	mbr[510] = 0x55;
+	mbr[511] = 0xaa;
+	mbr[446 + 4] = 0xee;
+	put_unaligned_le32(1, mbr + 446 + 8);
+	put_unaligned_le32(LAST, mbr + 446 + 12);
+	memset(primary, 0, sizeof(primary));
+	memcpy(primary, "EFI PART", 8);
+	put_unaligned_le32(0x10000, primary + 8);
+	put_unaligned_le32(BL_GPT_HEADER, primary + 12);
+	put_unaligned_le32(1, primary + 24);
+	put_unaligned_le32(LAST, primary + 32);
+	put_unaligned_le32(6, primary + 40);
+	put_unaligned_le32(LAST - 5, primary + 48);
+	primary[56] = identified;
+	put_unaligned_le32(2, primary + 72);
+	put_unaligned_le32(BL_GPT_LIMIT, primary + 80);
+	put_unaligned_le32(BL_GPT_ENTRY, primary + 84);
+	memcpy(backup, primary, sizeof(backup));
+	put_unaligned_le32(LAST, backup + 24);
+	put_unaligned_le32(1, backup + 32);
+	put_unaligned_le32(LAST - 4, backup + 72);
+	memset(entries, 0, sizeof(entries));
+	entry(0, "lk_a", 64, 512);
+	entry(1, "tee_a", 1024, 1280);
+	entry(35, "dtbo_a", 4096, 2048);
+	entry(83, "md1img_a", 8192, 51200);
+	entry(127, "nvdata", 65536, 4096);
+	seal_tables();
+}
+/* RU scatter-based cases. The EEA backup LBA is unknown.
+ * Keep the expected sizes and byte offsets independent of driver macros.
+ */
+static void reserved(unsigned int gap)
+{
+	setup(false);
+	displaced = true;
+	backup_start = LAST - gap;
+	put_unaligned_le32(8, primary + 40);
+	put_unaligned_le32(8, backup + 40);
+	put_unaligned_le32(LAST - 8, primary + 48);
+	put_unaligned_le32(LAST - 8, backup + 48);
+	put_unaligned_le32((u32)backup_start, backup + 72);
+	memset(entries, 0, sizeof(entries));
+	entry(0, "nvdata", 0xa208, 0x4000);
+	entry(1, "md1img_a", 0x18000, 0xc800);
+	entry(2, "lk_a", 0x2a300, 0x200);
+	entry(3, "dtbo_a", 0x32d00, 0x800);
+	entry(4, "tee_a", 0x33500, 0x500);
+	seal_tables();
+}
+
+static void check(const char *why)
+{
+	struct bl_nv_lun_private d = { .sector = buf };
+	int ret;
+
+	reads = primary_reads = backup_reads = 0;
+	ret = nv_verify(&d, scratch);
+	assert((ret == 0) == (why == NULL));
+	assert(d.bound == (why == NULL));
+	assert(!memchr_inv(buf, 0, sizeof(buf)));
+	if (why) {
+		assert(d.detail && !strcmp(why, d.detail));
+		assert(!d.first && !d.last && !d.bytes);
+	} else {
+		assert(!d.detail && d.first == (displaced ? 0xa208U : 65536U));
+		assert(d.last == (displaced ? 0xe207U : 69631U));
+		assert(d.bytes == (displaced ? 0x4000000ULL : 4096ULL * BL_SECTOR));
+		assert(primary_reads == array_blocks && backup_reads == array_blocks);
+		assert(reads == 2 * array_blocks + (forced ? 4U : 3U));
+	}
+}
+static void rejected_position(u32 position, const char *why)
+{
+	reserved(7);
+	put_unaligned_le32(position, backup + 72);
+	seal_header(backup);
+	check(why);
+	assert(!primary_reads && !backup_reads);
+}
+
+static void reserved_cases(void)
+{
+	struct bl_nv_table guard = {
+		.first = 8, .last = LAST - 8, .entries = 128,
+		.array_lba = LAST - 7, .backup = true,
+	};
+
+	assert(!nv_metadata_lba(LAST, NULL, LAST - 1));
+	assert(!nv_metadata_lba(LAST, NULL, 2));
+	assert(!nv_metadata_lba(LAST, &guard, LAST - 7));
+	guard.authorized = true;
+	assert(nv_metadata_lba(LAST, &guard, LAST - 7));
+	assert(nv_metadata_lba(LAST, &guard, LAST - 4));
+	assert(!nv_metadata_lba(LAST, &guard, LAST - 3));
+	assert(!nv_metadata_lba(LAST, &guard, LAST - 8));
+	assert(!nv_metadata_lba(LAST, &guard, LAST));
+	guard.array_lba = UINT64_MAX;
+	assert(!nv_metadata_lba(LAST, &guard, 0));
+	guard.array_lba = 2;
+	assert(!nv_metadata_lba(LAST, &guard, 2));
+
+	reserved(7);
+	primary[56] = backup[56] = 1;
+	seal_tables(); check(NULL);
+	entry(2, "lk_a", 0x2a301, 0x200);
+	seal_tables(); check("slot_offset"); assert(!backup_reads);
+	reserved(5); check(NULL);
+	reserved(6); check(NULL);
+	reserved(7); check(NULL);
+	memset(mbr, 0, sizeof(mbr)); check("pmbr_empty");
+	forced = true; check(NULL);
+	reserved(7);
+	put_unaligned_le32(33, primary + 80);
+	put_unaligned_le32(33, backup + 80);
+	seal_tables(); check(NULL);
+	assert(backup_reads == 2);
+	reserved(7); other[17] ^= 1; check("array_mismatch");
+	assert(backup_reads == 1);
+	reserved(7); entries[17] ^= 1; check("array_crc");
+	assert(!backup_reads);
+	reserved(7); backup[16] ^= 1; check("header_crc");
+	assert(!primary_reads && !backup_reads);
+	reserved(7); backup[88] ^= 1; seal_header(backup); check("copies_crc");
+	assert(!primary_reads && !backup_reads);
+	reserved(7); put_unaligned_le32(96, backup + 80); seal_header(backup);
+	check("copies_count"); assert(!primary_reads && !backup_reads);
+	reserved(7); backup[56] = 1; seal_header(backup); check("copies_id");
+	assert(!primary_reads && !backup_reads);
+	reserved(7);
+	put_unaligned_le32(LAST - 9, backup + 48);
+	seal_header(backup); check("copies_range");
+	assert(!primary_reads && !backup_reads);
+	reserved(7); entry(2, "lk_a", 0x2a301, 0x200); seal_tables();
+	check("slot_offset"); assert(!backup_reads);
+	reserved(7); entry(0, "nvdata", 0xa209, 0x4000); seal_tables();
+	check("nvdata_layout"); assert(!backup_reads);
+	reserved(7); entry(0, "nvdata", 0xa208, 0x3fff); seal_tables();
+	check("nvdata_layout"); assert(!backup_reads);
+	reserved(7); entry(1, "md1img_a", 0x18000, 0xc7ff); seal_tables();
+	check("factory_layout"); assert(!backup_reads);
+	reserved(7); entries[16] = 0; seal_tables();
+	check("entry_id"); assert(!backup_reads);
+	reserved(7); entry(6, "other", 0xa209, 2); seal_tables();
+	check("entry_overlap"); assert(!backup_reads);
+	reserved(7); put_unaligned_le32(1, entries + 8 * BL_GPT_ENTRY + 32);
+	seal_tables(); check("entry_inactive_range"); assert(!backup_reads);
+
+	rejected_position(0, "array_zero");
+	rejected_position(1, "array_header");
+	rejected_position(2, "array_primary");
+	rejected_position(7, "array_before_data");
+	rejected_position(0xa208, "array_usable");
+	rejected_position(LAST - 8, "array_usable");
+	rejected_position(LAST - 3, "array_over_header");
+	rejected_position(LAST, "array_header");
+	rejected_position(LAST + 1, "array_past_end");
+	rejected_position((LAST - 7) * 8, "array_512_units");
+	reserved(7); memset(backup + 72, 0xff, 8);
+	seal_header(backup); check("array_past_end");
+	assert(!primary_reads && !backup_reads);
+	reserved(5); put_unaligned_le32(LAST - 6, backup + 48);
+	seal_header(backup); check("array_tail_short");
+	assert(!primary_reads && !backup_reads);
+	reserved(8); put_unaligned_le32(LAST - 9, backup + 48);
+	seal_header(backup); check("array_far_edge");
+	assert(!primary_reads && !backup_reads);
+	put_unaligned_le32(LAST - 12, backup + 48);
+	seal_header(backup); check("array_far_gap");
+	assert(!primary_reads && !backup_reads);
+}
+
+int main(void)
+{
+	assert(~crc32_le(~0U, (const u8 *)"123456789", 9) == 0xcbf43926U);
+	setup(true); check(NULL);
+	setup(false); check(NULL);
+	backup[56] = 1; seal_header(backup); check("copies_id");
+	setup(true); backup[56] = 0; seal_header(backup); check("copies_id");
+	setup(false); backup[16] ^= 1; check("header_crc");
+	setup(false); primary[16] ^= 1; check("header_crc");
+	setup(false); entries[17] ^= 1; check("array_crc");
+	setup(false); other[17] ^= 1; check("array_mismatch");
+	setup(false); entry(1, "tee_a", 1024, 1279); seal_tables(); check("factory_layout");
+	setup(false); entry(1, "tee_b", 1024, 1280); seal_tables(); check("factory_layout");
+	setup(false); entries[16] = 0; seal_tables(); check("entry_id");
+	setup(false); entries[16] = 2; seal_tables(); check("duplicate_id");
+	setup(false); entry(2, "nvdata", 61440, 4); seal_tables(); check("duplicate_name");
+	setup(false); entry(2, "other", 65535, 2); seal_tables(); check("entry_overlap");
+	setup(false); entry(127, "nvdata", LAST - 4, 2); seal_tables(); check("entry_range");
+	setup(false); entry(127, "NVDATA", 65536, 4096); seal_tables(); check("entry_name");
+	setup(false); entry(127, "nvdata_other", 65536, 4096); seal_tables(); check("no_partition");
+	setup(false); put_unaligned_le32(1000, primary + 72); seal_header(primary); check("array_window");
+	setup(false); memset(mbr, 0, sizeof(mbr)); check("pmbr_empty");
+	forced = true; check(NULL);
+	entry(0, "lk_b", 64, 512); seal_tables(); check("factory_layout");
+	setup(false); mbr[446 + 16 + 4] = 0x83; check("pmbr_other");
+	reserved_cases();
+	puts("GPT verification paths checked with in-memory sectors.");
+	return 0;
+}

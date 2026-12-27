@@ -32,7 +32,7 @@ def read(path):
 
 def sections(lines):
     if (len(lines) < 4 or lines[0] != "BL8000 snapshot v1"
-            or not re.fullmatch(r"kernel=4\.19\.191-bl8000-(?:0\.4\.2|0\.5(?:\.1)?(?:-iram)?|0\.(?:[67]|(?:8|9|10|11)\.[1-9]|12|13)(?:-iram|-lab)?)", lines[1])
+            or not re.fullmatch(r"kernel=4\.19\.191-bl8000-(?:0\.4\.2|0\.5(?:\.1)?(?:-iram)?|0\.(?:[67]|(?:8|9|10|11)\.[1-9]|12|13(?:\.[123])?)(?:-iram|-lab)?)", lines[1])
             or not re.fullmatch(r"uptime_s=\d+(?:\.\d+)?", lines[2])
             or not re.fullmatch(r"end missing_sections=\d+", lines[-1])):
         raise ValueError("Нужен один полный файл phone-collect.")
@@ -197,12 +197,33 @@ NV_STEP = set("""none worker wifi_alloc wifi_buffer wifi_empty wifi_directory
     bounds capacity_limit block_size protection gpt_layout header_crc array_crc
     array_mismatch no_partition disk_open disk_busy disk_add disk_claim disk_release
     bio_range bio_read ext4_sget ext4_super ext4_magic ext4_layout ext4_dirty
-    ext4_policy ext4_fill ext4_mount ext4_close lun_open""".split())
+    ext4_policy ext4_fill ext4_mount ext4_close lun_open
+    array_window array_zero array_header array_primary array_before_data array_usable
+    array_over_header array_past_end array_512_units array_far_edge array_far_gap
+    array_tail_short entry_inactive_range slot_offset nvdata_layout
+    copies_count copies_crc copies_id copies_range copies_size
+    duplicate_id duplicate_name entry_count entry_id entry_inactive entry_name
+    entry_overlap entry_range entry_size header_erased_tail header_extension
+    header_id header_magic header_padding header_peer header_reserved header_revision
+    header_self header_size pmbr_duplicate pmbr_empty pmbr_erased pmbr_missing
+    pmbr_other pmbr_short pmbr_signature pmbr_start pmbr_zero_size pmbr_changed
+    factory_layout scsi_attention scsi_check_result scsi_check_sense upiu_check_segment
+    upiu_good_segment upiu_good_sense upiu_pointer upiu_req_cdb upiu_req_flags
+    upiu_req_format upiu_req_header upiu_req_length upiu_rsp_code upiu_rsp_command
+    upiu_rsp_ehs upiu_rsp_flags upiu_rsp_status upiu_rsp_tag upiu_rsp_type
+    upiu_sense_length usable_range""".split())
+INDEX_STEPS = (WIFI_STEP & set("""ufs_open ufs_tur ufs_capacity ufs_read
+    gpt_mbr gpt_primary gpt_backup gpt_compare gpt_entries gpt_backup_entries
+    gpt_select disk ext4""".split())) | {"client", "index", "none"}
+INDEX_DETAILS = NV_STEP | set("""index_alloc index_catalog index_copy index_directory
+    index_empty index_limit index_state index_worker index_ioctl index_reply index_layout
+    index_root index_object index_size index_count index_tmpfs index_port index_finish""".split())
 GPU_REASON = set("""idle silicon power budget_unknown thermal_stale below_minimum
     sensor_range inhibited cooling rail_trip jm_probe jm_wa readback thermal_revoked
     rail_or_clock_trip idle_timeout transition minimum power_only limited_to_floor
     policy manual suspend shutdown""".split())
 GPU_STEP = set("""none ownership spm clock_tree core_get sram_get core_cold sram_cold
+    rail_state core_live sram_live pair_check pair_ramp pair_floor pair_readback
     rail_notify core_vote sram_vote core_limits core_enable sram_limits sram_enable
     rail_check domain_limits mfg0 mfg1 mfg2 mfg3 mfg4 mfg5 pll_claim park mux_enable
     pll_enable pll_program pll_readback gate_limits bg3d mux_main cg_setup readback ready""".split())
@@ -210,7 +231,7 @@ METER_STEP = set("""pm identity source idle select start conversion die-range vb
     restore blocked deadline ok""".split())
 METER_DETAIL = METER_STEP | set("""adc_owner irq_claimed mask_sw mask_hw channels zcv
     auxiliary timer pending unstable age selector report no_done range sticky io""".split())
-MD_STAGE = set("""none idle stopping stopped stop-incomplete lk dpmaif-remap rf-adc
+MD_STAGE = set("""none idle stopping stopped stop-incomplete lk dpmaif-remap probe-emi probe-timeout rf-adc
     resources ports prepared prepare-scp prepare-hif activate-hif md-power wait-hs1
     hs1-needs-dma hs1-needs-mtu hs1-needs-fast hs1-needs-map hs1-features
     hs1-response wait-hs2 ready""".split())
@@ -226,7 +247,12 @@ MD_LK = set("""verified unread modem_info_v2 header-v6 tag-chain tag-count tag-m
         for why in MD_FIELDS}
 MD_DMA = set("""ok off lk revoked unread guarded sparse mpu-size mpu-count mpu-rule
     mpu-layout mpu-owner mpu-shared mpu-gap emi-off emi-unready emi-ap emi-changed
-    emi-range emi-permission emi-owner emi-lock emi-coverage""".split())
+    emi-range emi-permission emi-owner emi-lock emi-coverage emi-swlock-shape
+    emi-read-empty emi-read-invalid emi-ap-views emi-ap-origin emi-ap-start emi-ap-end
+    emi-ap-order emi-ap-format emi-ap-d1 emi-ap-low emi-ap-high emi-md-origin
+    emi-md-d1 emi-lock-unseen emi-lock-mixed emi-ap-lock emi-md-lock emi-ap-ack""".split())
+RAIL_ENTRY = {"unread", "split", "cold", "live", "paired"}
+RAIL_RETURN = {"none", "pending", "restored", "failed"}
 
 
 def known(obj, key, values):
@@ -243,6 +269,103 @@ def command_ok(lines):
     return [line for line in lines if line.startswith("result=")] == ["result=ok"]
 
 
+def link_summary(data):
+    times = fields(data.get("usb startup", []), "net_ms=")
+    if not times:
+        return []
+    def stamp(key):
+        x = times.get(key + "_ms", "")
+        return x if re.fullmatch(r"[0-9]{1,13}", x) else "нет"
+    return [f"Старт на телефоне, мс от загрузки · сеть {stamp('net')}, ACM {stamp('acm')}, "
+            f"ключ {stamp('key')}, запуск SSH {stamp('ssh')}, файл PID {stamp('pid')}. "
+            "Время входа с компьютера не измерялось."]
+
+
+def handoff_summary(lines):
+    planes = fields(lines, "planes ")
+    stage = planes.get("stage")
+    retries = number(planes, "verify_retries")
+    if (stage == "verify-done" and planes.get("write") == "1" and
+            planes.get("retired") == "0" and number(planes, "err") == -11):
+        return ["Дисплей · запись OVL выполнена, граница следующего кадра не подтверждена. "
+                "Отложите экранную пробу Mali. Сохраните строку planes."]
+    if (stage == "linux" and planes.get("write") == planes.get("retired") == "1"
+            and number(planes, "err") == 0 and retries in (0, 1, 2)):
+        return [f"Дисплей · передача подтверждена. Дополнительных наблюдений RDMA {retries}."]
+    return []
+
+
+def ufs_marks(row):
+    out = []
+    if (number(row, "lu2_ready_after_reset") or 0) > 0:
+        out.append("UFS · после уведомления о сбросе получен отдельный успешный ответ готовности.")
+    if (number(row, "lu2_lk_gpt") or 0) > 0:
+        out.append("UFS · подтверждена разметка LK с пустым сектором 0 и двумя копиями GPT.")
+    if (number(row, "lu2_no_disk_guid") or 0) > 0:
+        out.append("UFS · за эту загрузку зарегистрирована проверка обеих GPT без DiskGUID и разметки слота A.")
+    if (number(row, "lu2_sgpt") or 0) > 0:
+        out.append("UFS · в этой загрузке подтверждено дополнительное размещение массива SGPT. "
+                   "Доступ к файлам проверяется отдельно.")
+    return out
+
+
+def gpt_note(step, detail):
+    if step in ("gpt_primary", "gpt_backup") and detail == "header_id":
+        return ["GPT · нулевой идентификатор диска. Чтение остановилось до ext4. "
+                "Проверьте версию ядра. Монтирование не устранит этот отказ."]
+    if step == "gpt_backup":
+        # Only fixed categories. No LBAs or device-provided strings.
+        reasons = {
+            "array_window": "В 0.13.2 резервный массив не поместился в прежние четыре блока. "
+                            "Оба заголовка прошли собственную проверку CRC. Их взаимная "
+                            "сверка и чтение массивов ещё не начинались.",
+            "array_zero": "Заголовок указывает на нулевой блок.",
+            "array_header": "Массив начинается на месте заголовка.",
+            "array_primary": "Резервный массив указывает в область основной копии.",
+            "array_before_data": "Массив указан перед рабочей областью устройства.",
+            "array_usable": "Массив попадает в рабочую область разделов.",
+            "array_over_header": "Массив перекрывает последний заголовок.",
+            "array_past_end": "Начало массива указано за концом устройства.",
+            "array_512_units": "Положение похоже на счёт в 512-байтных единицах. "
+                               "Автоматический пересчёт запрещён.",
+            "array_far_edge": "Массив на границе рабочей области выходит за предел SGPT.",
+            "array_far_gap": "Массив с зазором выходит за предел SGPT.",
+            "array_tail_short": "Для дополнительного размещения недостаточен резерв за разделами.",
+        }
+        if detail in reasons:
+            return ["GPT · " + reasons[detail] + " Доступ закрыт."]
+    if step == "gpt_select" and detail in ("slot_offset", "nvdata_layout"):
+        return ["GPT · Резервное размещение не подтверждено по профилю RU. "
+                "Для сверки нужна разметка EEA. Адрес из RU не подставлялся."]
+    if step == "gpt_select" and detail == "entry_inactive_range":
+        return ["GPT · Неактивная запись содержит границы. Резервный массив не читался."]
+    if step == "gpt_compare" and detail == "copies_id":
+        return ["GPT · идентификаторы основной и резервной копий не совпали. Доступ закрыт."]
+    if step == "gpt_select" and detail == "factory_layout":
+        return ["GPT · не подтверждены имена и размеры разделов слота A. Доступ закрыт."]
+    if step == "gpt_select" and detail in ("entry_id", "duplicate_id"):
+        return ["GPT · ошибка идентификаторов отдельных разделов. Это отдельная проверка после заголовков."]
+    return []
+
+
+def index_summary(lines):
+    row = fields(lines, "nv_indexed=")
+    if not row:
+        return ["Каталог MD1 · нет результата индексации."]
+    out = [f"Каталог MD1 · записей {numeric(row,'nv_indexed')}, получено {numeric(row,'nv_fetched')}, "
+           f"scan={numeric(row,'scan')}, stop={numeric(row,'stop')}."]
+    if "nv_step" in row:
+        out.append(f"Индексация · {known(row,'nv_step',INDEX_STEPS)}, "
+                   f"{known(row,'nv_detail',INDEX_DETAILS)}, ошибка {numeric(row,'nv_error')}.")
+        out += gpt_note(row.get("nv_step"), row.get("nv_detail"))
+    if number(row, "stop") != 0 or number(row, "nv_fetched") != 0:
+        out.append("СТОП. Не подтверждена остановка или проверка только метаданных.")
+    elif (number(row, "scan") != 0 or (number(row, "nv_indexed") or 0) <= 0 or
+          ("nv_error" in row and number(row, "nv_error") != 0)):
+        out.append("Каталог не подтверждён. Запуск модема отложить.")
+    return out
+
+
 def wifi_summary(lines, current):
     w = fields(lines, "state=")
     state = w.get("state")
@@ -256,6 +379,9 @@ def wifi_summary(lines, current):
                    f"{numeric(w,'first_driver')}.")
     if number(w, "nv_error"):
         out.append(f"Калибровка Wi-Fi · {known(w,'nv_step',NV_STEP)}, код {numeric(w,'nv_error')}.")
+        if w.get("first_step") == "ufs_tur":
+            out.append("Отказ при проверке готовности UFS до чтения калибровки.")
+        out += gpt_note(w.get("first_step"), w.get("nv_step"))
     if state == "fault" or number(w, "cleanup") not in (0, None):
         out.append(f"СТОП. WMT не завершил переход. Код возврата ресурсов {numeric(w,'cleanup')}.")
     if state == "off" and any(number(w, k) == 1 for k in ("power", "grant")):
@@ -278,7 +404,7 @@ def wifi_summary(lines, current):
     return out
 
 
-def gpu_summary(data, current):
+def gpu_summary(data, current, before_frame=False):
     lines = data["gpu"]
     g = fields(lines, "state=")
     state = g.get("state")
@@ -294,6 +420,16 @@ def gpu_summary(data, current):
     if "opp_table" in g or "power_step" in g:
         out.append(f"Mali · таблица частот {numeric(g,'opp_table')}, "
                    f"этап питания {known(g,'power_step',GPU_STEP)}.")
+    if "rail_entry" in g:
+        entry = known(g, "rail_entry", RAIL_ENTRY)
+        restored = known(g, "rail_return", RAIL_RETURN)
+        out.append(f"Питание Mali · {entry}, исходные уровни "
+                   f"{numeric(g,'initial_core_uv')}/{numeric(g,'initial_sram_uv')} мкВ, "
+                   f"возврат {restored}.")
+        if restored == "failed" or (state == "off" and restored == "pending"):
+            out.append("СТОП. Исходные уровни питания GPU не подтверждены.")
+    elif g.get("power_step") == "core_cold" and code == -16:
+        out.append("Требовался выключенный VPROC2. Сверьте vproc2 и vsram_md в секции power.")
     if g.get("reason") == "jm_wa":
         out.append("СТОП. Ошибка штатной поправки Mali. Проверьте BL8000_FACTORY_IMAGE и код ошибки.")
     if state not in ("armed", "active"):
@@ -306,7 +442,8 @@ def gpu_summary(data, current):
             (number(g, "opp_table") not in (1, 2, 3) or g.get("power_step") != "ready"))):
         out.append("СТОП. Параметры включённого GPU не подтверждены.")
     else:
-        out.append(f"GPU · {state}, {khz} кГц, потолок {cap} кГц. Отрисовка не проверена.")
+        detail = "Состояние до графической пробы." if before_frame else "Отрисовка не проверена."
+        out.append(f"GPU · {state}, {khz} кГц, потолок {cap} кГц. {detail}")
         if khz > cap:
             out.append("СТОП. Частота GPU выше указанного ограничения.")
     limits = fields(data.get("gpu limits", []), "thermal_valid=")
@@ -355,6 +492,10 @@ def modem_summary(lines, current):
         dp = known(m, "lk_dpmaif", MD_DMA)
         out.append(f"Мобильные данные · lk_dpmaif={dp}, dma_check={dma}, "
                    f"dma_error={numeric(m,'dma_error')}, ccif_only={numeric(m,'ccif_only')}.")
+        if dma == "emi-swlock-shape":
+            out.append("Права EMI совпали, подтверждение программной блокировки недоступно. IP DMA выключен.")
+        elif dma in ("emi-ap-d1", "emi-md-d1"):
+            out.append("Расхождение прав домена модема. Не меняйте настройки защиты.")
         if lk_ok and not all(m.get(k) == "ok" for k in names):
             out.append("СТОП. Состав проверок не согласуется с передачей MD1 от LK.")
             lk_ok = False
@@ -387,6 +528,51 @@ def modem_summary(lines, current):
     return out
 
 
+def meter_trace(m):
+    """Report only bounded phase labels and counters. Never recover rejected samples."""
+    if "timeout" not in m:
+        if (m.get("stage") == "conversion" and m.get("detail") == "deadline"
+                and m.get("channel") == "5" and m.get("pause") == "none"
+                and m.get("error") == "-110" and 0 < (number(m, "elapsed_ms") or 0) < 1200):
+            return ["Истекло окно канала IBUS. Предыдущие два канала пройдены. "
+                    "В этом формате причина задержки внутри канала не записана."]
+        return []
+    timeout = known(m, "timeout", {"none", "channel", "total", "channel_reserve",
+                                    "total_reserve", "polls", "age", "external"})
+    retry = known(m, "retry", {"none", "reassert", "quiet"})
+    at = known(m, "at", METER_STEP | {"settle", "pause", "resume", "before_guard", "guard",
+                                      "before_poll", "after_lock", "after_poll", "after_report",
+                                      "poll_limit", "finish"})
+    names = ("polls", "ready", "tagged", "matched", "candidate", "fenced", "prev_pauses",
+             "die_ms", "vbus_ms", "phase_ms", "fail_ms", "armed_ms", "guard_ms",
+             "first_ms", "ack_ms", "elapsed_ms")
+    values = [number(m, k) for k in names]
+    if ("?" in (timeout, at, retry) or
+            any(x is None or not 0 <= x <= 0xffffffff for x in values)):
+        return ["Неполная телеметрия MT6360. Сохраните исходную строку отказа."]
+    polls, ready, tagged, matched, candidate, fenced, previous = values[:7]
+    die, vbus, phase, fail, armed, guard, first, ack, elapsed = values[7:]
+    if not (max(ready, tagged) <= polls <= 26 and matched <= min(ready, tagged) and
+            ready + tagged - matched <= polls and max(candidate, fenced) <= 1 and previous <= 3 and
+            max(guard, first, ack) <= armed <= phase <= fail <= elapsed):
+        return ["Счётчики или время MT6360 противоречат друг другу. Сохраните строку отказа."]
+    out = [f"MT6360 · timeout={timeout}, место {at}, переход {retry}, предыдущие паузы {previous}.",
+           f"Опросов {polls}, с событием {ready}, с ожидаемым номером {tagged}, совпадений {matched}. "
+           f"Сброс подтверждён в текущем состоянии — {fenced}.",
+           f"Время, мс · температура {die}, напряжение {vbus}, текущий этап {phase}, "
+           f"после включения канала {armed}, выдержка {guard}, первый отказ от начала {fail}."]
+    if first or ack:
+        out.append(f"Первое совпадение на {first} мс, подтверждение сброса на {ack} мс. "
+                   "Ноль означает отсутствие отметки.")
+    if candidate:
+        out.append("Отчёт АЦП был получен и отброшен при последующей проверке.")
+    elif polls and not ready:
+        out.append("При опросе событие ADC_DONE не наблюдалось.")
+    elif ready and not matched:
+        out.append("При готовности АЦП номер канала не совпал с ожидаемым.")
+    return out
+
+
 def meter_summary(lines, current):
     m = fields(lines, "stage=")
     if not m:
@@ -402,7 +588,8 @@ def meter_summary(lines, current):
         ok = (None not in (rd, rv, ri, elapsed) and 0 < rd < 65535 and 0 < rv < 65535
               and 0 <= ri < 65535 and 225 <= elapsed < 1200
               and die == int((rd * 105 - 8000) / 100) and vin == rv * 6250
-              and ua in (ri * 1900, ri * 2500) and "cleanup" not in m and "detail" not in m)
+              and ua in (ri * 1900, ri * 2500) and "cleanup" not in m and "detail" not in m
+              and not any(k in m for k in ("timeout", "retry", "candidate", "fail_ms", "pause")))
     if ok:
         power = vin * ua / 1e12
         return [f"Вход MT6360 {vin/1e6:.3f} В, {ua/1e3:.1f} мА, около {power:.3f} Вт, "
@@ -412,6 +599,12 @@ def meter_summary(lines, current):
            f"канал {numeric(m,'channel')}, {numeric(m,'elapsed_ms')} мс."]
     if "detail" in m or "cleanup" in m:
         out.append(f"MT6360 · detail={known(m,'detail',METER_DETAIL)}, cleanup={numeric(m,'cleanup')}.")
+    if "pause" in m:
+        phase = known(m, "pause", {"none", "verify", "stop", "settle", "clear", "rearm", "guard", "fresh"})
+        out.append(f"MT6360 · последний этап проверки повторного сигнала ADC_DONE — {phase}.")
+    if m.get("detail") == "sticky" and m.get("channel") == "8":
+        out.append("Сигнал готовности остался активным на канале температуры. Замера IBUS нет.")
+    out += meter_trace(m)
     if (m.get("blocked") == "1" or number(m, "cleanup") not in (0, None)
             or m.get("stage") in ("blocked", "restore", "die-range")):
         out.append("СТОП. Прекратите активные измерения и сохраните строку MT6360.")
@@ -457,6 +650,17 @@ def describe(rows, log=None):
         else:
             out.append("В доступном фрагменте журнала искомых сообщений нет.")
     out.append(storage_line(data["storage"]))
+    boot = fields(data.get("boot counters", []), "log_rows=")
+    out += link_summary(data)
+    out += handoff_summary(display)
+    out += ufs_marks(boot)
+    idle = fields(heat, "idle ")
+    if idle.get("infra_cause") == "all_ones" and idle.get("infra") == "unavailable":
+        observation = known(idle, "infra_dcm_boot",
+                            {"reference", "other", "partial", "all_ones", "all_zero", "unknown"})
+        out.append(f"Дисплей · дополнительные поля INFRA недостоверны, "
+                   f"маска {numeric(idle,'infra_invalid')}, DCM при загрузке {observation}. "
+                   f"RDMA UF {numeric(idle,'rdma_uf')}, abnormal {numeric(idle,'rdma_abnormal')}.")
     touch = fields(data["touch"],"running=")
     gpio = fields(data["touch"],"dt=")
     if (touch.get("step") == "lines" and touch.get("error") == "-67" and

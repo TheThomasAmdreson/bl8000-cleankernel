@@ -9,6 +9,7 @@
 #define BL_W 1080U
 #define BL_H 2460U
 #define BL_STRIDE 4352U
+#define BL_INITIAL_LEVEL 50
 
 /* Reject signs, overflow and driver error strings before touching sysfs. */
 static inline int parse_level(const char *s)

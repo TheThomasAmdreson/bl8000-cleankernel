@@ -65,6 +65,11 @@ int status(void)
 	}
 	show("Ethernet", RUN "net");
 	show("sshd PID", RUN "sshd.pid");
+	show("first net ms", RUN "net_ms");
+	show("first ACM ms", RUN "acm_ms");
+	show("host key ms", RUN "key_ms");
+	show("SSH start ms", RUN "ssh_ms");
+	show("SSH PID ms", RUN "pid_ms");
 	if (!glob("/sys/class/input/event*/device/name", 0, NULL, &names))
 		for (i = 0; i < names.gl_pathc; i++)
 			show("input", names.gl_pathv[i]);
@@ -287,7 +292,7 @@ int main(int argc, char **argv)
 	puts("phone sleep [auto|off|once] (battery only, screen off, Power or USB wake)");
 	puts("phone audio [status|record SECONDS [0|6|12|18]|receiver [louder]|speaker|discard] (1..30 s)");
 	puts("phone sim (board wiring and shared tray; card status requires the modem)");
-	puts("phone modem [status|check-dma|check-nvdata|start-nvdata|start-ccif-nvdata|ping|stop]");
+	puts("phone modem [status|check-dma|check-nvdata|check-ccif|start-nvdata|start-ccif-nvdata|ping|stop]");
 	puts("phone modem {start|start-ccif} /run/<private-root>");
 	puts("phone radio start PRIMARY | status [SLOT] | probe [SLOT] | stop");
 	puts("phone radio access SLOT (read registration, NR option and packet bearer)");
@@ -298,7 +303,8 @@ int main(int argc, char **argv)
 	puts("phone wifi [status|start-nvdata|stop] (start reads this phone's Wi-Fi calibration)");
 	puts("phone wifi connect wpa2|wpa3 [internet] (SSID and passphrase on stdin only)");
 	puts("phone wifi link|disconnect");
-	puts("phone gpu [status|limits|budget|start|stop|min|auto|info]");
+	puts("phone gpu [status|limits|budget|start|stop|min|auto|info|frame]");
+	puts("phone-check gpu-frame (one visible Mali check with power cleanup)");
 	puts("phone data status | allow SLOT | up SLOT [auto|v4|v6|dual] | down SLOT | disallow SLOT");
 	puts("phone sms status|on|off|list SLOT | send SLOT [report] | read|forget SLOT ID");
 	puts("phone touch [identify|start|test|stop]");
@@ -307,6 +313,7 @@ int main(int argc, char **argv)
 	puts("phone sensors sample accel|gyro|mag|light|proximity (one active reading)");
 	puts("phone usb-meter (manual MT6360 input and die readings)");
 	puts("phone-collect [--meter|--sensors] (one RAM report for the lab)");
+	puts("phone-check [snapshot|gpu|wifi|dma|nvdata|ccif|meter|pack] (one diagnostic, RAM archive)");
 	puts("phone heat | history | idle [auto|observe|compare]");
 	puts("phone poweroff | reboot | fastboot");
 	return argc == 1 || !strcmp(cmd, "help") ? 0 : 2;

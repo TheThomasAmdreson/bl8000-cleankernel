@@ -4,10 +4,11 @@
 #include <linux/types.h>
 
 struct bl_nv_session;
+struct bl_nv_failure;
 void bl8000_nv_md_request(struct bl_nv_session *session, const u8 *packet,
 			   size_t bytes);
 long bl8000_nv_md_ioctl(struct bl_nv_session **session, unsigned int cmd,
-			unsigned long arg);
+			unsigned long arg, struct bl_nv_failure *index_error);
 int bl8000_nv_md_release(struct bl_nv_session *session);
 
 /* Separate kernel-only Wi-Fi consumer. No user ioctl for this record. */

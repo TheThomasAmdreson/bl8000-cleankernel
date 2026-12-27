@@ -32,7 +32,9 @@ typedef uint64_t u64;
 #define max(a,b) ((a) > (b) ? (a) : (b))
 static struct { const char *dpmaif; } report;
 struct _md_regin_info { u32 region_offset, region_size; };
-static struct { u64 start, end; } mock = { 0x40000000, 0x13fffffffULL }, *emi = &mock;
+static struct { u64 start, end; u32 ap_ack; } mock = {
+	0x40000000, 0x13fffffffULL, 3
+}, *emi = &mock;
 
 static const void *memchr_inv(const void *p, int val, size_t n)
 {
@@ -75,6 +77,7 @@ static void reference(void)
 	memset(active, 0, sizeof(active));
 	memset(mpu_rules, 0, sizeof(mpu_rules));
 	memset(&md_emi, 0, sizeof(md_emi));
+	emi->ap_ack = 3;
 	mpu_invalid = false;
 	mpu_count = 10;
 	lk.bank.base = b;
@@ -118,11 +121,46 @@ static void expect(const char *wanted)
 
 	assert((!ret) == !strcmp(wanted, "ok"));
 	assert(reason && !strcmp(wanted, reason));
+	if (!strcmp(wanted, "emi-swlock-shape"))
+		assert(ret == -EOPNOTSUPP);
+	assert((ccif_probe_result(ret, reason) == 0) ==
+	       (!strcmp(wanted, "ok") || !strcmp(wanted, "emi-swlock-shape")));
+}
+
+static void software_lock(void)
+{
+	/* OEM exposes the 24-bit payload even after a locked SET.
+	 * Require all checks of effective permissions before classifying it.
+	 */
+	reference();
+	for (unsigned int i = 0; i <= EMI_REGION_AP; i++)
+		active[i].apc[0] &= ~EMI_LOCK;
+	expect("emi-swlock-shape");
+	emi->ap_ack = 1;
+	expect("emi-lock-unseen");
+	emi->ap_ack = 3;
+	active[10].apc[0] ^= BIT(5);
+	expect("emi-md-d1");
+	active[10].apc[0] ^= BIT(5);
+	active[31].apc[0] ^= BIT(3);
+	expect("emi-ap-d1");
+	active[31].apc[0] ^= BIT(3);
+	active[12].apc[0] |= EMI_LOCK;
+	expect("emi-lock-mixed");
+	active[12].apc[0] &= ~EMI_LOCK;
+	active[31].apc[0] |= EMI_LOCK;
+	expect("emi-md-lock");
+	active[2].sa = active[2].ea = active[10].ea + 1;
+	expect("emi-owner");
 }
 
 int main(void)
 {
 	_Static_assert(sizeof(struct lk_mpu_rule) == 24, "LK record width");
+	assert(ccif_probe_result(-EOPNOTSUPP, "emi-off") == -EOPNOTSUPP);
+	assert(ccif_probe_result(-EOPNOTSUPP, NULL) == -EOPNOTSUPP);
+	assert(ccif_probe_result(0, "unread") == -ENODATA);
+	assert(ccif_probe_result(-EACCES, "emi-swlock-shape") == -EACCES);
 	reference(); expect("ok");
 	mpu_invalid = true;
 	assert(check_dpmaif() < 0);
@@ -136,13 +174,22 @@ int main(void)
 	assert(check_dpmaif() < 0);
 	reference(); mpu_rules[9].region.id = 25;
 	assert(check_dpmaif() < 0);
-	reference(); active[31].apc[0] &= ~EMI_LOCK; expect("emi-ap");
-	reference(); active[31].ea--; expect("emi-ap");
+	software_lock();
+	reference(); emi->ap_ack = 2; expect("emi-ap-ack");
+	reference(); memset(active, 0, sizeof(active)); expect("emi-read-empty");
+	reference(); memset(active, 0xff, sizeof(active)); expect("emi-read-invalid");
+	reference(); active[31].apc[0] &= ~EMI_LOCK; expect("emi-ap-lock");
+	reference(); active[31].ea--; expect("emi-ap-end");
+	reference(); active[31].sa++; expect("emi-ap-start");
+	reference(); active[31].apc[0] ^= BIT(10); expect("emi-ap-low");
+	reference(); active[31].apc[1] ^= BIT(10); expect("emi-ap-high");
+	reference(); active[31].apc[1] |= BIT(28); expect("emi-ap-format");
 	reference(); active[10].apc[0] &= ~EMI_LOCK; expect("emi-lock");
-	reference(); active[10].apc[0] ^= BIT(5); expect("emi-permission");
+	reference(); active[10].apc[0] ^= BIT(5); expect("emi-md-d1");
 	reference(); active[13].apc[1] ^= BIT(8); expect("emi-permission");
 	reference(); active[22].sa++; expect("emi-owner");
-	reference(); active[22].apc[0] |= 5U << 3; expect("emi-coverage");
+	reference(); active[22].apc[0] |= 5U << 3; expect("emi-md-d1");
+	reference(); active[22].sa = active[22].ea = 0; expect("emi-coverage");
 	reference(); active[15].sa = active[15].ea + 1; expect("emi-range");
 	/* A lower rule can never authorize an alias over padding or DPM. */
 	reference(); active[2].sa = active[2].ea = active[10].ea + 1;

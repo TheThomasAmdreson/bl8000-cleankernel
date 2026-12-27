@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Standalone bench fixture. No boot action, hardware or PMIC endpoint. */
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int spinlock_t;
+#define __iomem
+#define BIT(n) (1U << (n))
+#define GENMASK(h,l) ((UINT32_MAX >> (31 - (h))) & (UINT32_MAX << (l)))
+#define BL_GPU_MAX_OPPS 38U
+#define MFG_ALL 63U
+#define POWER_TRIP BIT(19)
+#define READ_ONCE(v) (v)
+#define IS_ERR(p) (!(p))
+#define PTR_ERR(p) (-EBUSY)
+struct notifier_block { int (*notifier_call)(struct notifier_block *, unsigned long, void *); };
+struct regulator { int on, live, selector, actual, vote, refs; };
+struct regmap { int dummy; };
+/* TYPES */
+
+static struct regmap map;
+static struct regulator vg, vs;
+static struct bl_gpu_hw hw;
+static struct bl_gpu_policy policy;
+static unsigned int domains, changes, enables, disables, trips, lost_at;
+static bool revoked, no_sram, warm;
+#define readl(x) (trips)
+
+static bool bl_domains(struct bl_gpu_hw *p, unsigned int requested)
+{
+	return domains == requested;
+}
+static int bl_gpu_check_raise(unsigned int next) { return revoked ? -ESHUTDOWN : 0; }
+static int bl_gpu_restore_permit(void) { return revoked ? -ESHUTDOWN : 0; }
+static int bl_rail_error(struct notifier_block *b, unsigned long event, void *data) { return 0; }
+static void usleep_range(unsigned int a, unsigned int b) { assert(a && a < b); }
+static struct regulator *regulator_get_exclusive(struct device *d, const char *name)
+{
+	struct regulator *r = !strcmp(name, "_vgpu") ? &vg : &vs;
+
+	if (no_sram && r == &vs)
+		return NULL;
+	assert(!r->refs);
+	r->refs++;
+	return r;
+}
+static void regulator_put(struct regulator *r) { assert(r->refs == 1); r->refs--; }
+static struct regmap *regulator_get_regmap(struct regulator *r) { return &map; }
+static int regulator_get_hardware_vsel_register(struct regulator *r,
+						unsigned int *reg, unsigned int *mask)
+{
+	*reg = r == &vg ? 0x17b2 : 0x1b4a;
+	*mask = 127;
+	return 0;
+}
+static int regmap_read(struct regmap *m, unsigned int reg, unsigned int *v)
+{
+	switch (reg) {
+	case 0x17b2: *v = (vg.selector - 400000) / 6250; break;
+	case 0x1b4a: *v = (vs.selector - 500000) / 6250; break;
+	case 0x17a8: *v = vg.live; break;
+	case 0x1f32: *v = vs.live; break;
+	default: assert(0);
+	}
+	return 0;
+}
+static int regulator_list_voltage(struct regulator *r, unsigned int code)
+{
+	return (r == &vg ? 400000 : 500000) + code * 6250;
+}
+static int regulator_is_enabled(struct regulator *r) { return r->on; }
+static int regulator_get_voltage(struct regulator *r) { return r->actual; }
+static int regulator_register_notifier(struct regulator *r, struct notifier_block *b) { return 0; }
+static void regulator_unregister_notifier(struct regulator *r, struct notifier_block *b) {}
+static int regulator_enable(struct regulator *r)
+{
+	assert(!warm && !r->on && r == (enables ? &vs : &vg));
+	enables++;
+	r->live = r->on = 1;
+	return 0;
+}
+static int regulator_disable(struct regulator *r)
+{
+	assert(!warm && r->on && r == (disables ? &vg : &vs));
+	disables++;
+	r->live = r->on = 0;
+	return 0;
+}
+static int write_voltage(struct regulator *r, int uv)
+{
+	assert(r->refs == 1);
+	if (warm) {
+		assert(r == &vg && vs.actual == 750000 && vs.on && vg.on);
+		assert(uv <= 750000 && vs.actual - uv <= 200000);
+		assert(abs(uv - r->actual) <= 6250);
+		assert(!revoked && !trips);
+	}
+	r->actual = r->selector = uv;
+	changes++;
+	if (changes == lost_at)
+		return -EIO;
+	r->vote = uv;
+	return 0;
+}
+static int regulator_set_voltage(struct regulator *r, int a, int b)
+{
+	assert(a == b);
+	return r->vote == a ? 0 : write_voltage(r, a);
+}
+static int regulator_sync_voltage(struct regulator *r) { return write_voltage(r, r->vote); }
+
+/* SUPPLIES */
+
+static void setup(const struct bl_gpu_opp *t, bool on)
+{
+	warm = on;
+	vg = vs = (struct regulator){ on, on, 750000, 750000, 0, 0 };
+	policy = (struct bl_gpu_policy){ .opp = t };
+	hw = (struct bl_gpu_hw){ 0 };
+	domains = changes = enables = disables = trips = lost_at = 0;
+	revoked = no_sram = false;
+}
+
+static void back(void)
+{
+	assert(!bl_rails_stop(&hw));
+	assert(!vg.refs && !vs.refs && !hw.core && !hw.sram && !hw.paired);
+	assert(vg.on == warm && vs.on == warm && vg.actual == 750000 && vs.actual == 750000);
+	if (warm)
+		assert(!enables && !disables);
+}
+
+int main(void)
+{
+	const struct bl_gpu_opp *tables[] = { bl_table_1, bl_table_2, bl_table_3 };
+
+	for (unsigned int i = 0; i < 3; i++) {
+		setup(tables[i], false);
+		assert(!bl_rails_start(&hw, &policy));
+		assert(enables == 2 && !hw.paired);
+		back();
+		assert(disables == 2);
+		setup(tables[i], true);
+		assert(!bl_rails_start(&hw, &policy));
+		assert(hw.paired && hw.pair_start == 5 && policy.rail_top == 5);
+		assert(vg.actual == (int)tables[i][BL_GPU_FLOOR_IDX].core_uv);
+		domains = MFG_ALL;
+		assert(bl_pair_move(&hw, 4, PAIR_DVFS) == -ERANGE);
+		assert(!bl_pair_move(&hw, 19, PAIR_DVFS));
+		assert(bl_rails_stop(&hw) == -EBUSY && vg.refs && vs.refs);
+		domains = 0;
+		revoked = true;
+		assert(bl_rails_stop(&hw) == -ESHUTDOWN && vg.refs && vs.refs);
+		revoked = false;
+		back();
+		assert(!strcmp(hw.rail_return, "restored"));
+	}
+	for (unsigned int n = 1; n <= 32; n++) {
+		setup(bl_table_1, true);
+		lost_at = n;
+		assert(bl_rails_start(&hw, &policy) == -EIO);
+		back();
+		setup(bl_table_1, true);
+		assert(!bl_rails_start(&hw, &policy));
+		lost_at = changes + n;
+		assert(bl_rails_stop(&hw) == -EIO);
+		back();
+	}
+	setup(bl_table_1, true); vs.on = 0;
+	assert(bl_rails_start(&hw, &policy) == -EBUSY && !changes);
+	vs.on = 1; back();
+	setup(bl_table_1, true); vg.live = 0;
+	assert(bl_rails_start(&hw, &policy) == -EIO && !changes);
+	vg.live = 1; back();
+	setup(bl_table_1, true); vg.selector = 743750;
+	assert(bl_rails_start(&hw, &policy) == -ESTALE && !changes);
+	vg.selector = 750000; back();
+	setup(bl_table_1, true); no_sram = true;
+	assert(bl_rails_start(&hw, &policy) == -EBUSY && !changes);
+	back();
+	setup(bl_table_1, true); trips = POWER_TRIP;
+	assert(bl_rails_start(&hw, &policy) == -EIO && !changes);
+	trips = 0; back();
+	setup(bl_table_1, true);
+	assert(!bl_rails_start(&hw, &policy));
+	vg.actual = vg.selector = 700000;
+	assert(bl_rails_stop(&hw) == -ESTALE && vg.actual == 700000);
+	assert(vg.refs && vs.refs && !enables && !disables);
+	puts("GPU regulator policy fixture passed. No physical device used.");
+	return 0;
+}

@@ -328,8 +328,9 @@ tools/usb/bl8000/alpine/audio/card.c	microphone.rst	закрытая сесси�
 tools/usb/bl8000/alpine/audio/clip.c	microphone.rst	локальный WAV в приватном tmpfs
 tools/usb/bl8000/alpine/audio/pcm.c	microphone.rst	клиент Linux ALSA UAPI для PCM по идентификатору
 tools/usb/bl8000/alpine/devices.c	release-0.4.2.rst	снимок sysfs контроллеров UFS и сенсора
-tools/usb/bl8000/alpine/display.c	release-0.6.rst	экран Alpine, блокировки рисунка, измерение и выбор параметров развёртки
-tools/usb/bl8000/alpine/gpu-info.c	gpu-client.rst	Клиент Alpine · 0x007be114 kbase_ioctl · штатный монитор JM без отправки заданий
+tools/usb/bl8000/alpine/display.c	backlight.rst	начальный и ручной уровни яркости, экран Alpine, измерение и выбор параметров развёртки
+tools/usb/bl8000/alpine/gpu-frame.c	gpu-frame.rst	Клиент Alpine · фиксированная фрагментная заливка Valhall v9, сверка памяти и предпросмотр
+tools/usb/bl8000/alpine/gpu-info.c	gpu-client.rst	Клиент Alpine · 0x007be114 kbase_ioctl · штатный монитор JM и проверка профиля для отдельной пробы кадра
 tools/usb/bl8000/alpine/gpu.c	gpu.rst	Команды Alpine для управления сеансом GPU и чтения ограничений
 tools/usb/bl8000/alpine/keys.c	release-0.4.rst	обработка событий evdev, короткого нажатия и удержания Power
 tools/usb/bl8000/alpine/kms.c	kms.rst	новая проверка интерфейса DRM через UAPI 4.19
@@ -350,9 +351,9 @@ tools/usb/bl8000/alpine/mobile/resolver.c	mobile-data.rst	Временное в�
 tools/usb/bl8000/alpine/mobile/session.c	radio.rst	Локальная служба CMUX и протокол управления радиомодемом
 tools/usb/bl8000/alpine/monitor.c	release-0.6.rst	единая заявка PM QoS при подтверждённой развёртке, журнал питания, частоты и сенсора
 tools/usb/bl8000/alpine/peripherals.c	release-0.5.1.rst	команды для батареи, зарядки, MT6360, сенсора, evdev и SCP
-tools/usb/bl8000/alpine/phone.c	release-0.6.rst	локальные команды Alpine и выбор одноразовой пробы
+tools/usb/bl8000/alpine/phone.c	release-0.13.2.rst	локальные команды Alpine, отметки запуска USB и выбор одноразовой пробы
 tools/usb/bl8000/alpine/sleep.c	sleep-07.rst	политика Alpine, учёт пробуждений и защиты от повторного входа
-tools/usb/bl8000/alpine/supervise.c	release-0.4.rst	управление Alpine, службами USB, питанием и экраном
+tools/usb/bl8000/alpine/supervise.c	release-0.13.2.rst	управление Alpine, служба USB, обмен открытым ключом по ACM, питание и экран
 tools/usb/bl8000/alpine/test_press.c	release-0.4.rst	программные проверки Power, границы 3 с, переподключения и потери событий
 tools/usb/bl8000/alpine/trial.c	release-0.6.rst	одноразовая проверка кабеля и регистрация признаков питания, развёртки, OTG и HID в RAM
 tools/usb/bl8000/alpine/wireless.c	wifi-wmt.rst	команды локальной службы Alpine по управлению станцией

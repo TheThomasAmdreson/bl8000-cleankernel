@@ -300,6 +300,7 @@ def populate(nodes, phone, usb, key, apks, assets, touch, vendor_img=None, facto
     if factory_image is not None:
         add(gpu_material.PATH, gpu_material.payload(factory_image), 0o600)
     add("sbin/phone-collect", read(assets / "phone-collect", 65536))
+    add("sbin/phone-check", read(assets / "phone-check", 65536))
     add("etc/mdev.conf", read(assets / "mdev.conf", 65536), 0o644)
     for script in ("usb.sh", "ssh.sh"):
         add("lib/bl8000/" + script, read(assets / script, 65536))

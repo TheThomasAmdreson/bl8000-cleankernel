@@ -307,6 +307,28 @@ static void reset_link(enum bl8000_panel_id panel, u32 vfp)
 	assert(!check_stream(&lcd));
 }
 
+static void test_boot_level(void)
+{
+	reset_link(1, 40);
+	duty = bd.props.brightness = 255;
+	assert(!display_boot_level() && duty == 50 && bd.props.brightness == 50);
+	assert(!starts && pwm_writes == 1);
+	assert(!display_boot_level() && duty == 50 && pwm_writes == 1);
+	assert(!set_level(193) && duty == 193);
+	assert(!screen("off") && !duty);
+	assert(!display_boot_level() && !duty && bd.props.brightness == 193);
+	assert(!screen("on") && duty == 193);
+	assert(!set_level(255) && duty == 255);
+	assert(!set_level(0) && !duty);
+	assert(!display_boot_level() && !duty);
+	reset_link(2, 889);
+	bd.props.brightness = 100;
+	assert(display_boot_level() == -ESTALE && duty == 122 && !pwm_writes);
+	bd.props.brightness = 122;
+	fail_step = 1;
+	assert(display_boot_level() == -EIO && duty == 122 && !starts);
+}
+
 static void test_toggle(void)
 {
 	for (int panel = 1; panel <= 2; panel++) {
@@ -340,7 +362,7 @@ static void test_toggle(void)
 		}
 	}
 	assert(!attr_write("brightness", "0") && !duty);
-	assert(!screen("toggle") && duty == 96 && starts == 2);
+	assert(!screen("toggle") && duty == 50 && starts == 2);
 	assert(screen("other") == -EINVAL);
 }
 
@@ -478,6 +500,7 @@ int main(void)
 {
 	test_table(BL8000_PANEL_LS, "LS", 306, 1009);
 	test_table(BL8000_PANEL_DJ, "DJ", 493, 1206);
+	test_boot_level();
 	test_toggle();
 	test_lk_video();
 	test_failures();

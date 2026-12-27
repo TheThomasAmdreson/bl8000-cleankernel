@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory() as tmp:
         'sys/class/backlight/bl8000/actual_brightness': '96',
         'sys/class/backlight/bl8000/bl_power': '0',
         'sys/devices/system/cpu/cpuidle/current_governor_ro': 'mtk_menu',
-        'sys/kernel/bl8000_display/idle': 'eligible=1 sample=ok hz=120 sodi=different infra=different golden=lk60 irq=67,3,3 rdma_uf=0 rdma_abnormal=0',
+        'sys/kernel/bl8000_display/idle': 'eligible=1 sample=ok hz=120 sodi=different infra=different golden=lk60 irq=67,3,3 rdma_uf=0 rdma_abnormal=0 infra_dcm_boot=reference',
         'sys/kernel/bl8000_display/refresh': 'available=1 hz=120 changes=0 dsi_uf=0 dsi_relay=1',
         'sys/kernel/bl8000_touch/state': 'running=1 frames=831 rejected=2 epoch=5',
         'sys/kernel/bl8000_display/stream': 'check=040 status=live low=7cf,111 added=0,0',
@@ -72,6 +72,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(rows) == 112, len(rows)
     assert all(int(b['t_ms']) >= int(a['t_ms']) for a, b in zip(rows, rows[1:]))
     assert rows[0]['t_ms'] == '2000'
+    assert rows[0]['infra_dcm_boot'] == 'reference'
+    assert rows[0]['infra'] == 'different' and 'infra_cause' not in rows[0]
     assert rows[-1]['phase'] == 'cabled'
     assert all(r['irq_usb'] == '350' and r['rx'] == '5000000000' for r in rows if r['role'] == 'device')
     assert all(r['irq_usb'] == '-1' for r in rows if r['role'] == 'none')

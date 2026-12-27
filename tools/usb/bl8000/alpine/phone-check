@@ -1,0 +1,318 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# BL8000 / Alpine. One explicit operation, one versioned RAM evidence set.
+set -eu
+umask 077
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin LC_ALL=C
+unset ENV BASH_ENV CDPATH LD_PRELOAD LD_LIBRARY_PATH TAR_OPTIONS GZIP
+fail() { printf '%s\n' "phone-check: $*" >&2; exit 1; }
+usage() { echo 'Usage: phone-check [snapshot|gpu|gpu-frame|wifi|dma|nvdata|ccif|meter|pack]'; }
+[ "$#" -le 1 ] || { usage; exit 2; }
+mode=${1:-snapshot}
+case "$mode" in
+    snapshot|gpu|gpu-frame|wifi|dma|nvdata|ccif|meter|pack) ;;
+    -h|--help|help) usage; exit 0 ;;
+    *) usage; exit 2 ;;
+esac
+[ "$(id -u)" = 0 ] || fail 'Use the trusted local root console.'
+[ "$(uname -m)" = aarch64 ] || fail 'Expected AArch64.'
+kernel=$(uname -r)
+case "$kernel" in
+    4.19.191-bl8000-0.13|4.19.191-bl8000-0.13.[123]) ;;
+    *) fail 'Use a normal BL8000 0.13, 0.13.1, 0.13.2 or 0.13.3 build.' ;;
+esac
+if [ "$mode" = gpu-frame ] && [ "$kernel" != 4.19.191-bl8000-0.13.3 ]; then
+    fail 'The visible Mali test needs the ordinary 0.13.3 kernel and phone utility.'
+fi
+if [ "$mode" = ccif ] && [ "$kernel" = 4.19.191-bl8000-0.13 ]; then
+    fail 'The bounded CCIF probe requires the ordinary 0.13.1, 0.13.2 or 0.13.3 build.'
+fi
+[ -x /sbin/phone ] && [ -x /sbin/phone-collect ] && [ -d /run/bl8000 ] ||
+    fail 'Missing native Alpine tools.'
+[ ! -L /run ] && [ "$(stat -c '%u:%a' /run)" = 0:755 ] &&
+    awk '$2=="/run" { n++; ram=($3=="tmpfs") } END { exit !(n==1 && ram) }' /proc/mounts ||
+    fail '/run must be a trusted tmpfs.'
+root=/run/bl8000-check
+if [ ! -d "$root" ]; then mkdir -m 700 "$root" || fail 'Cannot create the RAM workspace.'; fi
+[ ! -L "$root" ] && [ "$(stat -c '%u:%a' "$root")" = 0:700 ] ||
+    fail 'Unexpected check directory.'
+# Held by the parent only. Do not leave a file descriptor in a service.
+exec 9>"$root/lock"
+flock -n 9 || fail 'Another check is running.'
+
+publish() {
+    # Only root-created run directories are included, never /run as a whole.
+    [ -d "$root" ] || return 1
+    tmp=$(mktemp /run/bl8000-diag.XXXXXX) || return 1
+    archive=$tmp.tar.gz
+    [ ! -e "$archive" ] && [ ! -L "$archive" ] || return 1
+    (cd "$root" && set -- run.?????? && [ -d "$1" ] &&
+        tar -czf "$tmp" "$@" 9>&-) || return 1
+    chgrp 2200 "$tmp" && chmod 0640 "$tmp" && mv "$tmp" "$archive" || return 1
+    sha256sum "$archive" || return 1
+    printf 'SFTP: get %s %s\n' "$archive" "${archive##*/}"
+}
+if [ "$mode" = pack ]; then
+    set -- "$root"/run.??????
+    [ -d "$1" ] || fail 'There are no previous runs in this boot.'
+    publish || fail 'No previous checks or cannot archive. Existing logs remain in RAM.'
+    exit 0
+fi
+
+dir=$(mktemp -d "$root/run.XXXXXX") || fail 'Cannot create the run directory.'
+log=$dir/steps.log
+owner=none
+interrupted=0
+phase=initial
+finished=0
+stamp() {
+    read -r uptime unused < /proc/uptime || uptime=unknown
+    printf '%s' "$uptime"
+}
+printf 'BL8000 diagnostics v1\nkernel=%s mode=%s uptime_s=%s\n' "$kernel" "$mode" "$(stamp)" >"$log"
+printf 'RAM directory %s\n' "$dir"
+
+# A single line with the selected first field, no duplicate keys. Match
+# literal tokens only. Never source text produced by phone or a log.
+matches() {
+    awk -v start="$2" -v want="$3" '
+        index($0,start)==1 {
+            rows++
+            for (i=1; i<=NF; i++) {
+                if (split($i,a,"=")!=2 || a[1] in seen) bad=1
+                seen[a[1]]=1
+                pair[$i]=1
+            }
+        }
+        END {
+            n=split(want,a," ")
+            for (i=1;i<=n;i++) if (!(a[i] in pair)) bad=1
+            exit !(rows==1 && !bad)
+        }' "$dir/$1.log"
+}
+
+# No generic command line is accepted. Every invocation is a literal below.
+probe() {
+    key=$1
+    shift
+    if [ "$finished" = 0 ]; then
+        [ "$interrupted" = 0 ] || return 1
+        phase=$key
+    fi
+    printf 'begin=%s uptime_s=%s\n' "$key" "$(stamp)" >>"$log" || return 1
+    status=0
+    /sbin/phone "$@" 9>&- </dev/null >"$dir/$key.log" 2>&1 || status=$?
+    case "$key/$status" in
+        gpu-start/0) owner=gpu ;;
+        wifi-start/0) owner=wifi ;;
+    esac
+    printf 'end=%s rc=%s uptime_s=%s\n' "$key" "$status" "$(stamp)" >>"$log" || return 1
+    printf '%s rc=%s\n' "$key" "$status"
+    if [ "$key" = gpu-start ] || [ "$key" = wifi-start ] || [ "$key" = md-dma ] ||
+       [ "$key" = md-nv ] || [ "$key" = ccif-run ] || [ "$key" = gpu-frame ]; then
+        cat "$dir/$key.log" || return 1
+    fi
+    [ "$status" = 0 ]
+}
+
+collect() {
+    name=$1
+    shift
+    phase=$name
+    [ "$interrupted" = 0 ] || return 1
+    msg=$(/sbin/phone-collect "$@" 9>&- </dev/null 2>&1) || return 1
+    src=$(printf '%s\n' "$msg" | awk '$1=="RAM" && $2=="report" { n++; p=$3 } END { if (n==1) print p }')
+    case "$src" in /run/bl8000-report.??????) ;; *) return 1 ;; esac
+    [ -f "$src" ] && [ ! -L "$src" ] && [ "$(stat -c '%u:%g:%a' "$src")" = 0:2200:640 ] || return 1
+    cp "$src" "$dir/$name.txt" || return 1
+    awk -v ver="$kernel" '
+        NR==1 && $0=="BL8000 snapshot v1" {head=1}
+        NR==2 && $0=="kernel=" ver {kernel=1}
+        END {exit !(head && kernel && $0 ~ /^end missing_sections=[0-9]+$/)}' "$dir/$name.txt" ||
+        return 1
+    printf 'snapshot=%s uptime_s=%s\n' "$name" "$(stamp)" >>"$log"
+}
+
+# Stop must remain possible even if the evidence volume just filled.
+stop_owned() {
+    op_rc=0
+    op_result=$(/sbin/phone "$owner" stop 9>&- </dev/null 2>&1) || op_rc=$?
+    printf '%s\n' "$op_result" >"$dir/$owner-stop.log" || return 1
+    printf 'end=%s-stop rc=%s uptime_s=%s\n' "$owner" "$op_rc" "$(stamp)" >>"$log" || return 1
+    [ "$op_rc" = 0 ]
+}
+
+release_own() {
+    case "$owner" in
+        gpu)
+            stop_owned || return 1
+            probe gpu-final gpu status || return 1
+            matches gpu-final state= 'state=off clients=0 cleanup_error=0' || return 1 ;;
+        wifi)
+            stop_owned || return 1
+            probe wifi-final wifi status || return 1
+            matches wifi-final state= 'state=off grant=0 power=0 cleanup=0' || return 1 ;;
+    esac
+    owner=none
+}
+
+finish() {
+    code=$?
+    trap - 0
+    trap '' HUP INT TERM
+    set +e
+    finished=1
+    clean=0
+    release_own || clean=1
+    if [ "$clean" != 0 ]; then
+        echo "STOP. Unconfirmed $owner shutdown. Do not start another check." >&2
+        code=1
+    fi
+    [ "$interrupted" = 0 ] || code=$interrupted
+    case "$mode" in
+        gpu|gpu-frame)
+            probe gpu-after gpu status || code=1
+            probe rails-after power || code=1
+            if [ "$mode" = gpu-frame ]; then
+                probe frame-after display || code=1
+            fi ;;
+        wifi) probe wifi-after wifi status || code=1 ;;
+        nvdata|dma|ccif)
+            probe md-after modem status || code=1
+            if [ "$mode" = ccif ] && [ -f "$dir/ccif-run.log" ]; then
+                if ! matches md-after lk= 'ready=0 prepared=0 fs=0 grant=0 power=0 power_error=0 cleanup=0 ccif_probe=0 ccif_only=0'; then
+                    echo 'STOP. MD1 release not confirmed. Keep the status line.' >&2
+                    clean=1
+                    code=1
+                elif [ "$code" = 0 ] && ! matches md-after lk= 'stage=stopped failed_at=none error=0'; then
+                    echo 'STOP. MD1 status changed after the probe. Keep both readings.' >&2
+                    code=1
+                fi
+            fi ;;
+    esac
+    if [ "$mode" != snapshot ]; then
+        probe heat-after heat || code=1
+    fi
+    # The baseline precedes the attempt. Record the boot-wide counters
+    # after it as well, without exporting kernel messages or re-reading UFS.
+    case "$mode" in
+        wifi|nvdata|ccif)
+            dmesg 2>/dev/null | awk '
+                /BL8000 LU2: ready after reset attention/ { tur++ }
+                /BL8000 LU2: LK GPT layout verified without MBR/ { mbr++ }
+                /BL8000 LU2: both GPT copies and slot A verified without DiskGUID/ { guid++ }
+                /BL8000 LU2: displaced backup GPT array verified/ { sgpt++ }
+                END { if (NR) printf "ufs_after=1 lu2_ready_after_reset=%u lu2_lk_gpt=%u lu2_no_disk_guid=%u lu2_sgpt=%u\n", tur,mbr,guid,sgpt }' >>"$log" || code=1 ;;
+    esac
+    printf 'last=%s result=%s cleanup_failed=%s signal=%s uptime_s=%s\n' \
+        "$phase" "$code" "$clean" "$interrupted" "$(stamp)" >>"$log"
+    if [ "$code" != 0 ]; then echo "STOP. Check $phase and the logs before continuing." >&2; fi
+    (cd "$dir" || exit 1
+        set -- ./*.log
+        if [ -f baseline.txt ]; then set -- "$@" baseline.txt; fi
+        if [ -f meter.txt ]; then set -- "$@" meter.txt; fi
+        sha256sum "$@" >SHA256SUMS
+    ) || code=1
+    publish || { echo "Archive unavailable. Keep $dir in RAM." >&2; code=1; }
+    exit "$code"
+}
+trap finish 0
+trap 'interrupted=129' HUP
+trap 'interrupted=130' INT
+trap 'interrupted=143' TERM
+
+# Snapshot uses the trusted built-in passive collector, including
+# regulators, UFS controller state and boot counters. No raw dmesg.
+collect baseline || fail 'Cannot save the embedded collector output.'
+if [ "$mode" = snapshot ]; then exit 0; fi
+phase=preflight
+grep -qx 'end missing_sections=0' "$dir/baseline.txt" || fail 'Incomplete baseline. Keep the report.'
+grep -Eq '^log_rows=[1-9][0-9]* .* severe=0$' "$dir/baseline.txt" ||
+    fail 'Inspect the baseline before an active operation.'
+probe gpu-before gpu status
+matches gpu-before state= 'state=off clients=0 cleanup_error=0' || fail 'GPU is busy or not clean.'
+probe wifi-before wifi status
+matches wifi-before state= 'state=off grant=0 power=0 parked=0 cleanup=0' || fail 'Wi-Fi is busy or not clean.'
+probe md-before modem status
+matches md-before lk= 'ready=0 prepared=0 grant=0 fs=0 power=0 cleanup=0' || fail 'MD1 is busy or not clean.'
+probe power-before charger
+matches power-before state= 'thermal_regulation=0 timer_flag=0 vbus_overvoltage=0' &&
+    matches power-before device= 'device=sc8541 enabled=0' &&
+    ! grep -q '^state=fault ' "$dir/power-before.log" || fail 'Power protection state is not clear.'
+probe charge-before charge
+matches charge-before lab= 'lab=0 owner=none active=0 blocked=0 busy=0 off_unknown=0 wdt_inhibit=0 sourcing=0 cleanup=0 error=0' ||
+    fail 'Charging session active or protection unavailable.'
+probe gpu-limits gpu limits
+matches gpu-limits thermal_valid= 'thermal_valid=1 inhibit=0 error=0' || fail 'Thermal state unavailable.'
+case "$mode" in
+    gpu|gpu-frame)
+        if [ "$mode" = gpu-frame ]; then
+            probe frame-before display
+            grep -Eq '^bl_power +0$' "$dir/frame-before.log" &&
+                grep -Eq '^actual +[1-9][0-9]*$' "$dir/frame-before.log" ||
+                fail 'Screen is off. No GPU started. Use phone screen on before this test.'
+            grep -Eq '^display +stage=active result=0 link=0 .* kms_front=0 .* kms_error=0 preview=0 ' "$dir/frame-before.log" &&
+                grep -Eq '^planes +stage=(linux|single) err=0 status=live .* slots=[14] .* motion=1 route=9 rdma=1 dim=1080,2460 ' "$dir/frame-before.log" ||
+                fail 'No confirmed console handoff, or another display owner. Keep frame-before.log.'
+            echo 'Watch the main screen for G68 and color bars. Do not change display modes.'
+        fi
+        probe gpu-start gpu start
+        matches gpu-start state= 'state=armed mode=min clients=0 error=0 cleanup_error=0 power_step=ready' ||
+            fail 'GPU did not arm. Skipping JM.'
+        probe gpu-info gpu info
+        matches gpu-info jm= 'jm=ok abi=11.38 submit=disabled rendering=untested' ||
+            fail 'GPU identity check failed.'
+        if [ "$mode" = gpu-frame ]; then
+            probe gpu-frame gpu frame
+            matches gpu-frame gpu_frame= 'gpu_frame=ok stage=verified renderer=jm-fragment result=0 event=1 pending=0 pixels=1 guards=1 shown=1 released=1 cleanup=0' ||
+                fail 'No complete GPU frame and preview result. Keep gpu-frame.log.'
+        fi
+        probe gpu-running gpu status
+        matches gpu-running state= 'state=armed clients=0 mode=min error=0 cleanup_error=0' ||
+            fail 'GPU did not return to idle after JM.' ;;
+    wifi)
+        probe wifi-start wifi start-nvdata
+        matches wifi-start state= 'state=on grant=1 power=1 driver_error=0 error=0 cleanup=0' ||
+            fail 'No confirmed WMT session.'
+        probe wifi-running wifi status
+        matches wifi-running state= 'state=on grant=1 power=1 driver_error=0 error=0 cleanup=0' ||
+            fail 'Wi-Fi changed during the check.' ;;
+    ccif)
+        # The foreground owner checks the index once, serves CCCI FS
+        # and stops before reporting. The kernel also bounds the probe.
+        matches md-before lk= 'lk=verified lk_error=0 lk_dpmaif=guarded ccif_probe=0 ccif_only=0 power_error=0' ||
+            fail 'No idle, verified CCIF probe endpoint.'
+        echo 'One MD1 handshake. No IP, AT session or persistent modem service.'
+        probe ccif-run modem check-ccif
+        matches ccif-run ccif_test= 'ccif_test=ok step=ready hs2=1 result=0 stop=0 released=1' &&
+            matches ccif-run lk= 'stage=stopped ready=0 prepared=0 fs=0 grant=0 power=0 power_error=0 failed_at=none error=0 cleanup=0 ccif_probe=0 ccif_only=0' ||
+            fail 'CCIF handshake or release not confirmed.' ;;
+    dma|nvdata)
+        matches md-before lk= 'lk=verified lk_error=0' || fail 'MD1 handoff was not verified.'
+        if [ "$mode" = dma ]; then
+            if ! probe md-dma modem check-dma; then
+                if matches md-dma lk= 'lk=verified lk_error=0 lk_dpmaif=guarded dma_check=emi-swlock-shape dma_error=-95 grant=0 power=0 cleanup=0'; then
+                    fail 'IP DMA denied. Readable rights match but locks are unconfirmed. Keep this log.'
+                fi
+                fail 'DMA check failed. Do not proceed to CCIF.'
+            fi
+            matches md-dma lk= 'lk_dpmaif=guarded dma_check=ok dma_error=0 grant=0 power=0' ||
+                fail 'DMA protection not confirmed.'
+        else
+            probe md-nv modem check-nvdata
+            matches md-nv nv_indexed= 'nv_fetched=0 scan=0 stop=0' &&
+                grep -Eq '^nv_indexed=[1-9][0-9]* ' "$dir/md-nv.log" ||
+                fail 'Index not confirmed.'
+            matches md-nv lk= 'grant=0 power=0 prepared=0 cleanup=0' ||
+                fail 'MD1 cleanup not confirmed.'
+        fi ;;
+    meter)
+        matches charge-before lab= 'online=1 attach=1 detected=1 sourcing=0' || fail 'No stable input.'
+        collect meter --meter || fail 'Cannot save meter snapshot.'
+        awk '/^--- / { a=($0=="--- phone usb-meter ---"); next }
+             a && /^stage=/ { print }
+             a && /^result=/ { print }' "$dir/meter.txt" >"$dir/meter.log"
+        matches meter stage= 'stage=ok error=0 blocked=0 online=1' &&
+            grep -qx 'result=ok' "$dir/meter.log" || fail 'No valid reading. Do not repeat.' ;;
+esac
+exit 0

@@ -92,6 +92,29 @@ static int set_level(int level)
 	return ret < 0 ? ret : ret == level ? 0 : -EIO;
 }
 
+/* PID 1 calls this once, before there can be a key, preview or shell
+ * owner. Never wake a blank panel or change a disputed LK handoff.
+ * The regular brightness command remains free to use 0..255.
+ */
+int display_boot_level(void)
+{
+	char value[16];
+	int actual, ret;
+
+	ret = get_power();
+	if (ret != FB_BLANK_UNBLANK)
+		return ret < 0 ? ret : 0;
+	actual = get_level();
+	if (actual <= 0)
+		return actual;
+	ret = attr_read(BL "brightness", value, sizeof(value));
+	if (ret)
+		return ret;
+	if (parse_level(value) != actual)
+		return -ESTALE;
+	return actual == BL_INITIAL_LEVEL ? 0 : set_level(BL_INITIAL_LEVEL);
+}
+
 static void field(const char *label, const char *path)
 {
 	char value[1024];
@@ -262,7 +285,7 @@ static int screen(const char *action)
 	    (on && power == FB_BLANK_UNBLANK && actual != target) ||
 	    (!on && power == FB_BLANK_POWERDOWN && actual)) {
 		if (on && !target)
-			target = 96;
+			target = BL_INITIAL_LEVEL;
 		snprintf(text, sizeof(text), "%u", (unsigned int)target);
 		ret = attr_write(BL "brightness", text);
 		if (ret)

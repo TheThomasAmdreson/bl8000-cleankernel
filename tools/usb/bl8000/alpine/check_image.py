@@ -144,8 +144,22 @@ def check_touch_node(nodes, experimental):
     pack.check_touch(node.data)
 
 
+def verify_enrollment(nodes, expected_key=None):
+    """None inspects an existing image. Empty bytes require manual enrollment."""
+    auth = nodes.get("etc/bl8000/authorized_keys")
+    if auth is not None:
+        pack.require(auth.mode == 0o100644 and auth.uid == auth.gid == 0,
+                     "wrong permissions on lab public key")
+        pack.require(pack.public_key(auth.data) == auth.data, "bad lab key")
+    if expected_key is not None:
+        expected = pack.public_key(expected_key) if expected_key else b""
+        pack.require((auth.data if auth else b"") == expected, "lab key does not match this build")
+    return "one public key" if auth else "enroll via ACM"
+
+
 def verify(image, mode, config=None, image_raw=None, phone=None, keep_overlay=False,
-           expected_iram=None, usb2_only=False, power_lab=False, vendor_img=None, factory_image=None):
+           expected_iram=None, usb2_only=False, power_lab=False, vendor_img=None, factory_image=None,
+           expected_key=None):
     pack.require(not (expected_iram is not None and power_lab), "ambiguous lab profile")
     header, kernel, ramdisk, dtb = pack.split_boot(image)
     check_cmdline(header, keep_overlay, usb2_only)
@@ -178,11 +192,11 @@ def verify(image, mode, config=None, image_raw=None, phone=None, keep_overlay=Fa
     pack.check_phone(nodes["sbin/phone"].data)
     if phone is not None:
         pack.require(nodes["sbin/phone"].data == phone, "phone binary mismatch")
-    for path in ("init", "sbin/phone-collect", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "etc/mdev.conf",
+    for path in ("init", "sbin/phone-collect", "sbin/phone-check", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "etc/mdev.conf",
                  "etc/ssh/sshd_config"):
         target = pack.ASSETS / Path(path).name
         pack.require(nodes[path].data == target.read_bytes(), f"wrong content: {path}")
-    for path in ("init", "sbin/phone-collect", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "sbin/phone",
+    for path in ("init", "sbin/phone-collect", "sbin/phone-check", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "sbin/phone",
                  "usr/bin/ssh-keygen", "usr/sbin/sshd", "usr/lib/ssh/sshd-auth",
                  "usr/lib/ssh/sshd-session"):
         n = nodes[path]
@@ -193,10 +207,7 @@ def verify(image, mode, config=None, image_raw=None, phone=None, keep_overlay=Fa
         if stat.S_ISREG(node.mode) and path not in ("usr/sbin/sshd", "usr/bin/ssh-keygen",
                                                     "usr/lib/ssh/sshd-auth", "usr/lib/ssh/sshd-session"):
             pack.require(b"-----BEGIN OPENSSH PRIVATE KEY-----" not in node.data, path)
-    auth = nodes.get("etc/bl8000/authorized_keys")
-    if auth:
-        pack.require(pack.public_key(auth.data) == auth.data, "bad lab key")
-    return "one public key" if auth else "enroll via ACM"
+    return verify_enrollment(nodes, expected_key)
 
 
 def main():
@@ -209,6 +220,9 @@ def main():
     parser.add_argument("--config", type=Path)
     parser.add_argument("--raw", type=Path)
     parser.add_argument("--phone", type=Path)
+    pairing = parser.add_mutually_exclusive_group()
+    pairing.add_argument("--authorized-key", type=Path)
+    pairing.add_argument("--no-authorized-key", action="store_true")
     parser.add_argument("--vendor-img", type=Path)
     parser.add_argument("--factory-image", type=Path)
     parser.add_argument("--iram-report", type=Path)
@@ -218,11 +232,14 @@ def main():
         pack.require(bool(a.iram_report) == bool(a.iram_firmware),
                      "supply both --iram-report and --iram-firmware")
         expected = ili_profile.profile(a.iram_report, a.iram_firmware) if a.iram_report else None
+        expected_key = pack.read(a.authorized_key, 8192) if a.authorized_key else (
+            b"" if a.no_authorized_key else None)
         data = pack.read(a.image, pack.SLOT_SIZE)
         result = verify(data, a.usb, a.config and a.config.read_bytes(),
                         a.raw and a.raw.read_bytes(), a.phone and a.phone.read_bytes(),
                         keep_overlay=a.keep_overlay, expected_iram=expected, usb2_only=a.usb2_only,
-                        power_lab=a.power_lab, vendor_img=a.vendor_img, factory_image=a.factory_image)
+                        power_lab=a.power_lab, vendor_img=a.vendor_img, factory_image=a.factory_image,
+                        expected_key=expected_key)
         print(f"OK {a.usb} ({result})  {hashlib.sha256(data).hexdigest()}  {a.image.name}")
     except (OSError, KeyError, ValueError, zlib.error, struct.error) as exc:
         parser.error(str(exc))

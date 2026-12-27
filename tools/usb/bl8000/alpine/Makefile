@@ -17,9 +17,11 @@ SOURCES += mobile/handset.c mobile/bl_voice.c
 MOBILE_HEADERS += mobile/handset.h mobile/bl_voice.h ../../../../include/uapi/linux/bl8000-speech.h
 SOURCES += audio/audio.c audio/card.c audio/pcm.c audio/clip.c
 AUDIO_HEADERS := audio/audio.h
-SOURCES += gpu.c gpu-info.c
+SOURCES += gpu.c gpu-info.c gpu-frame.c
 JM_UAPI := ../../../../drivers/gpu/mediatek/bl8000/jm/include/uapi/gpu/arm/midgard
-GPU_HEADERS := $(JM_UAPI)/mali_kbase_ioctl.h $(JM_UAPI)/jm/mali_kbase_jm_ioctl.h
+GPU_HEADERS := gpu-chart.h gpu-jm.h $(JM_UAPI)/mali_kbase_ioctl.h $(JM_UAPI)/jm/mali_kbase_jm_ioctl.h
+GPU_HEADERS += $(JM_UAPI)/mali_base_kernel.h $(JM_UAPI)/mali_base_mem_priv.h $(JM_UAPI)/jm/mali_base_jm_kernel.h
+GPU_HEADERS += $(JM_UAPI)/gpu/mali_kbase_gpu_id.h $(JM_UAPI)/gpu/mali_kbase_gpu_coherency.h
 SOURCES += wlan/station.c wlan/lease.c wlan/ipv4.c
 WLAN_HEADERS := wlan/wlan.h
 DRM_HEADERS := $(addprefix ../../../../include/uapi/drm/,drm.h drm_mode.h drm_fourcc.h)
@@ -36,6 +38,7 @@ check: $(OUT)/press-test
 	"$(OUT)/press-test"
 	sh -n init
 	sh -n phone-collect
+	sh -n phone-check
 	python3 -B tests/test_collect.py
 	sh -n usb.sh
 	sh -n ssh.sh
@@ -43,9 +46,13 @@ check: $(OUT)/press-test
 	bash -n build-release.sh
 	python3 -B check_image.py --help >/dev/null
 	python3 -B tests/test_host.py
+	python3 -B tests/test_arch_phone.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_acm_host.py
+	HOSTCC="$(HOSTCC)" python3 -B tests/test_gpu_chart.py
 	python3 -B tests/test_report.py
 	python3 -B tests/test_idle_report.py
 	python3 -B tests/test_bench_report.py
+	python3 -B tests/test_check_report.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_keypad.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_init.py
 	HOSTCC="$(HOSTCC)" python3 -B tests/test_usb_diag.py

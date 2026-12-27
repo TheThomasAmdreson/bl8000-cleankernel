@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Краткая сводка BL8000 0.4.2–0.13 по сохранённому выводу phone history."""
+"""Краткая сводка BL8000 0.4.2–0.13.3 по сохранённому выводу phone history."""
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +48,40 @@ class Sample:
     touch_frames: int | None
     touch_rejected: int | None
     touch_epoch: int | None
+    infra_failure: str = "-"
+    infra_dcm_boot: str = "-"
+
+
+BOOT_EMI = {
+    "reference": "три контрольных поля при загрузке совпали с заводским образцом",
+    "other": "значения при загрузке отличались от заводского образца",
+    "partial": "при загрузке одно или два контрольных слова состояли из единиц",
+    "all_ones": "при загрузке все три контрольных слова состояли из единиц",
+    "all_zero": "при загрузке все три контрольных слова состояли из нулей",
+    "unknown": "согласованных данных о трёх контрольных словах при загрузке нет",
+}
+
+
+def infra_lines(rows):
+    lines = []
+    for code, words in (("1", "по смещению 0x178"), ("2", "по смещению 0x17c"),
+                        ("3", "по смещениям 0x178 и 0x17c")):
+        count = sum(r.infra_failure == code for r in rows)
+        if count:
+            lines.append(f"INFRA — {words} получено 0xffffffff. Снимков с таким чтением {count}. "
+                         "Состояние этой пары не подтверждено.")
+    if any(r.infra_failure == "mapping" for r in rows):
+        lines.append("В журнале есть отказ при получении доступа к паре INFRA.")
+    boot = {s.infra_dcm_boot for s in rows} - {"-", "unknown"}
+    if len(boot) > 1:
+        lines.append("Сведения DCM о загрузке расходятся. Сопоставление с INFRA пропущено.")
+    elif boot:
+        description = BOOT_EMI[next(iter(boot))]
+        lines.append(f"DCM — {description}. Это другие смещения того же банка. "
+                     "Они не показывают его состояние в момент снимка.")
+    elif any(s.infra_dcm_boot == "unknown" for s in rows):
+        lines.append("DCM — " + BOOT_EMI["unknown"] + ".")
+    return lines
 
 
 def integer(raw, base=10):
@@ -84,6 +118,12 @@ def sample(line):
         rate = counter("hz")
         if rate not in (60, 90, 120):
             rate = None
+        infra_failure = "-"
+        if d.get("infra") == "unavailable":
+            if d.get("infra_cause") == "all_ones":
+                infra_failure = choice("infra_invalid", {"1", "2", "3"})
+            elif d.get("infra_cause") == "mapping" and d.get("infra_invalid") == "0":
+                infra_failure = "mapping"
         return Sample(number("t_ms"), number("trial"), d["phase"], d["role"], number("changes"),
                       integer(d["cpus"], 16), integer(d["uses"].split(",")[3]), number("time3_us"),
                       number("held_us"), number("effective_us"), number("edge"), number("abort"),
@@ -99,7 +139,8 @@ def sample(line):
                       counter("rate_changes"),
                       tuple(choice(k, {"0", "1"}) for k in
                             ("rdma_uf", "rdma_abnormal", "dsi_uf", "dsi_relay")),
-                      counter("touch_frames"), counter("touch_rejected"), counter("touch_epoch"))
+                      counter("touch_frames"), counter("touch_rejected"), counter("touch_epoch"),
+                      infra_failure, choice("infra_dcm_boot", BOOT_EMI))
     except (ValueError, KeyError, IndexError):
         return None
 
@@ -199,6 +240,7 @@ def describe(rows):
         values = sorted({getattr(s, key) for s in rows} - {"-"})
         if values:
             lines.append(title + " — " + ", ".join(values) + ".")
+    lines.extend(infra_lines(rows))
     for j, name in enumerate(("DSI", "RDMA", "OVL основной", "OVL дополнительный")):
         first = next((s for s in rows if s.flags[j]), None)
         if first:
