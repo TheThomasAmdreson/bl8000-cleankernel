@@ -21,7 +21,7 @@ STEPS = set("""gpu-before wifi-before md-before power-before charge-before
              frame-before gpu-frame frame-after
              gpu-after rails-after wifi-start wifi-running wifi-stop wifi-final
              wifi-after md-dma md-nv md-after heat-after ccif-run""".split())
-FILES = {"steps.log", "baseline.txt", "meter.txt", "meter.log", "SHA256SUMS"}
+FILES = {"steps.log", "baseline.txt", "meter.txt", "meter.log", "gpt-range.log", "SHA256SUMS"}
 FILES.update(k + ".log" for k in STEPS)
 RUN = re.compile(r"run\.[A-Za-z0-9]{6}")
 VERSION = re.compile(r"4\.19\.191-bl8000-0\.13(?:\.[123])?")

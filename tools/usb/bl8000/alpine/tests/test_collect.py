@@ -119,7 +119,7 @@ dmesg() {
         outputs.append(file)
         text = file.read_text()
         assert "end missing_sections=1" in text and "result=unavailable rc=33" in text
-        assert text.count("t_ms=") == 1 and "uptime_s=233.77" in text
+        assert sum(line.startswith("t_ms=") for line in text.splitlines()) == 1 and "uptime_s=233.77" in text
         if version.startswith(("0.13.2", "0.13.3")):
             assert "net_ms=1942 acm_ms=na key_ms=na ssh_ms=na pid_ms=2110" in text
             assert "private marker" not in text

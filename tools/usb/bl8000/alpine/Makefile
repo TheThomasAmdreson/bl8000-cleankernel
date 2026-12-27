@@ -4,6 +4,9 @@ TARGET_CC ?= aarch64-linux-gnu-gcc
 HOSTCC ?= cc
 OUT ?= out
 WARN := -Wall -Wextra -Wformat=2 -Werror
+KERNEL_INCLUDE := $(abspath $(OUT)/../linux/include)
+KERNEL_KCONFIG := $(abspath ../../../../include/linux/kconfig.h)
+KERNEL_CONFIG_FLAGS := -I$(KERNEL_INCLUDE) -include $(KERNEL_KCONFIG)
 SOURCES := phone.c keys.c supervise.c display.c kms.c devices.c monitor.c peripherals.c trial.c sleep.c wireless.c
 SOURCES += mobile/modem.c mobile/bl_fs.c mobile/bl_mux.c mobile/bl_radio.c \
 	   mobile/session.c mobile/radio.c mobile/client.c
@@ -32,7 +35,7 @@ all: $(OUT)/phone
 $(OUT)/phone: $(SOURCES) $(DRM_HEADERS) $(MOBILE_HEADERS) $(AUDIO_HEADERS) $(WLAN_HEADERS) \
               $(GPU_HEADERS) char-node.h phone.h version.h press.h pixels.h idle_policy.h trial.h Makefile
 	mkdir -p "$(OUT)"
-	$(TARGET_CC) -std=gnu11 -Os $(WARN) $(CFLAGS) -static -s $(SOURCES) $(LDFLAGS) -o "$@"
+	$(TARGET_CC) -std=gnu11 -Os $(WARN) $(KERNEL_CONFIG_FLAGS) $(CFLAGS) -static -s $(SOURCES) $(LDFLAGS) -o "$@"
 
 check: $(OUT)/press-test
 	"$(OUT)/press-test"

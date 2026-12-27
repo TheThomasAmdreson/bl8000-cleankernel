@@ -251,6 +251,18 @@ static void reserved_cases(void)
 	guard.array_lba = 2;
 	assert(!nv_metadata_lba(LAST, &guard, 2));
 
+	/* Factory EEA has one exact misc partition in the unused gap after
+	 * the primary GPT array, despite FirstUsableLBA=34. Keep the exception
+	 * narrow and make an adjacent end-LBA mutation fail.
+	 */
+	reserved(7);
+	put_unaligned_le32(34, primary + 40);
+	put_unaligned_le32(34, backup + 40);
+	entry(5, "misc", 8, 128);
+	seal_tables(); check(NULL);
+	entry(5, "misc", 8, 129);
+	seal_tables(); check("entry_range");
+
 	reserved(7);
 	primary[56] = backup[56] = 1;
 	seal_tables(); check(NULL);

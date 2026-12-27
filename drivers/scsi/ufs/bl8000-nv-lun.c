@@ -61,6 +61,9 @@
 #define BL_RU_NVDATA_BYTES	0x04000000U
 #define BL_GPT_NAME_BYTES	72U
 #define BL_GPT_NAME_OFF		56U
+#define BL_FACTORY_MISC_FIRST	34U
+#define BL_FACTORY_MISC_START	8U
+#define BL_FACTORY_MISC_LAST	135U
 
 struct bl_nv_lun_private {
 	struct bl_nv_lun *owner;
@@ -1064,6 +1067,23 @@ static int nv_name(const u8 *name)
 	return memcmp(name, exact, sizeof(exact)) ? -EBADMSG : 1;
 }
 
+/* LK's EEA table places this exact misc partition in the unused gap after
+ * the primary GPT entry array. The vendor header nevertheless advertises
+ * LBA 34 as FirstUsableLBA. Accept only the observed name and exact range;
+ * nv_array_bounds() keeps the real primary array in LBAs 2..5, and the
+ * ordinary end and overlap checks below still guard the rest of the table.
+ */
+static bool nv_factory_misc_gap(const u8 *name, u64 start, u64 end, u64 first)
+{
+	static const u8 exact[] = { 'm', 0, 'i', 0, 's', 0, 'c', 0 };
+
+	return first == BL_FACTORY_MISC_FIRST &&
+		start == BL_FACTORY_MISC_START && end == BL_FACTORY_MISC_LAST &&
+		!memcmp(name, exact, sizeof(exact)) &&
+		!memchr_inv(name + sizeof(exact), 0,
+			    BL_GPT_NAME_BYTES - sizeof(exact));
+}
+
 static bool nv_equal_name(const u8 *a, const u8 *b)
 {
 	unsigned int i;
@@ -1141,6 +1161,7 @@ static int nv_validate_entries(struct bl_nv_lun_private *d, const struct bl_nv_t
 	for (i = 0; i < g->entries; i++) {
 		const u8 *p = table + i * BL_GPT_ENTRY;
 		u64 start, end;
+		bool factory_misc_gap;
 		int named = nv_name(p + BL_GPT_NAME_OFF);
 
 		if (named < 0)
@@ -1158,10 +1179,23 @@ static int nv_validate_entries(struct bl_nv_lun_private *d, const struct bl_nv_t
 		}
 		start = get_unaligned_le64(p + 32);
 		end = get_unaligned_le64(p + 40);
+		factory_misc_gap = nv_factory_misc_gap(p + BL_GPT_NAME_OFF,
+						       start, end, g->first);
 		if (!memchr_inv(p + 16, 0, 16))
 			return nv_problem(d, "entry_id", -EBADMSG);
-		if (start > end || start < g->first || end > g->last)
+		if (start > end || (start < g->first && !factory_misc_gap) ||
+		    end > g->last) {
+			/* One-shot read-only comparison aid. Never print partition
+			 * identifiers or payload; expose only the rejected bounds.
+			 */
+			pr_info_ratelimited("BL8000 LU2 GPT range: index=%u nvdata=%u "
+				"start=%llu end=%llu first=%llu last=%llu disk_last=%llu "
+				"extended=%u\n", i, named > 0,
+				(unsigned long long)start, (unsigned long long)end,
+				(unsigned long long)g->first, (unsigned long long)g->last,
+				(unsigned long long)d->disk_last, extended);
 			return nv_problem(d, "entry_range", -EBADMSG);
+		}
 		for (j = 0; j < i; j++) {
 			const u8 *q = table + j * BL_GPT_ENTRY;
 

@@ -204,6 +204,13 @@ finish() {
                 /BL8000 LU2: displaced backup GPT array verified/ { sgpt++ }
                 END { if (NR) printf "ufs_after=1 lu2_ready_after_reset=%u lu2_lk_gpt=%u lu2_no_disk_guid=%u lu2_sgpt=%u\n", tur,mbr,guid,sgpt }' >>"$log" || code=1 ;;
     esac
+    if [ "$mode" = nvdata ]; then
+        dmesg 2>/dev/null | awk '
+            /BL8000 LU2 GPT range:/ {
+                sub(/^.*BL8000 LU2 GPT range: /, "")
+                print
+            }' >"$dir/gpt-range.log" || code=1
+    fi
     printf 'last=%s result=%s cleanup_failed=%s signal=%s uptime_s=%s\n' \
         "$phase" "$code" "$clean" "$interrupted" "$(stamp)" >>"$log"
     if [ "$code" != 0 ]; then echo "STOP. Check $phase and the logs before continuing." >&2; fi

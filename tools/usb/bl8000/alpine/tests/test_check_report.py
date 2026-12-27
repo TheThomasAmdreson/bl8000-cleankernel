@@ -86,8 +86,13 @@ with tempfile.TemporaryDirectory() as tmp:
         b"end=md-after rc=0 uptime_s=126.1\nlast=md-nv result=1"),
         "baseline.txt": BASE, "md-after.log": b"lk=header-v6 lk_error=-8 stage=idle\n",
         "md-nv.log": b"nv_indexed=0 nv_fetched=0 scan=-74 stop=0 nv_step=gpt_primary "
-                     b"nv_detail=header_crc nv_error=-74\n"}
-    at, lines, bad = reader.summary(sign(data))
+                     b"nv_detail=header_crc nv_error=-74\n",
+        "gpt-range.log": b"index=6 nvdata=1 start=661120 end=677503 first=4 last=262139 "
+                         b"disk_last=262143 extended=1\n"}
+    archive(path, sign(data))
+    group = reader.read_groups(path)["run.123abc"]
+    assert group["gpt-range.log"].startswith(b"index=6 nvdata=1 ")
+    at, lines, bad = reader.summary(group)
     assert bad and "header_crc" in "\n".join(lines)
     data["steps.log"] = data["steps.log"].replace(
         b"last=md-nv", b"ufs_after=1 lu2_no_disk_guid=1\nlast=md-nv")
