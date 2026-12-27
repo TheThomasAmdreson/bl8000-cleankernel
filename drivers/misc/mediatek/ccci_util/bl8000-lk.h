@@ -6,7 +6,15 @@
 struct ccci_modem;
 struct sk_buff;
 
+struct bl8000_lk_report {
+	const char *header, *bank, *slots, *dpmaif, *nc, *cache;
+};
+
 int bl8000_lk_status(void);
+int bl8000_lk_dpmaif_status(void);
+int bl8000_lk_dma_result(const char **detail);
+const struct bl8000_lk_report *bl8000_lk_report(void);
+void bl8000_md_hs1_required(unsigned int feature);
 void bl8000_lk_unmap(void __iomem *ptr, phys_addr_t base);
 const char *bl8000_lk_stage(void);
 int bl8000_md_config(struct ccci_modem *md);

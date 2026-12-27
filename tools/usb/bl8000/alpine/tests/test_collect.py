@@ -89,6 +89,7 @@ dmesg() {
                               UID_FAKE=uid, VERSION="4.19.191-bl8000-" + v))
     for bad in (run("0.4.1"), run("0.6-lab-iram"), run("0.6-lab",args=("pps",)),
                 run("0.8.7"), run("0.11.10"), run("0.12-iram-lab"), run("0.12.0"),
+                run("0.13-iram-lab"), run("0.13.0"), run("0.14"),
                 run(uid="2200"), run(safe="0:777"), run(args=("poweroff",)),
                 run("0.5", args=("--meter",)), run("0.5.1",args=("--sensors","--meter"))):
         assert bad.returncode != 0
@@ -96,7 +97,8 @@ dmesg() {
     outputs = []
     for version in ("0.4.2", "0.5", "0.5-iram", "0.5.1", "0.5.1-iram",
                     "0.6", "0.6-lab", "0.6-iram", "0.7", "0.7-lab", "0.7-iram", "0.8.1", "0.8.2",
-                    "0.9.6", "0.10.4", "0.10.5", "0.11.1", "0.11.9", "0.12", "0.12-lab", "0.12-iram"):
+                    "0.9.6", "0.10.4", "0.10.5", "0.11.1", "0.11.9", "0.12", "0.12-lab", "0.12-iram",
+                    "0.13", "0.13-lab", "0.13-iram"):
         result = run(version)
         assert not result.returncode, result
         file = Path(result.stdout.split("SFTP: get ")[1].split()[0])
@@ -111,7 +113,7 @@ dmesg() {
         expected = "history heat display touch storage"
         if version != "0.4.2":
             expected += " battery charger sensors"
-        modern = version.startswith(("0.9.", "0.10.", "0.11.", "0.12"))
+        modern = version.startswith(("0.9.", "0.10.", "0.11.", "0.12", "0.13"))
         if modern or version.startswith(("0.5.1","0.6","0.7","0.8")):
             expected += " power"
             if modern or version.startswith(("0.6", "0.7", "0.8")):
@@ -125,9 +127,9 @@ dmesg() {
             if modern or version == "0.8.2":
                 expected += " modem"
                 assert "lk=verified stage=idle ready=0" in text
-            if version.startswith(("0.10.5", "0.11.", "0.12")):
+            if version.startswith(("0.10.5", "0.11.", "0.12", "0.13")):
                 expected += " wifi"
-            if version.startswith(("0.11.", "0.12")):
+            if version.startswith(("0.11.", "0.12", "0.13")):
                 expected += " gpu gpu limits"
             assert 'rail_refused=1' in text and 'ili_boot=1' in text
             assert 'pmic_link=0' in text and 'ufs_limits=0 ufs_icc_error=2 ufs_fixed=1' in text

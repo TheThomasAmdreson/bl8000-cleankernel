@@ -111,7 +111,7 @@ drivers/mfd/mt6359p-core.c	pmic.rst	0x00b84ffc mt6358_probe · 0x00b85268 mt6358
 drivers/mfd/mt6359p-init.c	pmic.rst	0x0084b594 pmic_mt_probe · 0x01be0998 pmic_mt_init
 drivers/mfd/mt6359p-lbat.c	pmic-sensors.rst	0x0084d634 lbat_service_init · 0x008675e8 pmic_throttling_dlpt_init+0x138
 drivers/mfd/mt6359p-protect.c	pmic.rst	0x00b85acc mt635x_ot_debug_probe · 0x00b85be4 ot_int_handler · 0x00b86e30 mt6358_misc_probe · 0x00b873c8 mtk_rtc_enable_k_eosc_revised
-drivers/misc/mediatek/ccci_util/bl8000-lk.c	md1.rst	0x008bc26c find_ccci_tag_inf · 0x01be6e6c ccci_util_fo_init · 0x008bd6d8 ccci_get_md_check_hdr_inf
+drivers/misc/mediatek/ccci_util/bl8000-lk.c	md-lk.rst	0x008bc26c find_ccci_tag_inf · 0x01be6e6c ccci_util_fo_init · LK +0x50246, +0x50950, +0x50d20
 drivers/misc/mediatek/ccci_util/ccci_util_md_rat.c	md1.rst	0x008c30e4 get_md_bin_capability · 0x01a3edc0 md_img_capability_map · 0x01a3edfc md_rat_map
 drivers/misc/mediatek/ccmni/ccmni.c	md-ccmni.rst	0x008c3a38 ccmni_init · 0x008c4888 ccmni_rx_callback · 0x008c5a08 ccmni_start_xmit · 0x0090d370 ccmni_send_pkt
 drivers/misc/mediatek/connectivity/connfem/connfem.c	wifi-fem.rst	connfem.ko .text+0x1434 · антенны, описание LAA и точный выбор FEM
@@ -308,6 +308,7 @@ scripts/bl8000/gm30/gm30_initial.c	gauge-06.rst	Thumb VA в libfgauge_gm30.so 0x
 scripts/bl8000/gm30/test_initial.c	gauge-06.rst	программные проверки GM30, выбора исходной точки, UI и сохранённых битов RTC
 scripts/bl8000/gm30/test_profile.c	gauge-06.rst	программные проверки GM30, Vboot, Quse и обновления C по пяти кривым
 scripts/bl8000/gm30/test_v.c	gauge-06.rst	программные проверки GM30, событий NAFG, ветви V и выбора C/V
+scripts/extract-cert.c	build-013.rst	инструмент сборки Android Common на компьютере стенда · совместимость OpenSSL
 sound/soc/codecs/aw88394-acf.c	aw88394.rst	0xed7084, 0xedd3d8 и 0xee3950 · профиль Music и индивидуальная калибровка
 sound/soc/codecs/aw88394-pa.c	aw88394.rst	0xee0128 · 0xee0c3c · 0xee14a8 · управление DSP и контроль состояния AW88394
 sound/soc/codecs/aw88394.c	aw88394.rst	0xed486c · 0xed5874 · 0xed5a64 · I²C6, GPIO107 и IRQ19, ALSA

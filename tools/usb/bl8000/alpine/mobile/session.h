@@ -78,6 +78,7 @@ struct session {
 	struct line lines[BL_MUX_DLCIS];
 	unsigned int major;
 	unsigned long generation;
+	bool ccif_only;
 	uint64_t epoch;
 	int owner_fd;
 	int client_fd;
@@ -114,6 +115,7 @@ int print_reply(struct response *answer, const char *fmt, ...)
 bool valid_number(const char *number, size_t capacity);
 bool valid_slot(unsigned int slot);
 bool client_connected(const struct session *s);
+int md_ready_identity(const char *text, unsigned long *generation, bool *ccif_only);
 int session_attach(struct session *s, unsigned int major, int owner_fd);
 int ensure_standard_fds(void);
 int session_pump(struct session *s, int milliseconds);

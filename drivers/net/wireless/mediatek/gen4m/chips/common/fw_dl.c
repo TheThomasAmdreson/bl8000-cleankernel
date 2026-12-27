@@ -364,8 +364,7 @@ uint32_t wlanDownloadEMISection(struct ADAPTER *ad, u32 dest,
 	int ret;
 
 	if (!ad || !data || !bl8000_wlan_owns_power() ||
-	    !((dest == 0xf04ad400 && len == 0x92d40) ||
-	      (dest == 0xf05bd400 && len == 0x3a6b0)))
+	    !bl8000_wlan_fw_emi(dest, len))
 		return WLAN_STATUS_FAILURE;
 	ret = conninfra_emi_write_fw(dest & WIFI_EMI_ADDR_MASK, data, len);
 	if (ret) {

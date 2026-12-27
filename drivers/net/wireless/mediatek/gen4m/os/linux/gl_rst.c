@@ -56,6 +56,18 @@ int bl8000_wlan_fail(enum bl8000_wlan_stage stage, int err)
 	return err;
 }
 
+int bl8000_wlan_snapshot(unsigned int *stage)
+{
+	unsigned long flags;
+	int error;
+
+	spin_lock_irqsave(&bl_status_lock, flags);
+	*stage = bl_stage;
+	error = bl_error;
+	spin_unlock_irqrestore(&bl_status_lock, flags);
+	return error;
+}
+
 int bl8000_wlan_last_error(void)
 {
 	return READ_ONCE(bl_error);
@@ -174,6 +186,8 @@ int bl8000_wlan_reset_pre(enum consys_drv_type type, char *reason)
 	WRITE_ONCE(fgIsResetting, TRUE);
 	ret = bl8000_wmt_reset_pre();
 	WRITE_ONCE(fgIsResetting, FALSE);
+	if (ret == -ENOTCONN)
+		return ret; /* A retired station cannot fail a newer one. */
 	if (!ret && (bl8000_wlan_owns_power() || bl8000_wlan_owns_rf()))
 		ret = -EBUSY;
 	if (ret)
@@ -189,6 +203,12 @@ int bl8000_wlan_reset_post(void)
 	 * rechecks the request and the current generation before probing.
 	 */
 	ret = bl8000_wmt_reset_post();
+	/* WMT records an unexpected cancellation for the matching
+	 * generation. A stale post or a deliberate stop is not a new
+	 * driver fault. Still return the cancellation to conninfra.
+	 */
+	if (ret == -ECANCELED)
+		return ret;
 	if (ret)
 		return bl8000_wlan_fail(BL_WLAN_RESET, ret);
 	return 0;

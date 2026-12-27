@@ -48,6 +48,36 @@ static const struct cn_window windows[] = {
 	} },
 };
 
+/* EEA V930 (2025-05-10), WMMCU 20240715114344a and N9 20240715114430.
+ * The first, size-distinct WMMCU transfer pins all four digests.
+ */
+static const struct cn_window eea_windows[] = {
+	{ 0x380000, 0x7d210, {
+		0x55, 0x98, 0xb7, 0xd1, 0x06, 0x6f, 0x4f, 0x3d,
+		0xd0, 0x3b, 0x4e, 0x33, 0x60, 0xc2, 0x02, 0xb0,
+		0x9a, 0x2a, 0xc6, 0xdc, 0x0a, 0x9b, 0x69, 0x5d,
+		0x92, 0xd0, 0xb2, 0xa3, 0xf3, 0x73, 0xd2, 0x77,
+	} },
+	{ 0x4954e0, 0x10, {
+		0x9a, 0xdf, 0x25, 0x99, 0x41, 0x87, 0xc7, 0x21,
+		0xb4, 0x59, 0xaa, 0x44, 0xcb, 0x42, 0x20, 0x19,
+		0x73, 0xa6, 0x8e, 0xa0, 0x24, 0xbe, 0xea, 0xfe,
+		0x00, 0xf7, 0x14, 0x78, 0xfa, 0xd6, 0x14, 0xc9,
+	} },
+	{ 0x4ad400, 0x95800, {
+		0x76, 0x59, 0xa7, 0x1f, 0xd0, 0x90, 0x45, 0xb2,
+		0xf4, 0x70, 0xa3, 0x63, 0x92, 0xcb, 0x3a, 0xfd,
+		0x26, 0xeb, 0x88, 0x78, 0xbf, 0x65, 0x26, 0xf7,
+		0xca, 0x0b, 0x12, 0x71, 0x25, 0x40, 0xb4, 0x15,
+	} },
+	{ 0x5bd400, 0x3b630, {
+		0x9d, 0xd4, 0x68, 0x03, 0x56, 0xdb, 0x73, 0xd8,
+		0xd8, 0xfe, 0x62, 0xf8, 0x4c, 0xb0, 0x21, 0x48,
+		0x46, 0xfd, 0xdf, 0x02, 0x34, 0xa8, 0xd9, 0x3f,
+		0x5e, 0xb8, 0x68, 0x17, 0x29, 0x09, 0xdc, 0x11,
+	} },
+};
+
 /* Reserve only the named WLAN windows. The rest of CONNSYS EMI
  * remains unmapped by this driver. Never overlap another owner.
  */
@@ -55,6 +85,7 @@ int mt6877_conn_emi_claim(struct mt6877_conn *c)
 {
 	unsigned int i;
 
+	BUILD_BUG_ON(ARRAY_SIZE(eea_windows) != ARRAY_SIZE(windows));
 	if (c->size != 0x780000 || c->emi < 0x50000000 ||
 	    c->emi > 0x90000000ULL - c->size || !IS_ALIGNED(c->emi, SZ_1M))
 		return -ERANGE;
@@ -63,11 +94,15 @@ int mt6877_conn_emi_claim(struct mt6877_conn *c)
 		return -EBUSY;
 	for (i = 0; i < ARRAY_SIZE(windows); i++) {
 		const struct cn_window *w = &windows[i];
+		const struct cn_window *eea = &eea_windows[i];
+		unsigned int len = max(w->len, eea->len);
 
-		if (w->offset >= c->size || w->len > c->size - w->offset)
+		if (w->offset != eea->offset || w->offset >= c->size ||
+		    !w->len || !eea->len || len > c->size - w->offset ||
+		    (!i && w->len == eea->len))
 			return -ERANGE;
 		if (!devm_request_mem_region(c->dev, c->emi + w->offset,
-					      w->len, "WIFI-FW"))
+					      len, "WIFI-FW"))
 			return -EBUSY;
 	}
 	return 0;
@@ -109,6 +144,7 @@ int mt6877_conn_copy_fw(struct mt6877_conn *c, unsigned int offset,
 {
 	const struct cn_window *w;
 	void __iomem *dst;
+	bool eea;
 	u8 *buf;
 	int ret;
 
@@ -117,7 +153,8 @@ int mt6877_conn_copy_fw(struct mt6877_conn *c, unsigned int offset,
 		return -EINVAL;
 	if (c->fw_step >= ARRAY_SIZE(windows))
 		return -EALREADY;
-	w = &windows[c->fw_step];
+	eea = c->fw_step ? c->fw_eea : len == eea_windows[0].len;
+	w = eea ? &eea_windows[c->fw_step] : &windows[c->fw_step];
 	if (w->offset != offset || w->len != len)
 		return -EPERM;
 	buf = kvmalloc(len, GFP_KERNEL);
@@ -137,6 +174,8 @@ int mt6877_conn_copy_fw(struct mt6877_conn *c, unsigned int offset,
 	} else {
 		memcpy_toio(dst, buf, len);
 		mb();
+		if (!c->fw_step)
+			c->fw_eea = eea;
 		c->fw_step++;
 	}
 	iounmap(dst);

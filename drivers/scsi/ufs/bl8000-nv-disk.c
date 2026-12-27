@@ -69,11 +69,27 @@ static DEFINE_MUTEX(nv_control);
 static DEFINE_SPINLOCK(nv_gate);
 static struct bl_nv_disk_private *nv_disk;
 
-static void nv_record(struct bl_nv_disk_private *p, int error)
+/* A synchronous VFS read often reports only -EIO. Retain the reason
+ * from the worker before bio_io_error() wakes its caller. No pointers
+ * to a job or caller's stack are held by this disk or its work item.
+ */
+int bl_nv_disk_status(struct bl_nv_disk *d, struct bl_nv_failure *first)
+{
+	unsigned long flags;
+	int error;
+
+	spin_lock_irqsave(&nv_gate, flags);
+	error = d->first.error;
+	if (error && first && !first->error)
+		*first = d->first;
+	spin_unlock_irqrestore(&nv_gate, flags);
+	return error;
+}
+
+static void nv_record(struct bl_nv_disk_private *p, const char *detail, int error)
 {
 	lockdep_assert_held(&nv_gate);
-	if (!p->owner->error)
-		WRITE_ONCE(p->owner->error, error);
+	bl_nv_fail(&p->owner->first, "disk", detail, error);
 	if (p->phase == NV_LIVE)
 		p->phase = NV_REVOKED;
 }
@@ -117,7 +133,7 @@ static void nv_disk_release(struct gendisk *disk, fmode_t mode)
 	p = nv_disk;
 	if (p && p->disk == disk && p->lease) {
 		if (mode != BL_NV_MODE)
-			nv_record(p, -EPROTO);
+			nv_record(p, "disk_release", -EPROTO);
 		p->phase = NV_RELEASED;
 		p->lease = NULL;
 	}
@@ -172,7 +188,7 @@ static blk_qc_t nv_submit(struct request_queue *q, struct bio *bio)
 	if (p && p->disk == bio->bi_disk && p->queue == q && nv_live(p)) {
 		ret = nv_bio_range(p, bio);
 		if (ret) {
-			nv_record(p, ret);
+			nv_record(p, "bio_range", ret);
 		} else {
 			bio_list_add(&p->pending, bio);
 			queue_work(p->workers, &p->work);
@@ -271,8 +287,12 @@ static void nv_io_work(struct work_struct *work)
 			break;
 		ret = live ? nv_copy_bio(p, bio) : -ESHUTDOWN;
 		spin_lock_irqsave(&nv_gate, flags);
-		if (ret && ret != -ESHUTDOWN)
-			nv_record(p, ret);
+		if (ret && ret != -ESHUTDOWN) {
+			/* Only the ordered reader may inspect lun.first here. */
+			if (!p->owner->first.error && p->lun.first.error)
+				p->owner->first = p->lun.first;
+			nv_record(p, "bio_read", ret);
+		}
 		live = nv_live(p);
 		spin_unlock_irqrestore(&nv_gate, flags);
 		if (!ret && !live) {
@@ -389,6 +409,7 @@ int bl_nv_disk_open(struct bl_nv_disk *d, void *holder, struct block_device **ou
 	struct bl_nv_disk_private *p;
 	struct block_device *bdev;
 	unsigned long flags;
+	const char *detail = "disk_add";
 	int ret;
 
 	if (!out)
@@ -408,7 +429,7 @@ int bl_nv_disk_open(struct bl_nv_disk *d, void *holder, struct block_device **ou
 		ret = -EBUSY;
 		goto unlock;
 	}
-	d->error = 0;
+	d->first = (struct bl_nv_failure){};
 	p = kzalloc(sizeof(*p), GFP_KERNEL);
 	if (!p) {
 		ret = -ENOMEM;
@@ -417,8 +438,12 @@ int bl_nv_disk_open(struct bl_nv_disk *d, void *holder, struct block_device **ou
 	p->owner = d;
 	d->private = p;
 	ret = bl_nv_open(&p->lun);
-	if (!ret)
-		ret = nv_add_disk(p);
+	if (ret) {
+		d->first = p->lun.first;
+		bl_nv_fail(&d->first, "ufs_open", "lun_open", ret);
+		goto fail;
+	}
+	ret = nv_add_disk(p);
 	if (ret)
 		goto fail;
 
@@ -426,6 +451,7 @@ int bl_nv_disk_open(struct bl_nv_disk *d, void *holder, struct block_device **ou
 	 * blkdev_get_by_dev(). It is never retained across task exit.
 	 */
 	spin_lock_irqsave(&nv_gate, flags);
+	detail = "disk_claim";
 	p->opener = current;
 	p->holder = holder;
 	p->phase = NV_ARMED;
@@ -454,7 +480,7 @@ int bl_nv_disk_open(struct bl_nv_disk *d, void *holder, struct block_device **ou
 	if (!IS_ERR(bdev))
 		blkdev_put(bdev, BL_NV_MODE);
 fail:
-	d->error = ret;
+	bl_nv_fail(&d->first, "disk", detail, ret);
 	nv_destroy_disk(p);
 unlock:
 	mutex_unlock(&nv_control);
@@ -477,7 +503,7 @@ void bl_nv_disk_close(struct bl_nv_disk *d)
 		/* The caller still owes a blkdev_put. Never free a queue
 		 * or LUN that can still be reached through a live bdev.
 		 */
-		nv_record(p, -EBUSY);
+		nv_record(p, "disk_release", -EBUSY);
 		p = NULL;
 	}
 	spin_unlock_irqrestore(&nv_gate, flags);

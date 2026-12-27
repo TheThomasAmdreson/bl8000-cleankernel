@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Краткая сводка BL8000 0.4.2–0.12 по сохранённому выводу phone history."""
+"""Краткая сводка BL8000 0.4.2–0.13 по сохранённому выводу phone history."""
 import argparse
 from dataclasses import dataclass
 from pathlib import Path

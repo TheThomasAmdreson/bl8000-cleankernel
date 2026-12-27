@@ -74,8 +74,12 @@ static int snapshot(char *buf, size_t len)
 	n = read(fd, buf, len - 1);
 	ret = n < 0 ? -errno : (!n || (size_t)n >= len - 1) ? -EBADMSG : 0;
 	close(fd);
-	if (!ret)
+	if (!ret) {
+		if (buf[n - 1] != '\n' || memchr(buf, '\0', (size_t)n) ||
+		    memchr(buf, '\n', (size_t)n - 1))
+			return -EBADMSG;
 		buf[n] = '\0';
+	}
 	return ret;
 }
 
@@ -172,7 +176,8 @@ static int check_nvdata(void)
 
 	if (setrlimit(RLIMIT_CORE, &limit) || prctl(PR_SET_DUMPABLE, 0))
 		return -errno;
-	ret = control("prepare");
+	/* A metadata-only check needs the FS endpoint, never the IP plane. */
+	ret = control("prepare-ccif");
 	if (ret)
 		return ret;
 	ret = bl_fs_start_nvdata(&s);
@@ -185,7 +190,7 @@ static int check_nvdata(void)
 	return ret ?: stop;
 }
 
-static int claim(const char *root, int lock)
+static int claim(const char *root, int lock, bool ccif_only)
 {
 	int pipefd[2], ret;
 	int64_t deadline;
@@ -196,7 +201,7 @@ static int claim(const char *root, int lock)
 		return -EINVAL;
 	if (pipe2(pipefd, O_CLOEXEC))
 		return -errno;
-	ret = control("prepare");
+	ret = control(ccif_only ? "prepare-ccif" : "prepare");
 	if (ret)
 		goto close_pipe;
 	child = fork();
@@ -220,8 +225,17 @@ static int claim(const char *root, int lock)
 		ret = snapshot(buf, sizeof(buf));
 		if (ret)
 			break;
-		if (strstr(buf, " stage=ready ") && strstr(buf, " ready=1 "))
-			return 0;
+		if (strstr(buf, " stage=ready ")) {
+			unsigned long generation = 0;
+			bool only = false;
+
+			ret = md_ready_identity(buf, &generation, &only);
+			if (!ret && only != ccif_only)
+				ret = -ESTALE;
+			if (!ret)
+				return 0;
+			break;
+		}
 		if (strstr(buf, " prepared=0 ") || !strstr(buf, " fs=1 ")) {
 			ret = -ENOLINK;
 			break;
@@ -262,17 +276,24 @@ int modem_command(int argc, char **argv)
 		return 1;
 	}
 	if (argc == 4 && !strcmp(argv[2], "start"))
-		ret = claim(argv[3], lock);
+		ret = claim(argv[3], lock, false);
+	else if (argc == 4 && !strcmp(argv[2], "start-ccif"))
+		ret = claim(argv[3], lock, true);
 	else if (argc == 3 && !strcmp(argv[2], "start-nvdata"))
-		ret = claim(NULL, lock);
+		ret = claim(NULL, lock, false);
+	else if (argc == 3 && !strcmp(argv[2], "start-ccif-nvdata"))
+		ret = claim(NULL, lock, true);
 	else if (argc == 3 && !strcmp(argv[2], "check-nvdata"))
 		ret = check_nvdata();
+	else if (argc == 3 && !strcmp(argv[2], "check-dma"))
+		ret = control("check-dma");
 	else if (argc == 3 && !strcmp(argv[2], "ping"))
 		ret = control("ping");
 	else if (argc == 3 && !strcmp(argv[2], "stop"))
 		ret = control("stop");
 	else {
-		fputs("phone modem [status|start /run/<private-root>|check-nvdata|start-nvdata|ping|stop]\n", stderr);
+		fputs("phone modem [status|check-dma|check-nvdata|start-nvdata|start-ccif-nvdata|ping|stop]\n"
+		      "phone modem {start|start-ccif} /run/<private-root>\n", stderr);
 		close(lock);
 		return 2;
 	}

@@ -40,14 +40,14 @@ case "$profile" in
         else
             [ "$mode" = passive ] || stop 'Active probes require 0.5.1 or newer.'
         fi ;;
-    0.6|0.7|0.8.[1-6]|0.9.[1-6]|0.10.[1-8]|0.11.[1-9]|0.12)
+    0.6|0.7|0.8.[1-6]|0.9.[1-6]|0.10.[1-8]|0.11.[1-9]|0.12|0.13)
         current=yes
         sessions=yes
         case "$profile" in 0.6) ;; *) sleep_status=yes ;; esac
         case "$profile" in 0.6|0.7) ;; *) sim=yes ;; esac
         case "$profile" in 0.6|0.7|0.8.1) ;; *) modem=yes ;; esac
-        case "$profile" in 0.10.[5-8]|0.11.*|0.12) wifi=yes ;; esac
-        case "$profile" in 0.11.*|0.12) gpu=yes ;; esac ;;
+        case "$profile" in 0.10.[5-8]|0.11.*|0.12|0.13) wifi=yes ;; esac
+        case "$profile" in 0.11.*|0.12|0.13) gpu=yes ;; esac ;;
     *) stop 'Expected a supported BL8000 Alpine build.' ;;
 esac
 [ -x /sbin/phone ] && [ -d /run/bl8000 ] || stop 'Incomplete Alpine environment.'

@@ -210,3 +210,49 @@ assert "СТОП." in output(newest.replace("cleanup_error=0", "cleanup_error=-5
 assert "СТОП." in output(newest.replace("thermal_valid=1", "thermal_valid=0"))
 assert "СТОП." in output(newest.replace("khz=385000", "khz=474000"))
 assert "PRIVATE_TOKEN" not in output(newest.replace("state=armed", "state=PRIVATE_TOKEN"))
+
+# The bench may obtain the status successfully after the device failed.
+old_md = ("lk=header-v6 lk_error=-8 stage=idle state=0 ready=0 prepared=0 fs=0 "
+          "power=0 power_error=0 grant=0 session=0 failed_at=none error=0 cleanup=0")
+old_wifi = ("state=off bound=1 driver=1 registered=1 grant=0 power=0 stage=20 "
+            "driver_error=0 error=-5 cleanup=0 reset=-61 recoveries=0 parked=0 resumes=0")
+old_gpu = ("state=off mode=min clients=0 khz=0 ceiling_khz=0 dynamic_mw=0 "
+           "reason=silicon error=-19 cleanup_error=0")
+observed = current.replace("-0.5.1\n", "-0.12\n").replace(
+    "end missing_sections=0",
+    f"--- phone modem ---\n{old_md}\nresult=ok\n--- phone wifi ---\n{old_wifi}\nresult=ok\n"
+    f"--- phone gpu ---\n{old_gpu}\nresult=ok\nend missing_sections=0")
+summary = output(observed)
+assert "lk_error=-8" in summary and "Оба этапа" not in summary
+assert "silicon" in summary and "ошибка -19" in summary and "ошибка WMT -5" in summary
+assert "Первую причину" in summary
+
+now = observed.replace("-0.12\n", "-0.13\n").replace(
+    old_wifi, old_wifi + " attempt=7 first_step=ufs_tur first_error=-5 first_driver=0 "
+    "nv_step=scsi_reset nv_error=-5").replace(
+        old_gpu, old_gpu + " opp_table=0 power_step=none").replace(
+            "ibus_ua=400000 online=1", "ibus_ua=400000 raw_die=113 raw_vbus=792 "
+            "raw_ibus=160 elapsed_ms=319 online=1")
+summary = output(now)
+assert "ufs_tur (-5)" in summary and "scsi_reset" in summary and "таблица частот 0" in summary
+assert report.describe(now.splitlines())[1].power == 1.98
+for key in ("silicon", "ufs_tur", "scsi_reset", "header-v6", "power_step=none"):
+    assert "PRIVATE_TOKEN" not in output(now.replace(key, key.split("=")[0]+"=PRIVATE_TOKEN"
+                                        if "=" in key else "PRIVATE_TOKEN"))
+for bad in ("raw_ibus=1", "raw_ibus=160 raw_ibus=160", "raw_ibus=65535", "x=1"):
+    assert report.describe(now.replace("raw_ibus=160", bad).splitlines())[1].power is None
+
+md = ("lk=verified lk_error=0 stage=ready state=4 ready=1 prepared=1 fs=1 power=1 "
+      "power_error=0 grant=1 session=3 failed_at=none error=0 cleanup=0 "
+      "lk_header=ok lk_bank=ok lk_slots=ok lk_dpmaif=guarded lk_nc=ok lk_cache=ok "
+      "dma_check=ok dma_error=0 ccif_only=0")
+online = now.replace(old_md, md)
+assert "Оба этапа" in output(online)
+assert "CCIF без IP" in output(online.replace("ccif_only=0", "ccif_only=1"))
+for source, changed in (("dma_error=0", "dma_error=-13"), ("power=1 power_error", "power=0 power_error"),
+                        ("lk_slots=ok", "lk_slots=alias"), ("lk_error=0", "lk_error=-8")):
+    bad = output(online.replace(source, changed))
+    assert "СТОП." in bad and "Оба этапа" not in bad
+line = "stage=restore error=-110 blocked=1 channel=8 elapsed_ms=201 detail=report cleanup=-16"
+lines, watts, die = report.meter_summary([line, "result=unavailable rc=1"], True)
+assert watts is None and die is None and "cleanup=-16" in " ".join(lines) and "СТОП." in " ".join(lines)

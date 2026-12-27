@@ -79,7 +79,7 @@ def observation(path):
     lines = raw.decode("utf-8","replace").splitlines()
     tag = "--- phone gauge ---"
     if (len(lines) < 8 or lines.count(tag) != 1 or lines[0] != "BL8000 snapshot v1"
-            or not re.fullmatch(r"kernel=4\.19\.191-bl8000-0\.(?:[67]|(?:8|9|10|11)\.[1-9]|12)(?:-iram|-lab)?", lines[1])
+            or not re.fullmatch(r"kernel=4\.19\.191-bl8000-0\.(?:[67]|(?:8|9|10|11)\.[1-9]|12|13)(?:-iram|-lab)?", lines[1])
             or sum(s.startswith("kernel=") for s in lines) != 1
             or not re.fullmatch("end missing_sections=[0-9]+", lines[-1])
             or sum(s.startswith("end ") for s in lines) != 1):

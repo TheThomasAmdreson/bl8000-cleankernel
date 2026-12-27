@@ -21,6 +21,7 @@ struct bl_gpu_opp {
 
 struct bl_gpu_policy {
 	const struct bl_gpu_opp *opp;
+	unsigned int table_id;
 	unsigned int top;
 	unsigned int prev_util;
 	u64 valid_until;
@@ -33,6 +34,8 @@ enum bl_gpu_clk {
 
 struct bl_gpu_hw {
 	struct device *dev;
+	/* Owned by owner_lock. Keep the last power-up step across unwind. */
+	const char *power_step;
 	struct clk *clk[BL_NR_CLK];
 	struct clk *old_parent;
 	struct clk *sub_mux;

@@ -34,7 +34,7 @@ static enum MD_STATE state = INVALID;
 static const char *stage = "idle", *failure_point = "none";
 static int last_error, cleanup_error;
 static unsigned long deadline, boots;
-static bool pending_poll;
+static bool pending_poll, data_grant;
 static atomic_t stop_reason = ATOMIC_INIT(0);
 static atomic_t rejected = ATOMIC_INIT(0);
 static void service_workfn(struct work_struct *work);
@@ -57,6 +57,13 @@ unsigned long ccci_get_md_boot_count(int id)
 int bl8000_md_hif_permit(unsigned int id)
 {
 	return id || !smp_load_acquire(&memory_grant) ? -EPERM : 0;
+}
+
+bool bl8000_md_data_enabled(void)
+{
+	return IS_ENABLED(CONFIG_MTK_NET_CCMNI) &&
+		smp_load_acquire(&data_grant) && !bl8000_md_hif_permit(MD_SYS1) &&
+		!bl8000_lk_dpmaif_status();
 }
 
 bool bl8000_md_prepared(void)
@@ -136,6 +143,7 @@ static int stop_locked(int reason)
 	}
 	smp_store_release(&state, GATED);
 	ccci_port_md_status_notify(0, GATED);
+	smp_store_release(&data_grant, false);
 	smp_store_release(&memory_grant, false);
 	atomic_set(&stop_reason, 0);
 	stage = "stopped";
@@ -164,7 +172,7 @@ int bl8000_md_shutdown_sync(void)
 	return ret;
 }
 
-static int prepare_locked(void)
+static int prepare_locked(bool only_ccif)
 {
 	int ret;
 
@@ -176,12 +184,21 @@ static int prepare_locked(void)
 	ret = bl8000_lk_status();
 	if (ret)
 		goto fail;
+	/* An unsafe MD-side remap is not an implicit request to drop
+	 * networking. Require a separate, explicit CCIF-only prepare. */
+	if (!only_ccif) {
+		stage = "dpmaif-remap";
+		ret = bl8000_md_verified_remap(NULL);
+		if (ret)
+			goto fail;
+	}
 	stage = "rf-adc";
 	ret = ccci_get_adc_val();
 	if (ret < 0)
 		goto fail;
 	atomic_set(&stop_reason, 0);
 	smp_store_release(&memory_grant, true);
+	smp_store_release(&data_grant, !only_ccif);
 	stage = "resources";
 	ret = bl8000_md_register();
 	if (ret)
@@ -201,6 +218,7 @@ fail:
 	failure_point = stage;
 	last_error = ret;
 	stage = "idle";
+	smp_store_release(&data_grant, false);
 	smp_store_release(&memory_grant, false);
 	return ret;
 }
@@ -242,6 +260,27 @@ static int start_locked(void)
 fail:
 	stop_locked(ret);
 	return ret;
+}
+
+/* Called under owner while staging HS1. No feature payload is logged. */
+void bl8000_md_hs1_required(unsigned int feature)
+{
+	lockdep_assert_held(&owner);
+	switch (feature) {
+	case MISC_INFO_HIF_DMA_REMAP:
+		stage = "hs1-needs-dma";
+		break;
+	case AP_CCMNI_MTU:
+		stage = "hs1-needs-mtu";
+		break;
+	case CCCI_FAST_HEADER:
+		stage = "hs1-needs-fast";
+		break;
+	case MD_IMAGE_START_MEMORY:
+	case MD_MEM_AP_VIEW_INF:
+		stage = "hs1-needs-map";
+		break;
+	}
 }
 
 static int control(struct sk_buff *skb)
@@ -390,24 +429,30 @@ static ssize_t version_show(struct kobject *obj, struct kobj_attribute *a,
 static ssize_t state_show(struct kobject *obj, struct kobj_attribute *a,
 			  char *buf)
 {
+	const struct bl8000_lk_report *lk = bl8000_lk_report();
+	const char *dma;
 	struct ccci_modem *md;
 	u32 n[6];
-	int len;
+	int len, dma_ret;
 
 	mutex_lock(&owner);
+	dma_ret = bl8000_lk_dma_result(&dma);
 	md = modem_sys[0];
 	bl8000_port_counters(n);
 	len = scnprintf(buf, PAGE_SIZE,
 		"lk=%s lk_error=%d stage=%s state=%u ready=%d prepared=%d fs=%d "
 		"power=%d power_error=%d grant=%d session=%lu poll_wait=%d failed_at=%s error=%d "
 		"cleanup=%d fs_rx=%u fs_tx=%u mux_rx=%u mux_tx=%u rpc=%u "
-		"drops=%u unsupported=%d\n",
+		"drops=%u unsupported=%d lk_header=%s lk_bank=%s lk_slots=%s "
+		"lk_dpmaif=%s lk_nc=%s lk_cache=%s dma_check=%s dma_error=%d ccif_only=%u\n",
 		bl8000_lk_stage(), bl8000_lk_status(), stage, state,
 		state == READY && !bl8000_md_start_permit(0), prepared,
 		bl8000_md_fs_connected(), md ? mt6877_md_power_active(md) : 0,
 		md ? mt6877_md_power_error(md) : 0, memory_grant, boots, pending_poll,
 		failure_point, last_error, cleanup_error, n[0], n[1], n[2],
-		n[3], n[4], n[5], atomic_read(&rejected));
+		n[3], n[4], n[5], atomic_read(&rejected),
+		lk->header, lk->bank, lk->slots, lk->dpmaif, lk->nc, lk->cache,
+		dma, dma_ret, (unsigned int)(memory_grant && !data_grant));
 	mutex_unlock(&owner);
 	return len;
 }
@@ -424,8 +469,12 @@ static ssize_t command_store(struct kobject *obj, struct kobj_attribute *a,
 		ret = stop_locked(atomic_read(&stop_reason));
 	else if (closing || pm_busy)
 		ret = -EBUSY;
+	else if (sysfs_streq(buf, "check-dma"))
+		ret = memory_grant ? -EBUSY : bl8000_md_verified_remap(NULL);
 	else if (sysfs_streq(buf, "prepare"))
-		ret = prepare_locked();
+		ret = prepare_locked(false);
+	else if (sysfs_streq(buf, "prepare-ccif"))
+		ret = prepare_locked(true);
 	else if (sysfs_streq(buf, "start"))
 		ret = start_locked();
 	else if (sysfs_streq(buf, "ping") && state == READY && !pending_poll) {

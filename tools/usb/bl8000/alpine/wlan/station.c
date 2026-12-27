@@ -43,7 +43,7 @@ struct profile {
 struct owner {
 	struct wl_link link;
 	struct wl_report report;
-	unsigned int recoveries, resumes;
+	unsigned int recoveries, resumes, attempt;
 	int listener, control, launcher, stopping;
 	pid_t supplicant, dhcp;
 	int64_t expires, timeout;
@@ -227,24 +227,42 @@ int wl_identify(const char *name, int index)
 
 static int check_board(struct owner *o, bool first)
 {
-	char text[1024];
+	char text[1024], step[24], nv_step[24];
 	unsigned int recoveries, resumes, stage, parked;
+	unsigned int attempt, first_driver;
+	int first_error, nv_error;
 	int error, cleanup, reset, driver, end = 0;
 	int n = read_file(WMT, text, sizeof(text));
 
 	if (n < 0)
 		return n;
+	/* Only live ownership authorizes the link. The first failure is
+	 * diagnostic history and can outlive a successful reset within
+	 * this attempt. A fresh start invalidates the old session even
+	 * if the same interface index and reset counters are reused.
+	 */
 	if (sscanf(text, "state=on bound=1 driver=1 registered=1 grant=1 power=1 "
 		   "stage=%u driver_error=%d error=%d cleanup=%d reset=%d "
-		   "recoveries=%u parked=%u resumes=%u%n", &stage, &driver,
-		   &error, &cleanup, &reset, &recoveries, &parked, &resumes, &end) != 8 ||
+		   "recoveries=%u parked=%u resumes=%u attempt=%u "
+		   "first_step=%23[a-z0-9_] first_error=%d first_driver=%u "
+		   "nv_step=%23[a-z0-9_] nv_error=%d%n", &stage, &driver,
+		   &error, &cleanup, &reset, &recoveries, &parked, &resumes,
+		   &attempt, step, &first_error, &first_driver, nv_step,
+		   &nv_error, &end) != 14 ||
 	    end != n - 1 || text[end] != '\n' || driver || error || cleanup ||
-	    parked || reset == -EINPROGRESS)
+	    parked || reset == -EINPROGRESS || !attempt ||
+	    first_error > 0 || nv_error > 0 ||
+	    (!first_error && (first_driver || strcmp(step, "none"))) ||
+	    (first_error && !strcmp(step, "none")) ||
+	    (!nv_error && strcmp(nv_step, "none")) ||
+	    (nv_error && (!strcmp(nv_step, "none") || nv_error != first_error)))
 		return -ENETDOWN;
 	if (first) {
 		o->recoveries = recoveries;
 		o->resumes = resumes;
-	} else if (recoveries != o->recoveries || resumes != o->resumes) {
+		o->attempt = attempt;
+	} else if (attempt != o->attempt || recoveries != o->recoveries ||
+		   resumes != o->resumes) {
 		return -ESTALE;
 	}
 	return wl_identify(o->link.name, o->link.ifindex);

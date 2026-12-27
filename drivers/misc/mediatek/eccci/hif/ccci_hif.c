@@ -63,7 +63,7 @@ static const resource_size_t dpmaif_addr[] = {
 static bool bl_supported(unsigned int id)
 {
 	return id == CCIF_HIF_ID ||
-		(id == DPMAIF_HIF_ID && IS_ENABLED(CONFIG_MTK_NET_CCMNI));
+		(id == DPMAIF_HIF_ID && bl8000_md_data_enabled());
 }
 
 static bool cell(struct device_node *np, const char *name, u32 expected)
@@ -410,8 +410,10 @@ int bl8000_hif_prepare(unsigned int md_id)
 	ret = dma_set_mask_and_coherent(&links[CCIF_HIF_ID].pdev->dev, BL_DMA_MASK);
 	if (!ret)
 		ret = bl_ccif_prepare(&links[CCIF_HIF_ID]);
-	if (!ret && IS_ENABLED(CONFIG_MTK_NET_CCMNI))
+#if IS_ENABLED(CONFIG_MTK_NET_CCMNI)
+	if (!ret && bl_supported(DPMAIF_HIF_ID))
 		ret = bl_dpmaif_prepare(&links[DPMAIF_HIF_ID]);
+#endif
 	if (!ret)
 		ret = bl8000_md_hif_permit(md_id);
 	if (ret) {
@@ -426,8 +428,9 @@ out:
 	return ret;
 }
 
-/* Image +8e4778..8e47ec. The two links are one ownership unit.
- * Never start one on behalf of an unsolicited state notification.
+/* Image +8e4778..8e47f0 starts CCIF first. The conditional at
+ * +8e47bc skips an absent DPMAIF. Select links at explicit prepare
+ * and keep the same ownership and rollback until the last stop.
  */
 static int hif_activate(void)
 {

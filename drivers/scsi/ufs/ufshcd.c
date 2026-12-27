@@ -4964,7 +4964,7 @@ static void __ufshcd_transfer_req_compl(struct ufs_hba *hba,
 			ufshcd_add_command_trace(hba, index, "complete");
 			result = ufshcd_transfer_rsp_status(hba, lrbp);
 #ifdef CONFIG_BL8000_NVDATA_RO
-			if (!result)
+			if (!result || result == SAM_STAT_CHECK_CONDITION)
 				bl_nv_lun_response(lrbp);
 #endif
 			scsi_dma_unmap(cmd);

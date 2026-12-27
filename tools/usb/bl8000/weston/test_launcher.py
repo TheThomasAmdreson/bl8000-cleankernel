@@ -67,7 +67,7 @@ env() {
             (root / 'seatd.sock').unlink(missing_ok=True)
         values = dict(MOCK=str(root), CARD='bad' if mode == 'card' else 'ok',
                       EUID_VALUE='2200' if mode == 'user' else '0',
-                      VERSION='4.19.191-bl8000-0.6' if mode == 'old' else '6.1' if mode == 'wrong' else '4.19.191-bl8000-0.12' +
+                      VERSION='4.19.191-bl8000-0.12' if mode == 'old' else '6.1' if mode == 'wrong' else '4.19.191-bl8000-0.13' +
                       ('-iram' if mode == 'iram' else '-lab' if mode == 'lab' else ''),
                       UDC='absent' if mode == 'usb' else 'configured',
                       PWM='0' if mode == 'blank' else '96',

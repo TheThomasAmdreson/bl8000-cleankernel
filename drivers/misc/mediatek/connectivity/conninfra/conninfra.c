@@ -183,6 +183,7 @@ int conninfra_pwr_on(enum consys_drv_type drv_type)
 		ret = -EIO;
 	else {
 		c->fw_step = 0;
+		c->fw_eea = false;
 		c->active = true;
 		cancelled = false;
 	}

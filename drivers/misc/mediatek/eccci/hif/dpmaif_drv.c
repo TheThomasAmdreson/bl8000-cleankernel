@@ -539,31 +539,32 @@ unsigned int drv_dpmaif_ul_idle_check(void)
 /*
  * +8fa250..8fa934. One enable bit per aligned 32 MiB window, two
  * windows per register. The hardware has 8-bit selectors, not a 36-bit
- * descriptor address here. Never round a partial final window up.
+ * descriptor address here. A selector translates an address, not an
+ * ownership grant. Require the LK layout and live domain-1 protections
+ * over the entire 512 MiB, including every returned interval.
  */
 int bl_dpmaif_banks(u32 windows[8])
 {
 	phys_addr_t base = 0;
-	u32 size = 0, count, i;
+	u32 i, checked[8] = {};
 	int ret;
 
-	ret = get_md_resv_mem_info(MD_SYS1, &base, &size, NULL, NULL);
-	if (ret)
-		return ret < 0 ? ret : -ENODEV;
-	if (!base || !IS_ALIGNED(base, SZ_32M) || size < SZ_32M ||
-	    base > U32_MAX || size - 1 > U32_MAX - base || size > SZ_512M)
-		return -ERANGE;
-	ret = bl8000_md_bank_permit(base, size);
+	memset(windows, 0, sizeof(checked));
+	if (!bl8000_md_data_enabled())
+		return -EOPNOTSUPP;
+	ret = bl8000_md_verified_remap(&base);
 	if (ret)
 		return ret;
-	memset(windows, 0, 8 * sizeof(*windows));
-	count = size / SZ_32M;
-	for (i = 0; i < count; i++) {
+	if (!base || !IS_ALIGNED(base, SZ_32M) ||
+	    base > U32_MAX || SZ_512M - 1 > U32_MAX - base)
+		return -ERANGE;
+	for (i = 0; i < 2 * ARRAY_SIZE(checked); i++) {
 		phys_addr_t start = base + i * SZ_32M;
 		u32 selector = (start >> 24) | 1;
 
-		windows[i / 2] |= selector << ((i % 2) * 16);
+		checked[i / 2] |= selector << ((i % 2) * 16);
 	}
+	memcpy(windows, checked, sizeof(checked));
 	return 0;
 }
 
@@ -731,13 +732,29 @@ static int start_rx(struct dpmaif_rx_queue *rx)
 	return ret;
 }
 
-int bl_dpmaif_hw_start(struct hif_dpmaif_ctrl *ctrl, const u32 windows[8])
+int bl_dpmaif_hw_start(struct hif_dpmaif_ctrl *ctrl, const u32 windows[8],
+			bool *touched)
 {
+	u32 checked[8];
 	int i, ret;
 
+	ret = bl_dpmaif_banks(checked);
+	if (ret)
+		return ret;
+	if (memcmp(checked, windows, sizeof(checked)))
+		return -ESTALE;
+	ret = bl_dpmaif_claimable();
+	if (ret)
+		return ret;
+	ret = bl8000_md_start_permit(MD_SYS1);
+	if (ret)
+		return ret;
+	/* A failed recheck before the first write must not cause a later
+	 * stop to idle or reset an engine we did not start programming. */
+	*touched = true;
 	DPMA_WRITE_PD_MISC(NRL2_DPMAIF_AP_MISC_CG_EN, 0x7f);
 	drv_dpmaif_dl_set_wdma();
-	ret = program_banks(windows);
+	ret = program_banks(checked);
 	if (ret)
 		return ret;
 	DPMA_WRITE_AO_UL(NRL2_DPMAIF_AO_UL_AP_L1TIMR0, 0x18600);

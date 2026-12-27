@@ -21,7 +21,16 @@
 #include <openssl/bio.h>
 #include <openssl/pem.h>
 #include <openssl/err.h>
+#include <openssl/opensslv.h>
+
+/* OpenSSL 4 removed ENGINE. Extracting a local PEM chain, or an empty
+ * built-in key list, does not use it. Never opt into failing ENGINE stubs.
+ */
+#if !defined(OPENSSL_NO_ENGINE) && !defined(OPENSSL_NO_DEPRECATED_3_0) && \
+	(!defined(OPENSSL_VERSION_MAJOR) || OPENSSL_VERSION_MAJOR < 4)
+#define HAVE_CERT_ENGINE 1
 #include <openssl/engine.h>
+#endif
 
 #define PKEY_ID_PKCS7 2
 
@@ -33,30 +42,30 @@ void format(void)
 	exit(2);
 }
 
+static unsigned long next_cert_error(const char **file, int *line)
+{
+#if defined(OPENSSL_VERSION_MAJOR) && OPENSSL_VERSION_MAJOR >= 3
+	return ERR_get_error_all(file, line, NULL, NULL, NULL);
+#else
+	return ERR_get_error_line(file, line);
+#endif
+}
+
 static void display_openssl_errors(int l)
 {
 	const char *file;
-	char buf[120];
-	int e, line;
-
-	if (ERR_peek_error() == 0)
-		return;
-	fprintf(stderr, "At main.c:%d:\n", l);
-
-	while ((e = ERR_get_error_line(&file, &line))) {
-		ERR_error_string(e, buf);
-		fprintf(stderr, "- SSL %s: %s:%d\n", buf, file, line);
-	}
-}
-
-static void drain_openssl_errors(void)
-{
-	const char *file;
+	char buf[256];
+	unsigned long e;
 	int line;
 
 	if (ERR_peek_error() == 0)
 		return;
-	while (ERR_get_error_line(&file, &line)) {}
+	fprintf(stderr, "At extract-cert.c:%d:\n", l);
+
+	while ((e = next_cert_error(&file, &line))) {
+		ERR_error_string_n(e, buf, sizeof(buf));
+		fprintf(stderr, "- SSL %s: %s:%d\n", buf, file ? file : "?", line);
+	}
 }
 
 #define ERR(cond, fmt, ...)				\
@@ -68,7 +77,6 @@ static void drain_openssl_errors(void)
 		}					\
 	} while(0)
 
-static const char *key_pass;
 static BIO *wb;
 static char *cert_dst;
 int kbuild_verbose;
@@ -91,13 +99,13 @@ int main(int argc, char **argv)
 {
 	char *cert_src;
 
+#if OPENSSL_VERSION_NUMBER < 0x10100000L || defined(LIBRESSL_VERSION_NUMBER)
 	OpenSSL_add_all_algorithms();
 	ERR_load_crypto_strings();
+#endif
 	ERR_clear_error();
 
 	kbuild_verbose = atoi(getenv("KBUILD_VERBOSE")?:"0");
-
-        key_pass = getenv("KBUILD_SIGN_PIN");
 
 	if (argc != 3)
 		format();
@@ -112,6 +120,8 @@ int main(int argc, char **argv)
 		fclose(f);
 		exit(0);
 	} else if (!strncmp(cert_src, "pkcs11:", 7)) {
+#ifdef HAVE_CERT_ENGINE
+		const char *key_pass = getenv("KBUILD_SIGN_PIN");
 		ENGINE *e;
 		struct {
 			const char *cert_id;
@@ -122,11 +132,11 @@ int main(int argc, char **argv)
 		parms.cert = NULL;
 
 		ENGINE_load_builtin_engines();
-		drain_openssl_errors();
+		ERR_clear_error();
 		e = ENGINE_by_id("pkcs11");
 		ERR(!e, "Load PKCS#11 ENGINE");
 		if (ENGINE_init(e))
-			drain_openssl_errors();
+			ERR_clear_error();
 		else
 			ERR(1, "ENGINE_init");
 		if (key_pass)
@@ -134,6 +144,9 @@ int main(int argc, char **argv)
 		ENGINE_ctrl_cmd(e, "LOAD_CERT_CTRL", 0, &parms, NULL, 1);
 		ERR(!parms.cert, "Get X.509 from PKCS#11");
 		write_cert(parms.cert);
+#else
+		errx(1, "PKCS#11 certificate requires a host with OpenSSL ENGINE support");
+#endif
 	} else {
 		BIO *b;
 		X509 *x509;

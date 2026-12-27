@@ -730,8 +730,9 @@ static int status(struct session *s, unsigned int which, struct response *out)
 	unsigned int i;
 	int ret;
 
-	ret = print_reply(out, "radio=attached primary=%u session=%lu malformed=%u stray=%u\n",
-			  s->major, s->generation, s->malformed, s->stray);
+	ret = print_reply(out, "radio=attached primary=%u session=%lu malformed=%u stray=%u "
+			  "ccif_only=%u\n", s->major, s->generation, s->malformed,
+			  s->stray, s->ccif_only ? 1U : 0U);
 	if (ret)
 		return ret;
 	for (i = 1; i <= SLOTS; ++i) {
@@ -781,6 +782,11 @@ int radio_dispatch(struct session *s, const struct request *r, struct response *
 	if (r->op >= OP_DATA_STATUS && r->op <= OP_DATA_DISALLOW) {
 		if (r->op != OP_DATA_STATUS && !valid_slot(r->slot))
 			return -EINVAL;
+		/* Before features(), EDALLOW, APN, network and DNS changes. */
+		if (s->ccif_only) {
+			rc = print_reply(out, "data=unavailable reason=ccif-only\n");
+			return rc ?: (r->op == OP_DATA_STATUS ? 0 : -EOPNOTSUPP);
+		}
 		if (r->op == OP_DATA_ALLOW) {
 			rc = features(s, r->slot);
 			if (rc && !optional(rc))

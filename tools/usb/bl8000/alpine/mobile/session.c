@@ -95,31 +95,50 @@ static unsigned int slot_for_dlci(const struct session *s, int dlci)
 	return 0;
 }
 
-static int kernel_session(unsigned long *generation)
+/* Read a single status line, so a new boot cannot donate its mode to
+ * another generation. No default to packet service for an unknown ABI.
+ */
+int md_ready_identity(const char *text, unsigned long *generation, bool *ccif_only)
 {
-	char text[1024], extra;
+	static const char prefix[] =
+		"lk=verified lk_error=0 stage=ready state=4 ready=1 prepared=1 "
+		"fs=1 power=1 power_error=0 grant=1 session=";
+	const char *mode = strstr(text, " ccif_only=");
+	bool only;
 	unsigned long current;
-	FILE *f;
-	bool ok;
-	char *pos;
+	char extra;
 
-	f = fopen("/sys/kernel/bl8000_md/state", "re");
-	if (!f)
-		return -errno;
-	ok = fgets(text, sizeof(text), f) && strchr(text, '\n') &&
-		strstr(text, " stage=ready state=4 ready=1 ") &&
-		strstr(text, " fs=1 power=1 ") && strstr(text, " cleanup=0 ");
-	fclose(f);
-	if (!ok)
+	if (strncmp(text, prefix, sizeof(prefix) - 1) ||
+	    !strstr(text, " failed_at=none error=0 cleanup=0 "))
 		return -ENOLINK;
-	pos = strstr(text, " session=");
-	if (!pos || sscanf(pos, " session=%lu%c", &current, &extra) != 2 ||
+	if (!mode || (strcmp(mode, " ccif_only=0\n") && strcmp(mode, " ccif_only=1\n")) ||
+	    strchr(text, '\n') != text + strlen(text) - 1 ||
+	    sscanf(text + sizeof(prefix) - 1, "%lu%c", &current, &extra) != 2 ||
 	    extra != ' ' || !current)
 		return -EPROTO;
-	if (*generation && *generation != current)
+	only = !strcmp(mode, " ccif_only=1\n");
+	if (!only && (!strstr(text, " lk_dpmaif=guarded ") ||
+		      !strstr(text, " dma_check=ok dma_error=0 ccif_only=0\n")))
+		return -EPROTO;
+	if (*generation && (*generation != current || *ccif_only != only))
 		return -ESTALE;
 	*generation = current;
+	*ccif_only = only;
 	return 0;
+}
+
+static int kernel_session(struct session *s)
+{
+	char text[1024];
+	FILE *f = fopen("/sys/kernel/bl8000_md/state", "re");
+	int ret;
+
+	if (!f)
+		return -errno;
+	ret = fgets(text, sizeof(text), f) && strchr(text, '\n') ?
+		md_ready_identity(text, &s->generation, &s->ccif_only) : -ENOLINK;
+	fclose(f);
+	return ret;
 }
 
 /* No name, phone number, PLMN, location area or cell identity is kept. */
@@ -392,7 +411,7 @@ int session_attach(struct session *s, unsigned int major, int owner_fd)
 	s->major = major;
 	for (i = 0; i < SLOTS; ++i)
 		reset_slot(&s->slots[i]);
-	ret = kernel_session(&s->generation);
+	ret = kernel_session(s);
 	if (ret)
 		return ret;
 	ret = mark_session(s, owner_fd);
@@ -402,7 +421,7 @@ int session_attach(struct session *s, unsigned int major, int owner_fd)
 	for (i = 1; !ret && i <= SLOTS; ++i)
 		ret = bl_mux_open(&s->mux, bl_radio_slot_dlci(i, major, BL_RADIO_URC));
 	if (!ret)
-		ret = kernel_session(&s->generation);
+		ret = kernel_session(s);
 	if (ret)
 		s->failed = ret;
 	return s->failed;
@@ -491,6 +510,9 @@ int at_request(struct session *s, unsigned int slot, int role, const char *comma
 	*result = (struct at_result){ 0 };
 	if (!valid_slot(slot) || !command || !timeout || timeout > 600000U)
 		return -EINVAL;
+	if (s->ccif_only && (role == BL_RADIO_DATA || role == BL_RADIO_DATA2 ||
+			     role == BL_RADIO_NETAGENT))
+		return -EOPNOTSUPP;
 	p.result = result;
 	p.slot = slot;
 	p.submitting = starts(command, "AT+CMGS=");
@@ -517,7 +539,7 @@ int at_request(struct session *s, unsigned int slot, int role, const char *comma
 	if (n < 2 || n >= sizeof(wire) || strncmp(command, "AT", 2) ||
 	    strpbrk(command, "\r\n"))
 		return -EINVAL;
-	ret = kernel_session(&s->generation);
+	ret = kernel_session(s);
 	if (ret)
 		return s->failed = ret;
 	p.generation = s->slots[slot - 1].generation;

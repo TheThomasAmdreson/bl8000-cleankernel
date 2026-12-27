@@ -13,6 +13,7 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/sizes.h>
+#include <linux/string.h>
 #include <linux/soc/mediatek/mt6877-emi.h>
 #include <linux/soc/mediatek/mt6877-mcupm.h>
 #include <linux/soc/mediatek/mt6877-sspm.h>
@@ -60,6 +61,7 @@ struct mt6877_emimpu {
 	void __iomem *cen;
 	u64 start;
 	u64 end;
+	bool ap_installed;
 };
 
 static DEFINE_MUTEX(emi_lock);
@@ -195,6 +197,144 @@ put:
 }
 #endif
 
+#if defined(CONFIG_MTK_NET_CCMNI)
+/*
+ * Image emimpu_ctrl_show +7fc304..+7fc41c. READ is subcommand 2.
+ * Do not expose a monitor call, a dump or a setter to the modem driver.
+ * A successful LK load alone is insufficient to prove the current policy.
+ */
+struct emi_md_observed {
+	u32 sa, ea, apc[2];
+};
+
+static u32 emi_md_read(unsigned int field, unsigned int id, unsigned int group)
+{
+	struct arm_smccc_res result;
+
+	arm_smccc_smc(EMI_MPU_SMC, 2, field, id, group, 0, 0, 0, &result);
+	return (u32)result.a0;
+}
+
+static void emi_md_read_rule(unsigned int id, struct emi_md_observed *v)
+{
+	v->sa = emi_md_read(0, id, 0);
+	v->ea = emi_md_read(1, id, 0);
+	v->apc[0] = emi_md_read(2, id, 0);
+	v->apc[1] = emi_md_read(2, id, 1);
+}
+
+static int emi_md_policy(const struct mt6877_md_emi_bank *bank,
+			 const struct emi_md_observed *v, const char **reason)
+{
+	const struct mt6877_md_emi_rule *r;
+	u64 limit = (u64)bank->base + SZ_512M;
+	u32 ap[2] = { EMI_LOCK, 0 };
+	unsigned int i, id, seen = 0;
+
+	lockdep_assert_held(&emi_lock);
+	/* The AP policy is the deny-by-default rule for domain 1. Require
+	 * the actual locked range and both complete permission groups.
+	 */
+	*reason = "emi-ap";
+	for (i = 0; i < EMI_DOMAIN_CNT; i++)
+		ap[i / 8] |= ap_apc[i] << (3 * (i % 8));
+	if (v[EMI_REGION_AP].sa ||
+	    v[EMI_REGION_AP].ea != ((emi->end - emi->start) >> EMI_ALIGN) ||
+	    v[EMI_REGION_AP].apc[0] != ap[0] ||
+	    v[EMI_REGION_AP].apc[1] != ap[1] ||
+	    ((ap[0] >> 3) & 7) != 5)
+		return -EACCES;
+
+	for (id = 0; id < EMI_REGION_AP; id++) {
+		u64 first, last;
+		u32 d1;
+
+		*reason = "emi-range";
+		if (v[id].sa > v[id].ea || v[id].ea > v[EMI_REGION_AP].ea)
+			return -ERANGE;
+		first = emi->start + ((u64)v[id].sa << EMI_ALIGN);
+		last = emi->start + ((u64)v[id].ea << EMI_ALIGN) + SZ_64K - 1;
+		if (first >= limit || last < bank->base)
+			continue;
+
+		/* Check every overlapping rule. Do not rely on priority to
+		 * cover a permissive alias over a returned page or DPM.
+		 */
+		*reason = "emi-permission";
+		if ((v[id].apc[0] & GENMASK(30, 24)) ||
+		    (v[id].apc[1] & GENMASK(31, 24)))
+			return -EBADMSG;
+		d1 = (v[id].apc[0] >> 3) & 7;
+		if (d1 == 5)
+			continue;
+		*reason = "emi-owner";
+		if (id >= 10 && id <= 16)
+			i = id - 10;
+		else if (id == 22)
+			i = 7;
+		else
+			return -EACCES;
+		r = &bank->rules[i];
+		if (r->id != id || r->first != first || r->last != last ||
+		    first < bank->base || last >= limit)
+			return -ERANGE;
+		*reason = "emi-lock";
+		if (!(v[id].apc[0] & EMI_LOCK))
+			return -EACCES;
+		*reason = "emi-permission";
+		if (v[id].apc[0] != r->apc[0] || v[id].apc[1] != r->apc[1] ||
+		    (d1 != 0 && d1 != 4))
+			return -EACCES;
+		seen |= BIT(i);
+	}
+	if (seen != GENMASK(ARRAY_SIZE(bank->rules) - 1, 0)) {
+		*reason = "emi-coverage";
+		return -ENODATA;
+	}
+	*reason = "ok";
+	return 0;
+}
+
+/* Process context only. Check both full snapshots while the other
+ * board EMI clients are excluded. Neither read path changes any APC.
+ */
+int mt6877_emi_verify_md(const struct mt6877_md_emi_bank *bank, const char **reason)
+{
+	struct emi_md_observed snapshot[EMI_REGION_AP + 1], again;
+	unsigned int i;
+	int ret = -ENODEV;
+
+	if (!reason || !bank)
+		return -EINVAL;
+	*reason = "emi-unready";
+	if (in_interrupt() || irqs_disabled() || in_atomic())
+		return -EWOULDBLOCK;
+	mutex_lock(&emi_lock);
+	if (!emi || !emi->ap_installed)
+		goto out;
+	if (bank->base < emi->start || !IS_ALIGNED(bank->base, SZ_32M) ||
+	    (u64)bank->base + SZ_512M - 1 > min_t(u64, emi->end, U32_MAX)) {
+		*reason = "emi-range";
+		ret = -ERANGE;
+		goto out;
+	}
+	for (i = 0; i < ARRAY_SIZE(snapshot); i++)
+		emi_md_read_rule(i, &snapshot[i]);
+	for (i = 0; i < ARRAY_SIZE(snapshot); i++) {
+		emi_md_read_rule(i, &again);
+		if (memcmp(&again, &snapshot[i], sizeof(again))) {
+			*reason = "emi-changed";
+			ret = -EAGAIN;
+			goto out;
+		}
+	}
+	ret = emi_md_policy(bank, snapshot, reason);
+out:
+	mutex_unlock(&emi_lock);
+	return ret;
+}
+#endif
+
 /* Device registration and the service handshakes may complete after the
  * factory late_initcall boundary. Serialize all three events. Never repeat
  * partially accepted firmware commands just because another client binds.
@@ -219,6 +359,7 @@ static int emi_apply_due_locked(void)
 	if (ap_due && !(attempted & BIT(EMI_REGION_AP))) {
 		attempted |= BIT(EMI_REGION_AP);
 		ap = emi_set_region(EMI_REGION_AP, emi->start, emi->end, ap_apc);
+		emi->ap_installed = !ap;
 	}
 	if (cpu || sys || ap)
 		dev_err(emi->dev, "EMI setup: MCUPM %d SSPM %d AP %d\n",

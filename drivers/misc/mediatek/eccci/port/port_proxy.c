@@ -370,9 +370,11 @@ static int register_ports(void)
 		}
 	}
 #ifdef CONFIG_MTK_NET_CCMNI
-	ret = bl8000_ccmni_init();
-	if (ret)
-		goto unwind;
+	if (bl8000_md_data_enabled()) {
+		ret = bl8000_ccmni_init();
+		if (ret)
+			goto unwind;
+	}
 #endif
 	return 0;
 unwind:
@@ -393,6 +395,11 @@ int bl8000_ports_begin(void)
 		return -EBUSY;
 	if (!port_class)
 		return register_ports();
+#ifdef CONFIG_MTK_NET_CCMNI
+	/* A previous CCIF-only session may already own the char devices. */
+	if (bl8000_md_data_enabled())
+		return bl8000_ccmni_init();
+#endif
 	return 0;
 }
 

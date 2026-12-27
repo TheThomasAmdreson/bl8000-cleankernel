@@ -74,7 +74,13 @@ struct md_check_header_v6 {
 	unsigned int ramdisk_offset;
 	unsigned int ramdisk_size;
 
-	unsigned char reserved_1[144];
+	/* LK +4eedc..4eefa, +4e55c and +230ba..230ee. */
+	unsigned int drdi_offset, drdi_size;
+	unsigned int drdi_aux_offset, drdi_aux_size;
+	unsigned int amms_pos_size, consys_size, udc_support;
+	unsigned int reserved_188;
+	unsigned int nv_cache_size;
+	unsigned char reserved_1[108];
 
 	/* the size of this structure */
 	unsigned int  size;

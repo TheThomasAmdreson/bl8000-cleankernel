@@ -18,8 +18,8 @@ fi
 [ "$(id -u)" = 0 ] || stop 'Use the trusted local ACM console.'
 [ "$(uname -m)" = aarch64 ] || stop 'Expected ARM64.'
 case "$(uname -r)" in
-    4.19.191-bl8000-0.12|4.19.191-bl8000-0.12-iram) ;;
-    *) stop 'Use the matching BL8000 0.12 build.' ;;
+    4.19.191-bl8000-0.13|4.19.191-bl8000-0.13-iram) ;;
+    *) stop 'Use the matching BL8000 0.13 build.' ;;
 esac
 [ -d "$dir" ] && [ ! -L "$dir" ] || stop 'No private runtime directory.'
 cd "$dir"

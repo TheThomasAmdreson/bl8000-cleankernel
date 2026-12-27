@@ -12,5 +12,33 @@ int bl8000_nv_md_release(struct bl_nv_session *session);
 
 /* Separate kernel-only Wi-Fi consumer. No user ioctl for this record. */
 #define BL8000_WIFI_CAL_SIZE 6144U
-int bl8000_nv_wifi_read(void *out, size_t bytes);
+/* Immutable tokens only. No volume offsets, file names, transfer contents
+ * or command result words leave the reader. The caller owns this value.
+ */
+struct bl_nv_failure {
+	const char *step;
+	const char *detail;
+	int error;
+};
+
+/* The owning layer serializes this first-error latch. */
+static inline int bl_nv_fail(struct bl_nv_failure *first, const char *step,
+			     const char *detail, int error)
+{
+	if (error && !first->error) {
+		first->step = step;
+		first->detail = detail;
+		first->error = error;
+	}
+	return error;
+}
+
+int bl8000_nv_wifi_read_status(void *out, size_t bytes, struct bl_nv_failure *first);
+
+static inline int bl8000_nv_wifi_read(void *out, size_t bytes)
+{
+	struct bl_nv_failure first = {};
+
+	return bl8000_nv_wifi_read_status(out, bytes, &first);
+}
 #endif

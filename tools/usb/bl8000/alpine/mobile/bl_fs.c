@@ -84,7 +84,7 @@ struct object {
 	char name[FS_MAX_NAME + 1];
 	int parent;
 	bool directory, readonly, live;
-	unsigned int source; /* V151 manifest index + 1 until first data access */
+	unsigned int source; /* V151/V155.P4 manifest index + 1 until first access */
 	uint32_t size;
 	time_t modified, accessed, changed;
 };
@@ -324,7 +324,7 @@ static off_t where(int id, uint32_t offset)
 }
 
 /* NV_FETCH accepts a numeric ID only after the kernel saw a valid open
- * for this exact V151 record on the same CCCI stream. The private sparse
+ * for this exact record on the same CCCI stream. The private sparse
  * inode is the sole writable destination. No Linux path is built from MD. */
 static int materialize(struct bl_fs_private *p, int id)
 {

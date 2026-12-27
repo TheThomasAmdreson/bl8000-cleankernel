@@ -38,6 +38,8 @@ enum bl8000_wlan_stage {
 	BL_WLAN_RESET,
 	BL_WLAN_OFF,
 };
+/* Return the driver errno and stage from one status-lock acquisition. */
+int bl8000_wlan_snapshot(unsigned int *stage);
 int bl8000_wlan_last_error(void);
 enum bl8000_wlan_stage bl8000_wlan_last_stage(void);
 
@@ -56,6 +58,7 @@ void bl8000_wlan_reset_live(bool live);
 int bl8000_wlan_cal_prepare(void);
 void bl8000_wlan_cal_clear(void);
 int bl8000_wlan_fw_prepare(struct device *dev);
+bool bl8000_wlan_fw_emi(u32 dest, u32 len);
 void bl8000_wlan_fw_release(void);
 int bl8000_wlan_wmmcu_load(void);
 int bl8000_wlan_vfe_enable(struct ADAPTER *ad);

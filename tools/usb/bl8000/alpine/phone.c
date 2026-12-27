@@ -287,7 +287,8 @@ int main(int argc, char **argv)
 	puts("phone sleep [auto|off|once] (battery only, screen off, Power or USB wake)");
 	puts("phone audio [status|record SECONDS [0|6|12|18]|receiver [louder]|speaker|discard] (1..30 s)");
 	puts("phone sim (board wiring and shared tray; card status requires the modem)");
-	puts("phone modem [status|start /run/<private-root>|check-nvdata|start-nvdata|ping|stop]");
+	puts("phone modem [status|check-dma|check-nvdata|start-nvdata|start-ccif-nvdata|ping|stop]");
+	puts("phone modem {start|start-ccif} /run/<private-root>");
 	puts("phone radio start PRIMARY | status [SLOT] | probe [SLOT] | stop");
 	puts("phone radio access SLOT (read registration, NR option and packet bearer)");
 	puts("phone radio on 1|2|both | off | auto SLOT | modes SLOT | mode SLOT ANDROID_ID");

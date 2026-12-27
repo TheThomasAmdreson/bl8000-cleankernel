@@ -19,13 +19,31 @@
 данные SIM, папки калибровки и личные сообщения.
 [Условия запуска](../../../../Documentation/bl8000/md1.rst).
 
+В 0.13 `lk_error` показывает результат передачи от LK. Общий `error=0`
+при `lk_error=-8` не подтверждает готовность. `phone modem check-dma`
+выполняют отдельно на остановленном модеме. Сборщик лишь получает
+последние `dma_check` и `dma_error`. Значение `ccif_only=1` означает
+отдельный сеанс без мобильных данных. Расшифровка есть в
+[описании передачи от загрузчика](../../../../Documentation/bl8000/md-lk.rst).
+
 ## Wi-Fi с 0.10.5
 
 В отчёт входит строка `phone wifi` с состоянием WMT. Команда не запускает поиск сетей и не читает калибровку. Если подключение уже было запрошено, отдельно можно записать вывод `phone wifi link`. Не передавайте пароль, имя сети или конфигурацию точки доступа.
 
 ## GPU с 0.11.1
 
-Сборщик 0.12 читает `phone gpu` и `phone gpu limits`. Эти строки показывают состояние, частоту и снимок тепловых ограничений. Сборщик не запускает GPU, не запрашивает измерений PMIC и не открывает `/dev/mali0`. Команды `phone gpu budget` и `phone gpu info` остаются ручными.
+Сборщик 0.13 читает `phone gpu` и `phone gpu limits`. Эти строки показывают состояние, частоту и снимок тепловых ограничений. Сборщик не запускает GPU, не запрашивает измерений PMIC и не открывает `/dev/mali0`. Команды `phone gpu budget` и `phone gpu info` остаются ручными.
+
+## Что сохранить при отказе в 0.13
+
+При отказе Mali сохраните `reason`, `error`, `cleanup_error`, `opp_table` и
+`power_step`. Для Wi-Fi важны `attempt`, `first_step`, `first_error`,
+`first_driver`, `nv_step` и `nv_error`. Снимок полезен до новой попытки
+запуска, пока сохранилась первая причина. Для `phone usb-meter` при ошибке
+сохраните также `channel`, `detail` и `cleanup`. При `blocked=1` прекратите
+активные измерения. Для переноса одного показания в отчёт достаточно
+`phone-collect --meter`. Команда `phone usb-meter` отдельно запустит
+ещё одно измерение.
 
 В `phone sleep` начиная с 0.11.7 строка `preflight owner` помогает выяснить, удерживает ли систему модем или GPU. Состояние `none` не гарантирует вход в сон.
 
@@ -107,7 +125,7 @@ put phone-collect.sh /home/lab/phone-collect.sh
     dir=$(mktemp -d /run/collect.XXXXXX)
     cp /home/lab/phone-collect.sh "$dir/collect"
     cd "$dir"
-    echo '26113ae4bb442352e7628e01ddf6588595d1cbf4d372ba6a9d156d8e2401fb8f  collect' | sha256sum -c -
+    echo 'ba62ed166a27ff2e2e07c796047bf4e88bdea673a465d5ed8316b6494b99ba6e  collect' | sha256sum -c -
     sh ./collect
 )
 ```

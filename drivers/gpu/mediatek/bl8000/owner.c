@@ -339,6 +339,7 @@ static int bl_start(void)
 	dynamic = false;
 	phase = BL_STARTING;
 	reason = "silicon";
+	domain.power_step = "none";
 	ret = bl_gpu_policy_init(&policy);
 	if (ret)
 		return bl_stop(reason, ret);
@@ -505,10 +506,12 @@ static ssize_t state_show(struct kobject *kobj, struct kobj_attribute *attr,
 	}
 	len = scnprintf(buf, PAGE_SIZE,
 			"state=%s mode=%s clients=%u khz=%u ceiling_khz=%u "
-			"dynamic_mw=%u reason=%s error=%d cleanup_error=%d\n",
+			"dynamic_mw=%u reason=%s error=%d cleanup_error=%d "
+			"opp_table=%u power_step=%s\n",
 			state, dynamic ? "auto" : "min", n,
 			last_load.current_khz, cap, last_load.dynamic_mw,
-			reason, last_error, cleanup_error);
+			reason, last_error, cleanup_error, policy.table_id,
+			domain.power_step ?: "none");
 	mutex_unlock(&owner_lock);
 	return len;
 }

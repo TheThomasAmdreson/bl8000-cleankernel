@@ -24,6 +24,7 @@
 #include <linux/suspend.h>
 #include <asm/unaligned.h>
 #include <scsi/scsi.h>
+#include <scsi/scsi_common.h>
 #include <scsi/scsi_device.h>
 #include <scsi/scsi_host.h>
 #include "ufshcd.h"
@@ -33,6 +34,9 @@
 #define BL_USER_LUN		2U
 #define BL_SECTOR		SZ_4K
 #define BL_CAPACITY_LEN		32U
+#define BL_CAPACITY10_LEN	8U
+#define BL_CAPACITY_RESET_LIMIT	10U
+#define BL_READY_LIMIT		3U
 #define BL_TIMEOUT		(10 * HZ)
 #define BL_IO_BATCH		16U
 
@@ -56,7 +60,8 @@ struct bl_nv_lun_private {
 	u8 *sector;
 	u64 disk_last;
 	u64 first, last, bytes;
-	bool bound;
+	bool bound, capacity10, read10;
+	const char *step;
 	int error;
 };
 
@@ -69,10 +74,16 @@ struct bl_nv_table {
 static DEFINE_MUTEX(bl_nv_mutex);
 static struct bl_nv_lun_private *bl_nv_owner;
 
+static int nv_problem(struct bl_nv_lun_private *d, const char *detail, int error)
+{
+	lockdep_assert_held(&bl_nv_mutex);
+	return bl_nv_fail(&d->owner->first, d->step, detail, error);
+}
+
 /*
  * 4.19's ufshcd_transfer_rsp_status() passes the SCSI status through,
  * but does not set scsi_get_resid() from UPIU DW3. Observe only the
- * synchronous read in progress. Never change the response, request,
+ * synchronous readiness check or read. Never change the response, request,
  * command, error handler or residual of any SCSI command.
  *
  * The reader mutex serializes transactions. Completion takes only this
@@ -81,13 +92,22 @@ static struct bl_nv_lun_private *bl_nv_owner;
  * selecting either response. Do not match SG pages: blk_rq_map_kern()
  * can use a bounce page for a 32-byte READ CAPACITY.
  */
+enum nv_response {
+	NV_NO_RESPONSE,
+	NV_MULTIPLE,
+	NV_BAD_UPIU,
+	NV_RESIDUAL,
+	NV_BAD_SENSE,
+	NV_CHECK,
+	NV_COMPLETE,
+};
+
 static DEFINE_SPINLOCK(nv_reply_lock);
 static struct scsi_device *nv_waiting;
 static struct {
 	u8 cdb[16];
 	unsigned int length;
-	bool seen;
-	bool full;
+	enum nv_response observed;
 } nv_reply;
 
 static void nv_expect(struct scsi_device *sdev, const u8 *cdb, unsigned int len)
@@ -98,51 +118,104 @@ static void nv_expect(struct scsi_device *sdev, const u8 *cdb, unsigned int len)
 	spin_lock_irqsave(&nv_reply_lock, flags);
 	memcpy(nv_reply.cdb, cdb, sizeof(nv_reply.cdb));
 	nv_reply.length = len;
-	nv_reply.seen = false;
-	nv_reply.full = false;
+	nv_reply.observed = NV_NO_RESPONSE;
 	WRITE_ONCE(nv_waiting, sdev);
 	spin_unlock_irqrestore(&nv_reply_lock, flags);
+}
+
+/* ufshcd.c sends the CDB zero-padded to 16 bytes. Check the actual
+ * UPIU, not just the original SCSI request. The response must belong
+ * to this task and carry neither an error response nor a residual.
+ */
+static enum nv_response nv_observe(const struct ufshcd_lrb *lrb)
+{
+	const struct utp_upiu_req *req = lrb->ucd_req_ptr;
+	const struct utp_upiu_rsp *rsp = lrb->ucd_rsp_ptr;
+	u8 flags = nv_reply.length ? UPIU_CMD_FLAGS_READ : UPIU_CMD_FLAGS_NONE;
+	u32 header, result, segment;
+	const u8 *sense;
+	u16 len;
+
+	if (!req || !rsp ||
+	    req->header.dword_0 != UPIU_HEADER_DWORD(UPIU_TRANSACTION_COMMAND,
+			flags, BL_USER_LUN, lrb->task_tag) ||
+	    req->header.dword_1 || req->header.dword_2 ||
+	    be32_to_cpu(req->sc.exp_data_transfer_len) != nv_reply.length ||
+	    memcmp(req->sc.cdb, nv_reply.cdb, sizeof(nv_reply.cdb)))
+		return NV_BAD_UPIU;
+	header = be32_to_cpu(rsp->header.dword_0);
+	result = be32_to_cpu(rsp->header.dword_1) & MASK_RSP_UPIU_RESULT;
+	segment = be32_to_cpu(rsp->header.dword_2) & MASK_RSP_UPIU_DATA_SEG_LEN;
+	if ((header >> 24) != UPIU_TRANSACTION_RESPONSE ||
+	    (header & 0xff) != (u32)lrb->task_tag ||
+	    (be32_to_cpu(rsp->header.dword_2) >> 24))
+		return NV_BAD_UPIU;
+	if ((header & GENMASK(23, 16)) || rsp->sr.residual_transfer_count)
+		return NV_RESIDUAL;
+	if (result == SAM_STAT_GOOD)
+		return (segment || rsp->sr.sense_data_len) ? NV_BAD_UPIU : NV_COMPLETE;
+	if (be32_to_cpu(rsp->header.dword_1) != SAM_STAT_CHECK_CONDITION)
+		return NV_BAD_UPIU;
+
+	/* The SCSI core normalizes the sense separately. A short prefix
+	 * must never imply a zero ASCQ, nor can deferred sense authorize
+	 * another command. No data from the response is retained here.
+	 */
+	len = be16_to_cpu(rsp->sr.sense_data_len);
+	sense = rsp->sr.sense_data;
+	if (len < 8 || len > sizeof(rsp->sr.sense_data) || segment != (u32)len + 2 ||
+	    8 + sense[7] > len)
+		return NV_BAD_SENSE;
+	switch (sense[0] & 0x7f) {
+	case 0x70:
+		if (len < 14 || sense[7] < 6 || (sense[2] & 0xe0))
+			return NV_BAD_SENSE;
+		break;
+	case 0x72:
+		break;
+	default:
+		return NV_BAD_SENSE;
+	}
+	return NV_CHECK;
 }
 
 void bl_nv_lun_response(const struct ufshcd_lrb *lrb)
 {
 	struct scsi_device *expected = READ_ONCE(nv_waiting);
-	const struct utp_upiu_rsp *rsp;
 	struct scsi_cmnd *cmd;
 	unsigned long flags;
 
 	if (!expected || !lrb || lrb->lun != BL_USER_LUN || !lrb->cmd)
 		return;
 	cmd = lrb->cmd;
-	if (cmd->device != expected || cmd->sc_data_direction != DMA_FROM_DEVICE ||
-	    cmd->cmd_len != sizeof(nv_reply.cdb) || !cmd->cmnd || !cmd->request ||
+	if (cmd->device != expected || !cmd->cmnd || !cmd->request ||
 	    !blk_rq_is_passthrough(cmd->request))
 		return;
 	spin_lock_irqsave(&nv_reply_lock, flags);
 	if (cmd->device == nv_waiting && scsi_bufflen(cmd) == nv_reply.length &&
-	    !memcmp(cmd->cmnd, nv_reply.cdb, sizeof(nv_reply.cdb))) {
-		rsp = lrb->ucd_rsp_ptr;
-		/* Only an ordinary, unflagged, complete GOOD response. */
-		nv_reply.full = !nv_reply.seen && rsp &&
-			!(be32_to_cpu(rsp->header.dword_0) & GENMASK(23, 16)) &&
-			!(be32_to_cpu(rsp->header.dword_1) & MASK_RSP_UPIU_RESULT) &&
-			!be32_to_cpu(rsp->sr.residual_transfer_count);
-		nv_reply.seen = true;
-	}
+	    (nv_reply.length ?
+	     (cmd->sc_data_direction == DMA_FROM_DEVICE &&
+	      (cmd->cmd_len == 10 || cmd->cmd_len == sizeof(nv_reply.cdb))) :
+	     (cmd->sc_data_direction == DMA_NONE && cmd->cmd_len == 6 &&
+	      nv_reply.cdb[0] == TEST_UNIT_READY)) &&
+	    cmd->cmd_len == COMMAND_SIZE(nv_reply.cdb[0]) &&
+	    !memcmp(cmd->cmnd, nv_reply.cdb, cmd->cmd_len))
+		nv_reply.observed = nv_reply.observed == NV_NO_RESPONSE ?
+				    nv_observe(lrb) : NV_MULTIPLE;
 	spin_unlock_irqrestore(&nv_reply_lock, flags);
 }
 
-static bool nv_received(void)
+static enum nv_response nv_received(void)
 {
 	unsigned long flags;
-	bool ok;
+	enum nv_response observed;
 
 	spin_lock_irqsave(&nv_reply_lock, flags);
 	WRITE_ONCE(nv_waiting, NULL);
-	ok = nv_reply.seen && nv_reply.full;
+	observed = nv_reply.observed;
 	memzero_explicit(&nv_reply, sizeof(nv_reply));
 	spin_unlock_irqrestore(&nv_reply_lock, flags);
-	return ok;
+	return observed;
 }
 
 static bool nv_running(void)
@@ -279,22 +352,26 @@ static int nv_begin(struct bl_nv_lun_private *d)
 {
 	struct device *dev = &d->pdev->dev;
 	struct ufs_hba *hba;
+	const char *detail = "ufs_controller";
 	int ret;
 
 	if (!nv_running())
-		return -EHOSTDOWN;
+		return nv_problem(d, "ufs_pm", -EHOSTDOWN);
 	if (!device_trylock(dev))
-		return -EBUSY;
+		return nv_problem(d, "ufs_busy", -EBUSY);
 	ret = nv_controller(d);
 	if (ret)
 		goto unlock_device;
+	detail = "ufs_busy";
 	if (!mutex_trylock(&d->host->scan_mutex)) {
 		ret = -EBUSY;
 		goto unlock_device;
 	}
+	detail = "ufs_device";
 	ret = nv_device(d);
 	if (ret)
 		goto unlock_host;
+	detail = "ufs_pm";
 	if (!pm_runtime_enabled(dev)) {
 		ret = -EHOSTDOWN;
 		goto unlock_host;
@@ -304,9 +381,11 @@ static int nv_begin(struct bl_nv_lun_private *d)
 		pm_runtime_put_noidle(dev);
 		goto unlock_host;
 	}
+	detail = "scsi_pm";
 	ret = scsi_autopm_get_device(d->sdev);
 	if (ret)
 		goto put_hba;
+	detail = "ufs_ready";
 	hba = shost_priv(d->host);
 	if (!nv_running() || !hba->is_powered || hba->pm_op_in_progress ||
 	    hba->is_sys_suspended || hba->eh_flags ||
@@ -314,9 +393,11 @@ static int nv_begin(struct bl_nv_lun_private *d)
 		ret = -EHOSTDOWN;
 		goto put_scsi;
 	}
+	detail = "ufs_hold";
 	ret = ufshcd_hold(hba, false);
 	if (ret)
 		goto put_scsi;
+	detail = "ufs_ready";
 	ret = nv_ready(d);
 	if (!ret)
 		return 0;
@@ -330,7 +411,7 @@ unlock_host:
 	mutex_unlock(&d->host->scan_mutex);
 unlock_device:
 	device_unlock(dev);
-	return ret;
+	return nv_problem(d, detail, ret);
 }
 
 static void nv_end(struct bl_nv_lun_private *d)
@@ -345,53 +426,192 @@ static void nv_end(struct bl_nv_lun_private *d)
 	device_unlock(dev);
 }
 
+static const char *nv_io_detail(enum nv_response observed, int result,
+				int residual)
+{
+	switch (observed) {
+	case NV_MULTIPLE:
+		return "upiu_duplicate";
+	case NV_BAD_UPIU:
+		return "upiu_invalid";
+	case NV_RESIDUAL:
+		return "upiu_short";
+	case NV_BAD_SENSE:
+		return "upiu_sense";
+	default:
+		break;
+	}
+	if (result && (host_byte(result) == DID_TIME_OUT ||
+		       driver_byte(result) == DRIVER_TIMEOUT))
+		return "scsi_timeout";
+	if (observed == NV_NO_RESPONSE &&
+	    (!result || result == ((DRIVER_SENSE << 24) | SAM_STAT_CHECK_CONDITION)))
+		return "upiu_missing";
+	if (result)
+		return "scsi_status";
+	return residual ? "scsi_resid" : "scsi_mismatch";
+}
+
+/* Initial geometry only. RC10 has no PROT_EN field, so the cached
+ * INQUIRY must already exclude protection. Do not request new data.
+ */
+static bool nv_capacity10_allowed(const struct scsi_device *sdev)
+{
+	return sdev->inquiry && sdev->inquiry_len >= 6 &&
+	       sdev->scsi_level > SCSI_2 && !(sdev->inquiry[5] & BIT(0));
+}
+
+static bool nv_current_check(enum nv_response observed, int result, int residual,
+			     const struct scsi_sense_hdr *sense)
+{
+	return observed == NV_CHECK && !residual &&
+	       result == ((DRIVER_SENSE << 24) | SAM_STAT_CHECK_CONDITION) &&
+	       (sense->response_code == 0x70 || sense->response_code == 0x72) &&
+	       !sense->ascq;
+}
+
+/* Image +831d4..+8329c issues TEST UNIT READY before capacity.
+ * There is no sd_revalidate_disk in this profile. A reset can leave
+ * a UNIT ATTENTION on LU2 even after another LU has been checked.
+ * No data phase, START STOP UNIT, spin-up or change of power policy.
+ */
+static int nv_unit_ready(struct bl_nv_lun_private *d)
+{
+	static const u8 cdb[16] = { TEST_UNIT_READY };
+	unsigned int i;
+
+	if (d->disk_last || d->bound)
+		return nv_problem(d, "bounds", -EPERM);
+	for (i = 0; i < BL_READY_LIMIT; i++) {
+		struct scsi_sense_hdr sense = {};
+		enum nv_response observed;
+		int residual = -1;
+		int ret = nv_ready(d);
+
+		if (ret)
+			return nv_problem(d, "ufs_ready", ret);
+		nv_expect(d->sdev, cdb, 0);
+		ret = scsi_execute(d->sdev, cdb, DMA_NONE, NULL, 0, NULL, &sense,
+				   BL_TIMEOUT, 0, REQ_FAILFAST_MASK, 0, &residual);
+		observed = nv_received();
+		if (!ret && !residual && observed == NV_COMPLETE)
+			return nv_problem(d, "ufs_ready", nv_ready(d));
+		if (!nv_current_check(observed, ret, residual, &sense) ||
+		    sense.sense_key != UNIT_ATTENTION || sense.asc != 0x29)
+			return nv_problem(d, nv_io_detail(observed, ret, residual),
+					  ret < 0 ? ret : -EIO);
+	}
+	return nv_problem(d, "scsi_reset", -EIO);
+}
+
 /*
- * +84d2c..+84d70 uses SERVICE_ACTION_IN_16, action 0x10 and 32 bytes.
- * Use the SCSI core, not the host's MMIO or a user passthrough ioctl.
- * Only this function constructs CDBs. The staging block is kmalloc'ed,
- * never a stack, caller or vmalloc address handed to the DMA API.
+ * Image +84d24..+84dd0 (UA reset), +83568..+83590 (RC16 -> RC10),
+ * +81f5c..+8209c (READ16/10). LK +667f4..+66834 requests RC10 and
+ * +6689e..+668d0 uses READ10 with a 4 KiB logical block.
+ * Neither command width authorizes a different device or extent.
+ * No generic retry on an I/O error and no replay after a media change.
  */
 static int nv_transfer(struct bl_nv_lun_private *d, bool capacity, u64 lba)
 {
-	u8 cdb[16] = {};
-	unsigned int len;
-	int residual, ret;
+	bool ten = !capacity && d->read10;
+	unsigned int resets = 0;
+	const char *detail;
+	int ret;
 
 	if (capacity) {
 		if (lba || d->disk_last || d->bound)
-			return -EPERM;
-		cdb[0] = SERVICE_ACTION_IN_16;
-		cdb[1] = SAI_READ_CAPACITY_16;
-		len = BL_CAPACITY_LEN;
-		put_unaligned_be32(len, cdb + 10);
+			return nv_problem(d, "bounds", -EPERM);
 	} else {
 		if (!d->disk_last || lba > d->disk_last)
-			return -ERANGE;
+			return nv_problem(d, "bounds", -ERANGE);
 		if (d->bound) {
 			if (lba < d->first || lba > d->last)
-				return -ERANGE;
+				return nv_problem(d, "bounds", -ERANGE);
 		} else if (lba > 1 + BL_GPT_BLOCKS &&
 			   lba < d->disk_last - BL_GPT_BLOCKS) {
-			/* Before binding: protective MBR and the two GPT areas. */
-			return -EPERM;
+			return nv_problem(d, "bounds", -EPERM);
 		}
-		cdb[0] = READ_16;
-		put_unaligned_be64(lba, cdb + 2);
-		put_unaligned_be32(1, cdb + 10);
-		len = BL_SECTOR;
 	}
-	ret = nv_ready(d);
-	if (ret)
-		return ret;
-	memset(d->sector, 0, BL_SECTOR);
-	residual = len;
-	nv_expect(d->sdev, cdb, len);
-	ret = scsi_execute(d->sdev, cdb, DMA_FROM_DEVICE, d->sector, len,
-			   NULL, NULL, BL_TIMEOUT, 0, REQ_FAILFAST_MASK, 0, &residual);
-	memzero_explicit(cdb, sizeof(cdb));
-	if (!nv_received() || ret || residual)
-		return -EIO;
-	return nv_ready(d);
+
+	for (;;) {
+		struct scsi_sense_hdr sense = {};
+		enum nv_response observed;
+		u8 cdb[16] = {};
+		unsigned int len;
+		int residual;
+
+		ret = nv_ready(d);
+		if (ret)
+			return nv_problem(d, "ufs_ready", ret);
+		if (capacity) {
+			cdb[0] = ten ? READ_CAPACITY : SERVICE_ACTION_IN_16;
+			len = ten ? BL_CAPACITY10_LEN : BL_CAPACITY_LEN;
+			if (!ten) {
+				cdb[1] = SAI_READ_CAPACITY_16;
+				put_unaligned_be32(len, cdb + 10);
+			}
+		} else {
+			len = BL_SECTOR;
+			if (ten) {
+				if (d->disk_last >= U32_MAX || lba >= U32_MAX)
+					return nv_problem(d, "bounds", -ERANGE);
+				cdb[0] = READ_10;
+				put_unaligned_be32((u32)lba, cdb + 2);
+				put_unaligned_be16(1, cdb + 7);
+			} else {
+				cdb[0] = READ_16;
+				put_unaligned_be64(lba, cdb + 2);
+				put_unaligned_be32(1, cdb + 10);
+			}
+		}
+
+		memset(d->sector, 0, BL_SECTOR);
+		residual = len;
+		nv_expect(d->sdev, cdb, len);
+		ret = scsi_execute(d->sdev, cdb, DMA_FROM_DEVICE, d->sector, len,
+				   NULL, &sense, BL_TIMEOUT, 0, REQ_FAILFAST_MASK,
+				   0, &residual);
+		memzero_explicit(cdb, sizeof(cdb));
+		observed = nv_received();
+		if (!ret && !residual && observed == NV_COMPLETE) {
+			if (capacity)
+				d->capacity10 = ten;
+			else
+				d->read10 = ten;
+			return nv_problem(d, "ufs_ready", nv_ready(d));
+		}
+		memzero_explicit(d->sector, BL_SECTOR);
+		detail = nv_io_detail(observed, ret, residual);
+		/* The midlayer sets DRIVER_SENSE in scsi_finish_command.
+		 * Accept only a complete, matched CHECK CONDITION with a
+		 * current, well-formed sense header. No retry on ASC 24h
+		 * (invalid field in CDB), host failure or ambiguous transfer.
+		 */
+		if (!nv_current_check(observed, ret, residual, &sense))
+			break;
+		if (sense.sense_key == UNIT_ATTENTION && sense.asc == 0x29) {
+			if (capacity && ++resets < BL_CAPACITY_RESET_LIMIT)
+				continue;
+			detail = "scsi_reset";
+			break;
+		}
+		if (sense.sense_key == ILLEGAL_REQUEST && sense.asc == 0x20) {
+			/* Only the initial geometry or the first, protective
+			 * MBR read may negotiate a shorter command. Never
+			 * change formats in the middle of an accepted table.
+			 */
+			if (!ten && (capacity ? nv_capacity10_allowed(d->sdev) :
+				     !d->bound && !lba && d->disk_last < U32_MAX)) {
+				ten = true;
+				continue;
+			}
+			detail = "scsi_opcode";
+		} else if (sense.sense_key == ILLEGAL_REQUEST && sense.asc == 0x24) {
+			detail = "scsi_field";
+		}
+		break;
+	}
+	return nv_problem(d, detail, ret < 0 ? ret : -EIO);
 }
 
 static int nv_geometry(struct bl_nv_lun_private *d)
@@ -402,14 +622,22 @@ static int nv_geometry(struct bl_nv_lun_private *d)
 	ret = nv_transfer(d, true, 0);
 	if (ret)
 		return ret;
-	last = get_unaligned_be64(d->sector);
-	/* Require the LK sector size, no extra protection information and
-	 * enough space for the two independent GPT copies and user data.
-	 */
-	if (get_unaligned_be32(d->sector + 8) != BL_SECTOR || (d->sector[12] & 1))
-		return -EOPNOTSUPP;
+	if (d->capacity10) {
+		last = get_unaligned_be32(d->sector);
+		/* A saturated RC10 cannot establish the backup GPT address. */
+		if (last == U32_MAX)
+			return nv_problem(d, "capacity_limit", -EOVERFLOW);
+		if (get_unaligned_be32(d->sector + 4) != BL_SECTOR)
+			return nv_problem(d, "block_size", -EOPNOTSUPP);
+	} else {
+		last = get_unaligned_be64(d->sector);
+		if (get_unaligned_be32(d->sector + 8) != BL_SECTOR)
+			return nv_problem(d, "block_size", -EOPNOTSUPP);
+		if (d->sector[12] & 1)
+			return nv_problem(d, "protection", -EOPNOTSUPP);
+	}
 	if (last < 3 + 2 * BL_GPT_BLOCKS || last >= U64_MAX / BL_SECTOR)
-		return -ERANGE;
+		return nv_problem(d, "capacity_limit", -ERANGE);
 	d->disk_last = last;
 	return 0;
 }
@@ -462,7 +690,7 @@ static int nv_header(struct bl_nv_lun_private *d, bool backup,
 	crc = get_unaligned_le32(p + 16);
 	put_unaligned_le32(0, p + 16);
 	if ((crc32_le(~0U, p, BL_GPT_HEADER) ^ ~0U) != crc)
-		return -EBADMSG;
+		return nv_problem(d, "header_crc", -EBADMSG);
 	if (get_unaligned_le64(p + 24) != lba ||
 	    get_unaligned_le64(p + 32) != (backup ? 1 : d->disk_last))
 		return -EBADMSG;
@@ -503,12 +731,13 @@ static int nv_array(struct bl_nv_lun_private *d, const struct bl_nv_table *g,
 		crc = crc32_le(crc, d->sector, n);
 		if (compare) {
 			if (memcmp(table + i, d->sector, n))
-				return -EBADMSG;
+				return nv_problem(d, "array_mismatch", -EBADMSG);
 		} else {
 			memcpy(table + i, d->sector, n);
 		}
 	}
-	return (crc ^ ~0U) == g->array_crc ? 0 : -EBADMSG;
+	return (crc ^ ~0U) == g->array_crc ? 0 :
+	       nv_problem(d, "array_crc", -EBADMSG);
 }
 
 /* Compare UTF-16LE code units. Do not truncate them to ASCII bytes, or
@@ -596,7 +825,7 @@ static int nv_select(struct bl_nv_lun_private *d, const struct bl_nv_table *g,
 		}
 	}
 	if (!first)
-		return -ENOENT;
+		return nv_problem(d, "no_partition", -ENOENT);
 	d->first = first;
 	d->last = last;
 	d->bytes = (last - first + 1) * BL_SECTOR;
@@ -611,15 +840,27 @@ static int nv_verify(struct bl_nv_lun_private *d, u8 *table)
 
 	BUILD_BUG_ON(BL_GPT_BYTES != SZ_16K);
 	BUILD_BUG_ON(BL_GPT_NAME_OFF + BL_GPT_NAME_BYTES != BL_GPT_ENTRY);
-	ret = nv_geometry(d);
-	if (!ret)
-		ret = nv_protective_mbr(d);
-	if (!ret)
-		ret = nv_header(d, false, &primary);
-	if (!ret)
-		ret = nv_header(d, true, &alternate);
+	d->step = "ufs_tur";
+	ret = nv_unit_ready(d);
 	if (ret)
 		goto out;
+	d->step = "ufs_capacity";
+	ret = nv_geometry(d);
+	if (ret)
+		goto out;
+	d->step = "gpt_mbr";
+	ret = nv_protective_mbr(d);
+	if (ret)
+		goto out;
+	d->step = "gpt_primary";
+	ret = nv_header(d, false, &primary);
+	if (ret)
+		goto out;
+	d->step = "gpt_backup";
+	ret = nv_header(d, true, &alternate);
+	if (ret)
+		goto out;
+	d->step = "gpt_compare";
 	if (primary.first != alternate.first || primary.last != alternate.last ||
 	    primary.entries != alternate.entries ||
 	    primary.array_crc != alternate.array_crc ||
@@ -627,12 +868,18 @@ static int nv_verify(struct bl_nv_lun_private *d, u8 *table)
 		ret = -EBADMSG;
 		goto out;
 	}
+	d->step = "gpt_entries";
 	ret = nv_array(d, &primary, table, false);
-	if (!ret)
-		ret = nv_array(d, &alternate, table, true);
-	if (!ret)
-		ret = nv_select(d, &primary, table);
+	if (ret)
+		goto out;
+	d->step = "gpt_backup_entries";
+	ret = nv_array(d, &alternate, table, true);
+	if (ret)
+		goto out;
+	d->step = "gpt_select";
+	ret = nv_select(d, &primary, table);
 out:
+	nv_problem(d, "gpt_layout", ret);
 	memzero_explicit(&primary, sizeof(primary));
 	memzero_explicit(&alternate, sizeof(alternate));
 	memzero_explicit(d->sector, BL_SECTOR);
@@ -668,31 +915,34 @@ int bl_nv_open(struct bl_nv_lun *lun)
 	}
 	lun->bytes = 0;
 	lun->logical = 0;
+	lun->first = (struct bl_nv_failure){};
 	d = kzalloc(sizeof(*d), GFP_KERNEL);
 	if (!d) {
 		ret = -ENOMEM;
 		goto out;
 	}
+	d->owner = lun;
+	d->step = "ufs_open";
 	d->sector = kzalloc(BL_SECTOR, GFP_KERNEL);
 	table = kvzalloc(BL_GPT_BYTES, GFP_KERNEL);
 	if (!d->sector || !table) {
 		ret = -ENOMEM;
 		goto fail;
 	}
-	ret = nv_platform(d);
+	ret = nv_problem(d, "ufs_platform", nv_platform(d));
 	if (!ret)
 		ret = nv_begin(d);
 	if (ret)
 		goto fail;
 	ret = nv_verify(d, table);
+	d->step = "ufs_read";
 	if (!ret)
-		ret = nv_ready(d);
+		ret = nv_problem(d, "ufs_ready", nv_ready(d));
 	nv_end(d);
 	if (ret)
 		goto fail;
 
 	kvfree_sensitive(table, BL_GPT_BYTES);
-	d->owner = lun;
 	lun->bytes = d->bytes;
 	lun->logical = BL_SECTOR;
 	lun->private = d;
@@ -765,7 +1015,7 @@ int bl_nv_read(struct bl_nv_lun *lun, u64 off, void *buf, size_t count)
 fail:
 	if (done)
 		memzero_explicit(out, done);
-	d->error = ret;
+	d->error = nv_problem(d, "bounds", ret);
 unlock:
 	mutex_unlock(&bl_nv_mutex);
 	return ret;

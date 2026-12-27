@@ -4,6 +4,7 @@ the optional offline archive checks. No target code is executed.
 """
 
 import base64
+import csv
 from dataclasses import replace
 import gzip
 import hashlib
@@ -169,6 +170,31 @@ class PinnedArchive(unittest.TestCase):
         pack.stock_material.verify(nodes, vendor)
         pack.gpu_material.verify(nodes, factory)
         if vendor:
+            # Independent inventory from both original filesystem images.
+            # Include the four exact partitions consumed by CONNINFRA,
+            # not just the hash of the output archive as a whole.
+            maps = {755126272: "firmware-map.tsv", 755245056: "firmware-map-eea.tsv"}
+            doc = Path(__file__).resolve().parents[4] / "Documentation/bl8000/wifi"
+            count = 0
+            files = set()
+            with (doc / maps[vendor.stat().st_size]).open(encoding="ascii") as src:
+                for row in csv.DictReader(src, delimiter="\t"):
+                    name = row["filename"]
+                    if row["purpose"] == "reference-only":
+                        self.assertNotIn(pack.stock_material.DIRECTORY + "/" + name, nodes)
+                        continue
+                    data = nodes[pack.stock_material.DIRECTORY + "/" + name].data
+                    start, size = int(row["source_offset"], 0), int(row["bytes"])
+                    if row["purpose"] == "file":
+                        files.add(name)
+                        self.assertEqual((start, size), (0, len(data)))
+                    if row["purpose"] in ("emi", "emi-date"):
+                        count += 1
+                    self.assertLessEqual(start + size, len(data))
+                    self.assertEqual(hashlib.sha256(data[start:start + size]).hexdigest(),
+                                     row["sha256"])
+            self.assertEqual(files, set(pack.stock_material.WIFI))
+            self.assertEqual(count, 4)
             with self.assertRaises(ValueError):
                 pack.station_packages.verify(nodes, False)
             for name in (*pack.station_packages.FILES, pack.station_packages.HOOK):

@@ -42,6 +42,8 @@ def verify_image(path):
         require(address_string(0x1a34410 + 8*i) == name, name + " charger map")
         require(0x5bd94 + 4 * data[0x16c9c67 + chan] == target, name + " jump")
     require(address_string(0x1d1ba80 + 2 * 24) == "adc_donei", "completion IRQ")
+    require(struct.unpack_from("<III", data, 0x1965270) == (1, 10, 0),
+            "adc_wait_t, adc_idle_t and zcv_en defaults")
     for pc, target in [(0x5b0a8, 0x868f9c), (0x5b9e0, 0x868e08), (0x5ba30, 0x868f9c),
                        (0x5ba38, 0x251468), (0x5bb38, 0x11be398), (0x5bb58, 0x868ef0),
                        (0x5bb78, 0x251468), (0x5bc90, 0x868f9c), (0x5bca4, 0x868e08),
@@ -55,6 +57,7 @@ def verify_image(path):
         disp = ((w & 0x3ffffff) ^ 0x2000000) - 0x2000000
         require(w >> 26 == 0x25 and pc + 4 * disp == target, f"BL at {pc:#x}")
     for pc, reg, value in [(0x8713b8, 1, 0xe0), (0x871830, 1, 0x11), (0x871c54, 1, 0xe7),
+                           (0x5b054, 8, 0x80), (0x5b09c, 1, 0x56), (0x5b0a0, 2, 3),
                            (0x5b9d4, 1, 0x5a), (0x5b9d8, 2, 0xf0), (0x5b9e8, 8, 0x80),
                            (0x5ba1c, 1, 0x56), (0x5ba2c, 2, 2), (0x5bb50, 1, 0x5a),
                            (0x5bb54, 2, 3), (0x5bc78, 8, 0x80), (0x5bc88, 1, 0x56),
@@ -111,6 +114,8 @@ def model():
     require(src.count("mt6360_meter_sample(") == 2, "unexpected automatic measurement path")
     code = section(src, "#define MT6360_PMU_DEV_INFO", "/* Process context")
     code += section(src, "int mt6360_pmu_reg_update_bits(", "/* Gate the interrupt indicator")
+    code += section(src, "static int mt6360_pmu_irq_domain_map(",
+                    "static const struct irq_domain_ops mt6360_pmu_irq_domain_ops")
     code += section(src, "static int mt6360_pmu_dispatch(", "static void mt6360_pmu_remove_domain(")
     code += section(src, "ssize_t mt6360_pmu_sleep_state(", "static SIMPLE_DEV_PM_OPS(")
     fixture = (HERE / "usb-meter-model.c.in").read_text()

@@ -115,13 +115,24 @@ with tempfile.TemporaryDirectory() as tmp:
     put("kernel/bl8000_divider", "device=sc8541 id=41 enabled=0 vbus_low=0 status=00\n")
     assert 'programmed limits' in run('charger')
     run('usb-meter', rc=1)
-    meter = put("class/power_supply/primary_chg/device/usb_meter",
-                "stage=ok error=0 blocked=0 die_c=44 vbus_uv=5000000 ibus_ua=450000 elapsed_ms=353 online=1\n")
+    ok = ("stage=ok error=0 blocked=0 die_c=44 vbus_uv=5000000 ibus_ua=450000 "
+          "raw_die=119 raw_vbus=800 raw_ibus=180 elapsed_ms=353 online=1\n")
+    meter = put("class/power_supply/primary_chg/device/usb_meter", ok)
     for args in (('usb-meter','now'), ('usb-meter','last','again')):
         run(*args,rc=2)
     run('usb-meter', rc=2, root_user=False)
     result=run('usb-meter')
     assert '44 C' in result and '5.000 V 450.0 mA' in result and '2.250 W' in result
+    meter.write_text(ok.replace("450000", "342000"))
+    assert '342.0 mA' in run('usb-meter')
+    for bad in (ok.replace("450000", "450001"), ok.replace("119", "120"),
+                ok.replace("800 ", "801 "), ok.replace("353", "1200"),
+                ok.replace("raw_ibus=180 ", ""), ok.rstrip() + " cleanup=-5\n", ok + ok):
+        meter.write_text(bad)
+        assert 'Controller input' not in run('usb-meter', rc=1)
+    failed = "stage=restore error=-110 blocked=1 channel=8 elapsed_ms=201 detail=report cleanup=-16"
+    meter.write_text(failed + "\n")
+    assert failed in run("usb-meter", rc=1)
     for msg in ('stage=restore error=-5 blocked=1', 'stage=conversion error=-110 blocked=0',
                 'stage=ok error=0 blocked=0 die_c=4 vbus_uv=na ibus_ua=555 online=1'):
         meter.write_text(msg+'\n')

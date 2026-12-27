@@ -15,9 +15,16 @@ case "${BL8000_RESUME_BUILD:-0}" in
     0|1) ;;
     *) echo 'BL8000_RESUME_BUILD must be 0 or 1.' >&2; exit 2 ;;
 esac
+only_usb2=${BL8000_ONLY_NCM_USB2:-0}
+resume=${BL8000_RESUME_BUILD:-0}
+if [[ $only_usb2 == 1 && ${BL8000_OVERLAY_CONTROL:-0} == 1 ]]; then
+    echo 'Choose either the single USB2 image or the separate overlay comparison.' >&2
+    exit 2
+fi
 
 usage() {
-    echo "Usage: $0 [--power-lab | --iram standard-report factory-DEF] base-dir-or-img apk-dir new-output-dir [lab-ed25519.pub]" >&2
+    echo "Usage: $0 [--power-lab | --iram standard-report factory-DEF] base-dir-or-img apk-dir output-dir [lab-ed25519.pub]" >&2
+    echo 'Optional BL8000_ONLY_NCM_USB2=1 or BL8000_RESUME_BUILD=1. All profiles retain checks.' >&2
     exit 2
 }
 release=$(sed -n 's/^#define BL8000_RELEASE "\([0-9.]*\)"$/\1/p' "$(dirname "$0")/version.h")
@@ -44,6 +51,7 @@ root=$(cd -- "$(dirname -- "$0")"/../../../.. && pwd -P)
 src=$root/tools/usb/bl8000/alpine
 base=$(realpath -- "$1")
 apks=$(realpath -- "$2")
+[[ -n $3 && ! -L ${3%/} ]] || { echo 'Use a regular output directory.' >&2; exit 1; }
 out=$(realpath -m -- "$3")
 case "$out" in
     "$root"|"$root"/*) echo 'Choose an output path outside the source tree.' >&2; exit 1 ;;
@@ -59,18 +67,29 @@ else
     echo "Mali r1p0 needs BL8000_FACTORY_IMAGE for its factory WA. Other drivers remain available." >&2
 fi
 if (( $# == 4 )); then key=(--authorized-key "$(realpath -- "$4")"); fi
-[[ -d $apks && ( -d $base || -f $base ) && ( ! -e $out || ${BL8000_RESUME_BUILD:-0} == 1 ) && ! -L $out ]] || {
+[[ -d $apks && ( -d $base || -f $base ) && ( ! -e $out || $resume == 1 ) && ! -L $out ]] || {
     echo 'Check input files and select a fresh output directory.' >&2; exit 1
 }
-if [[ ${BL8000_RESUME_BUILD:-0} == 1 ]]; then
-    [[ -d $out && -f $out/linux/.config ]] || {
-        echo 'Resume requires an existing output with a kernel .config.' >&2; exit 1
+if [[ $resume == 1 ]]; then
+    # Reuse only the interrupted build of this source tree and profile.
+    # Never reuse an earlier release's objects, a completed output or an
+    # image whose verification failed before publication.
+    [[ -d $out && ! -L $out/linux && ! -L $out/lab &&
+       -f $out/linux/.config && ! -L $out/linux/.config &&
+       ! -e $out/SHA256SUMS && ! -L $out/SHA256SUMS &&
+       -L $out/linux/source && $out/linux/source -ef $root ]] &&
+       grep -Fxq "CONFIG_LOCALVERSION=\"-bl8000-$release\"" "$out/linux/.config" || {
+        echo 'Resume requires an unfinished output for the same source and profile.' >&2; exit 1
     }
+    for file in kernel.log userspace.log pack.log iram-profile.txt lab/phone; do
+        [[ ! -L $out/$file ]] || { echo "Unexpected link in output: $file" >&2; exit 1; }
+    done
 fi
 prefix=${CROSS_COMPILE:-aarch64-linux-gnu-}
 target=${TARGET_CC:-aarch64-linux-gnu-gcc}
 for cmd in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump \
-           "${prefix}elfedit" "${target%% *}" make perl flex bison bc which python3; do
+           "${prefix}elfedit" "${target%% *}" make perl flex bison bc which python3 \
+           sha256sum cmp mktemp ln flock; do
     command -v "$cmd" >/dev/null || { echo "Missing: $cmd" >&2; exit 1; }
 done
 case "$(clang --version)" in
@@ -98,11 +117,33 @@ if not sys.argv[4].endswith("-iram"):
 if len(sys.argv) > 5:
     pack.public_key(pack.read(Path(sys.argv[6]), 8192))
 PY
-if [[ ${BL8000_RESUME_BUILD:-0} == 0 ]]; then
+if [[ $resume == 0 ]]; then
     mkdir -- "$out"
 fi
+# Exclude a concurrent build without creating or replacing a lock file.
+exec {build_lock}<"$out"
+flock -n "$build_lock" || { echo 'Output is already in use.' >&2; exit 1; }
+[[ ! -e $out/SHA256SUMS && ! -L $out/SHA256SUMS ]] || exit 1
+stage=$(mktemp -d "$out/.checking.XXXXXXXX")
+cleanup() {
+    # This directory was created by this process. Never remove a published image.
+    rm -f -- "$stage/"*.img "$stage/fixture-bl8000-ili.bin" "$stage/bl8000_ili_def.h" \
+        "$stage/arch-link.sh" "$stage/SHA256SUMS"
+    rmdir -- "$stage" || :
+}
+trap cleanup EXIT
+publish() {
+    local from=$1 to=$2
+    if [[ -e $to || -L $to ]]; then
+        [[ $resume == 1 && -f $to && ! -L $to ]] && cmp -s -- "$from" "$to" || {
+            echo "Refusing to replace $to. Choose a new output directory." >&2; exit 1
+        }
+    else
+        ln -T -- "$from" "$to"
+    fi
+}
 opts=(ARCH=arm64 O="$out/linux" LLVM=1 LLVM_IAS=1 CROSS_COMPILE="$prefix" LOCALVERSION=)
-make -C "$root" "${opts[@]}" bl8000_factory_defconfig 2>&1 | tee "$out/kernel.log"
+make -C "$root" "${opts[@]}" bl8000_factory_defconfig 2>&1 | tee -a "$out/kernel.log"
 if (( ${#lab[@]} )); then
     "$root/scripts/config" --file "$out/linux/.config" \
         --enable USB_XHCI_HCD --enable USB_XHCI_MTK \
@@ -119,10 +160,12 @@ if (( ${#iram[@]} )); then
     make -C "$root" "${opts[@]}" olddefconfig 2>&1 | tee -a "$out/kernel.log"
     grep -qx 'CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM=y' "$out/linux/.config"
     python3 -B "$root/scripts/bl8000/ili_profile.py" --report "$report" --firmware "$firmware" \
-        --output "$out/linux/include/generated/bl8000_ili_def.h" | tee "$out/iram-profile.txt"
+        --output "$stage/bl8000_ili_def.h" | tee -a "$out/iram-profile.txt"
+    mkdir -p -- "$out/linux/include/generated"
+    publish "$stage/bl8000_ili_def.h" "$out/linux/include/generated/bl8000_ili_def.h"
     python3 -B "$src/tests/test_iram.py" --firmware "$firmware" | tee -a "$out/iram-profile.txt"
     # Give the ordinary ramdisk tests their own temporary, verified input.
-    export BL8000_ILI_FIRMWARE="$out/fixture-bl8000-ili.bin"
+    export BL8000_ILI_FIRMWARE="$stage/fixture-bl8000-ili.bin"
     python3 -B "$src/extract-ili.py" "$firmware" "$BL8000_ILI_FIRMWARE"
 fi
 python3 -B - "$src" "$out/linux/.config" "$release" <<'PY'
@@ -135,30 +178,36 @@ check_image.check_profile(Path(sys.argv[2]).read_bytes(), sys.argv[3].endswith("
 PY
 make -C "$root" "${opts[@]}" -j"${JOBS:-4}" Image.gz dtbs 2>&1 | tee -a "$out/kernel.log"
 export BL8000_BASE="$base" BL8000_APKS="$apks"
-bench_checks=(check)
-[[ ${BL8000_ONLY_NCM_USB2:-0} == 1 ]] && bench_checks=()
-make -C "$src" OUT="$out/lab" TARGET_CC="$target" all "${bench_checks[@]}" 2>&1 | tee "$out/userspace.log"
+make -C "$src" OUT="$out/lab" TARGET_CC="$target" all check 2>&1 | tee -a "$out/userspace.log"
 img=$out/linux/arch/arm64/boot/Image
+images=()
 package_profile() {
-    local mode=$1 dest=$out/BL8000-$release-$2.img
+    local mode=$1 name=BL8000-$release-$2.img
+    local dest=$stage/$name
     shift 2
     python3 -B "$src/pack.py" --kernel "$img.gz" --phone "$out/lab/phone" \
-        --usb "$mode" --base "$base" --apks "$apks" --out "$dest" "${key[@]}" "${pack_touch[@]}" "${stock[@]}" "$@"
-    [[ ${BL8000_ONLY_NCM_USB2:-0} == 1 ]] && return 0
+        --usb "$mode" --base "$base" --apks "$apks" --out "$dest" "${key[@]}" "${pack_touch[@]}" "${stock[@]}" "$@" \
+        2>&1 | tee -a "$out/pack.log"
     python3 -B "$src/check_image.py" --config "$out/linux/.config" --raw "$img" \
-        --phone "$out/lab/phone" --usb "$mode" "${iram[@]}" "${lab[@]}" "${stock[@]}" "$@" "$dest"
+        --phone "$out/lab/phone" --usb "$mode" "${iram[@]}" "${lab[@]}" "${stock[@]}" "$@" "$dest" \
+        2>&1 | tee -a "$out/pack.log"
+    images+=("$name")
 }
-if [[ ${BL8000_ONLY_NCM_USB2:-0} == 1 ]]; then
-    package_profile ncm ncm-usb2 --usb2-only
-else
+if [[ $only_usb2 == 0 ]]; then
     for mode in ncm ecm acm; do
         package_profile "$mode" "$mode"
     done
-    package_profile ncm ncm-usb2 --usb2-only
 fi
+package_profile ncm ncm-usb2 --usb2-only
 if [[ ${BL8000_OVERLAY_CONTROL:-0} == 1 ]]; then
     package_profile ncm ncm-keep --keep-overlay
 fi
-cp "$src/arch-link.sh" "$out/"
-(cd "$out" && sha256sum -- *.img arch-link.sh linux/.config lab/phone > SHA256SUMS)
+# Only name the files actually verified by this invocation.
+for name in "${images[@]}"; do
+    publish "$stage/$name" "$out/$name"
+done
+cp "$src/arch-link.sh" "$stage/arch-link.sh"
+publish "$stage/arch-link.sh" "$out/arch-link.sh"
+(cd "$out" && sha256sum -- "${images[@]}" arch-link.sh linux/.config lab/phone > "$stage/SHA256SUMS")
+publish "$stage/SHA256SUMS" "$out/SHA256SUMS"
 echo "Ready for review: $out"

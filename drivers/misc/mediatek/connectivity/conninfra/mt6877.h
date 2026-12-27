@@ -50,6 +50,7 @@ struct mt6877_conn {
 	phys_addr_t emi;
 	unsigned int size;
 	unsigned int fw_step;
+	bool fw_eea;
 	bool rc;
 	bool voted;
 	bool pins;

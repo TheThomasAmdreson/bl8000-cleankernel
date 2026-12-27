@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * BL8000 calibration source. New native 4.19 integration. Only names
- * from the supplied MD1 V151 directory and the single Wi-Fi record are
+ * from the supplied MD1 V151/V155.P4 list and the single Wi-Fi record are
  * accepted. Never expose a mount, directory, block address, or pathname.
  */
 #include <linux/backing-dev.h>
@@ -64,6 +64,8 @@ struct nv_job {
 	unsigned int slot;
 	void *buf;
 	int error;
+	const char *detail;
+	struct bl_nv_failure first;
 };
 
 /* One worker exclusively owns every mount and file reference. No VFS
@@ -74,6 +76,10 @@ static struct kthread_worker *executor;
 static struct bl_nv_session *owner;
 static struct bl_nv_disk disk;
 static struct vfsmount *volume;
+/* Only the synchronous mount callback and its sole worker use this.
+ * Mount data stays NULL. No caller-controlled string or pointer.
+ */
+static const char *mount_detail;
 
 /* Only a request actually delivered on the exclusive MD1 filesystem
  * endpoint may grant the corresponding file. A guessed record number
@@ -235,12 +241,18 @@ static int clean_volume(struct super_block *sb)
 	incompat = le32_to_cpu(es->s_feature_incompat);
 	blocks = ext4_blocks_count(es);
 	limit = i_size_read(sb->s_bdev->bd_inode) >> 12;
-	if (le16_to_cpu(es->s_magic) == EXT4_SUPER_MAGIC &&
-	    le16_to_cpu(es->s_state) == EXT4_VALID_FS &&
-	    le32_to_cpu(es->s_log_block_size) == 2 &&
-	    blocks && blocks <= limit && !es->s_last_orphan && !es->s_journal_dev &&
-	    !es->s_mount_opts[0] && !(incompat & (EXT4_FEATURE_INCOMPAT_RECOVER |
-		 EXT4_FEATURE_INCOMPAT_JOURNAL_DEV | EXT4_FEATURE_INCOMPAT_MMP)))
+	if (le16_to_cpu(es->s_magic) != EXT4_SUPER_MAGIC)
+		mount_detail = "ext4_magic";
+	else if (le32_to_cpu(es->s_log_block_size) != 2 || !blocks || blocks > limit)
+		mount_detail = "ext4_layout";
+	else if (le16_to_cpu(es->s_state) != EXT4_VALID_FS || es->s_last_orphan ||
+		 (incompat & EXT4_FEATURE_INCOMPAT_RECOVER))
+		mount_detail = "ext4_dirty";
+	else if (es->s_journal_dev || es->s_mount_opts[0] ||
+		 (incompat & (EXT4_FEATURE_INCOMPAT_JOURNAL_DEV |
+			      EXT4_FEATURE_INCOMPAT_MMP)))
+		mount_detail = "ext4_policy";
+	else
 		err = 0;
 	brelse(bh);
 	return err;
@@ -260,8 +272,11 @@ static struct dentry *nv_mount(struct file_system_type *type, int flags,
 	    type != &bl8000_nv_type || flags != NV_FLAGS || disk.private)
 		return ERR_PTR(-EPERM);
 	ret = bl_nv_disk_open(&disk, type, &bdev);
-	if (ret)
+	if (ret) {
+		bl_nv_fail(&disk.first, "disk", "disk_open", ret);
 		return ERR_PTR(ret);
+	}
+	mount_detail = "ext4_sget";
 	mutex_lock(&bdev->bd_fsfreeze_mutex);
 	if (bdev->bd_fsfreeze_count || bdev->bd_super)
 		sb = ERR_PTR(-EBUSY);
@@ -272,9 +287,14 @@ static struct dentry *nv_mount(struct file_system_type *type, int flags,
 		blkdev_put(bdev, NV_MODE);
 		return ERR_CAST(sb);
 	}
+	mount_detail = "ext4_super";
 	ret = clean_volume(sb);
-	if (!ret)
+	if (!ret) {
+		mount_detail = "ext4_fill";
 		ret = bl8000_nv_fill_super(sb);
+	}
+	if (!ret)
+		mount_detail = "ext4_policy";
 	if (!ret && (!sb->s_root || !sb_rdonly(sb) || !test_opt(sb, NOLOAD) ||
 		     test_opt(sb, DISCARD) || EXT4_SB(sb)->s_journal ||
 		     ext4_has_feature_journal_needs_recovery(sb)))
@@ -283,6 +303,7 @@ static struct dentry *nv_mount(struct file_system_type *type, int flags,
 		deactivate_locked_super(sb);
 		return ERR_PTR(ret);
 	}
+	mount_detail = "ext4_mount";
 	sb->s_flags |= SB_ACTIVE;
 	bdev->bd_super = sb;
 	return dget(sb->s_root);
@@ -297,22 +318,29 @@ struct file_system_type bl8000_nv_type = {
 	.kill_sb = kill_block_super,
 };
 
-static int mount_nv(void)
+static int mount_nv(struct nv_job *job)
 {
 	struct vfsmount *mnt;
 
 	if (volume)
-		return READ_ONCE(disk.error);
+		return bl_nv_disk_status(&disk, &job->first);
 	if (disk.private)
-		return -EBUSY;
+		return bl_nv_fail(&job->first, "disk", "disk_busy", -EBUSY);
+	/* An early failure in vfs_kern_mount need not reach .mount. Never
+	 * attribute a prior unmounted disk's result to this request.
+	 */
+	disk.first = (struct bl_nv_failure){};
+	mount_detail = "ext4_mount";
 	mnt = vfs_kern_mount(&bl8000_nv_type, NV_FLAGS, "blnv-ro", NULL);
 	if (IS_ERR(mnt)) {
+		bl_nv_disk_status(&disk, &job->first);
+		bl_nv_fail(&job->first, "ext4", mount_detail, PTR_ERR(mnt));
 		bl_nv_disk_close(&disk);
 		return PTR_ERR(mnt);
 	}
 	mnt->mnt_flags |= MNT_READONLY | MNT_NODEV | MNT_NOEXEC | MNT_NOSUID | MNT_NOATIME;
 	volume = mnt;
-	return READ_ONCE(disk.error);
+	return bl_nv_disk_status(&disk, &job->first);
 }
 
 static int unmount_nv(void)
@@ -324,7 +352,7 @@ static int unmount_nv(void)
 	bl_nv_disk_close(&disk);
 	if (disk.private)
 		return -EBUSY;
-	return disk.error;
+	return bl_nv_disk_status(&disk, NULL);
 }
 
 static bool regular(struct dentry *d, bool directory)
@@ -421,21 +449,29 @@ static int copy_record(struct nv_job *job, struct dentry *parent)
 	struct file *file;
 	int ret = 0;
 
+	if (wifi)
+		job->detail = "wifi_lookup";
 	path.dentry = descend(parent, wifi ? "WIFI" : names[id], false);
 	if (IS_ERR(path.dentry))
 		return PTR_ERR(path.dentry);
 	inode = d_inode(path.dentry);
+	if (wifi)
+		job->detail = "wifi_size";
 	if (i_size_read(inode) != expected ||
 	    (!wifi && (md->ino[id] != inode->i_ino || md->gen[id] != inode->i_generation))) {
 		ret = -ESTALE;
 		goto out;
 	}
+	if (wifi)
+		job->detail = "wifi_open";
 	file = dentry_open(&path, O_RDONLY | O_NOFOLLOW | O_NOATIME | O_LARGEFILE,
 			   current_cred());
 	if (IS_ERR(file)) {
 		ret = PTR_ERR(file);
 		goto out;
 	}
+	if (wifi)
+		job->detail = "wifi_read";
 	file->f_ra.ra_pages = 0;
 	while (pos < bytes) {
 		size_t n = min_t(size_t, SZ_64K, bytes - pos);
@@ -446,6 +482,8 @@ static int copy_record(struct nv_job *job, struct dentry *parent)
 			break;
 		}
 	}
+	if (wifi && !ret)
+		job->detail = "wifi_verify";
 	if (!ret && (i_size_read(inode) != expected || !regular(path.dentry, false)))
 		ret = -ESTALE;
 	__fput_sync(file);
@@ -465,9 +503,10 @@ static void execute(struct kthread_work *work)
 		j->error = unmount_nv();
 		return;
 	}
-	ret = mount_nv();
+	ret = mount_nv(j);
 	if (ret)
 		goto done;
+	j->detail = "wifi_directory";
 	parent = folder(j->action == NV_WIFI);
 	if (IS_ERR(parent)) {
 		ret = PTR_ERR(parent);
@@ -479,9 +518,18 @@ static void execute(struct kthread_work *work)
 		ret = copy_record(j, parent);
 	dput(parent);
 done:
-	ret = ret ?: READ_ONCE(disk.error);
-	if (temporary || (ret && j->action == NV_SCAN))
+	/* Prefer the underlying I/O cause over a generic VFS error. Keep
+	 * the original return contract for both MD1 and WMT.
+	 */
+	bl_nv_disk_status(&disk, &j->first);
+	ret = ret ?: j->first.error;
+	if (j->action == NV_WIFI)
+		bl_nv_fail(&j->first, "wifi", j->detail, ret);
+	if (temporary || (ret && j->action == NV_SCAN)) {
 		close_error = unmount_nv();
+		bl_nv_disk_status(&disk, &j->first);
+		bl_nv_fail(&j->first, "ext4", "ext4_close", close_error);
+	}
 	j->error = ret ?: close_error;
 }
 
@@ -631,15 +679,21 @@ long bl8000_nv_md_ioctl(struct bl_nv_session **session, unsigned int cmd,
 	return ret;
 }
 
-int bl8000_nv_wifi_read(void *out, size_t bytes)
+int bl8000_nv_wifi_read_status(void *out, size_t bytes, struct bl_nv_failure *first)
 {
 	struct nv_job job = { .action = NV_WIFI, .buf = out };
 	int ret;
 
-	if (!out || bytes != BL8000_WIFI_CAL_SIZE)
+	if (!first)
 		return -EINVAL;
+	*first = (struct bl_nv_failure){};
+	if (!out || bytes != BL8000_WIFI_CAL_SIZE)
+		return bl_nv_fail(first, "wifi", "wifi_buffer", -EINVAL);
 	ret = run(&job);
-	if (ret)
+	if (ret) {
 		memzero_explicit(out, bytes);
+		*first = job.first;
+		bl_nv_fail(first, "wifi", "worker", ret);
+	}
 	return ret;
 }

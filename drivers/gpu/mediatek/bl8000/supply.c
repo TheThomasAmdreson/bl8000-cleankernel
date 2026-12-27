@@ -263,22 +263,27 @@ static int bl_rails_start(struct bl_gpu_hw *hw, const struct bl_gpu_opp *p)
 	int ret;
 
 	/* No dummy rails or adoption of an already powered external owner. */
+	hw->power_step = "core_get";
 	rail = regulator_get_exclusive(hw->dev, "_vgpu");
 	if (IS_ERR(rail))
 		return PTR_ERR(rail);
 	hw->core = rail;
+	hw->power_step = "sram_get";
 	rail = regulator_get_exclusive(hw->dev, "_vsram_gpu");
 	if (IS_ERR(rail))
 		return PTR_ERR(rail);
 	hw->sram = rail;
+	hw->power_step = "core_cold";
 	ret = bl_cold_uv(hw->core);
 	if (ret < 0)
 		return ret;
 	hw->old_core_uv = ret;
+	hw->power_step = "sram_cold";
 	ret = bl_cold_uv(hw->sram);
 	if (ret < 0)
 		return ret;
 	hw->old_sram_uv = ret;
+	hw->power_step = "rail_notify";
 	hw->core_nb.notifier_call = bl_rail_error;
 	hw->sram_nb.notifier_call = bl_rail_error;
 	ret = regulator_register_notifier(hw->core, &hw->core_nb);
@@ -291,10 +296,12 @@ static int bl_rails_start(struct bl_gpu_hw *hw, const struct bl_gpu_opp *p)
 	hw->sram_notify = true;
 
 	/* Program the cold floor while both outputs are still off. */
+	hw->power_step = "core_vote";
 	hw->vote_core = true;
 	ret = bl_set_cold_uv(hw->core, p->core_uv);
 	if (ret)
 		return ret;
+	hw->power_step = "sram_vote";
 	hw->vote_sram = true;
 	ret = bl_set_cold_uv(hw->sram, p->sram_uv);
 	if (ret)
@@ -303,20 +310,25 @@ static int bl_rails_start(struct bl_gpu_hw *hw, const struct bl_gpu_opp *p)
 	/* Regulator lookup and programming can sleep. A trip or a stale
 	 * cooling sample must stop this transition before the next output.
 	 */
+	hw->power_step = "core_limits";
 	ret = bl_gpu_check_raise(BL_GPU_FLOOR_IDX);
 	if (ret)
 		return ret;
+	hw->power_step = "core_enable";
 	ret = regulator_enable(hw->core);
 	if (ret)
 		return ret;
 	hw->core_on = true;
+	hw->power_step = "sram_limits";
 	ret = bl_gpu_check_raise(BL_GPU_FLOOR_IDX);
 	if (ret)
 		return ret;
+	hw->power_step = "sram_enable";
 	ret = regulator_enable(hw->sram);
 	if (ret)
 		return ret;
 	hw->sram_on = true;
+	hw->power_step = "rail_check";
 	return bl_rails_match(hw, p);
 }
 
@@ -748,13 +760,18 @@ int bl_gpu_health(struct bl_gpu_hw *hw, const struct bl_gpu_opp *opp)
 
 int bl_gpu_power_up(struct bl_gpu_hw *hw, const struct bl_gpu_opp *opp)
 {
+	static const char * const pg[] = { "mfg0", "mfg1", "mfg2",
+					   "mfg3", "mfg4", "mfg5" };
 	unsigned int i;
 	int ret;
 
+	hw->power_step = "ownership";
 	if (hw->core || hw->sram || hw->clocks || hw->nr_pg)
 		return -EBUSY;
+	hw->power_step = "spm";
 	if (!bl_domains(hw, 0) || (readl(hw->infra + POWER_STATUS) & POWER_TRIP))
 		return -EBUSY;
+	hw->power_step = "clock_tree";
 	ret = bl_clock_tree(hw);
 	if (ret)
 		return ret;
@@ -762,10 +779,13 @@ int bl_gpu_power_up(struct bl_gpu_hw *hw, const struct bl_gpu_opp *opp)
 	ret = bl_rails_start(hw, opp);
 	if (ret)
 		return ret;
-	for (i = 0; i < 6; i++) {
+	BUILD_BUG_ON(ARRAY_SIZE(pg) != BL_NR_CLK - BL_PG0);
+	for (i = 0; i < ARRAY_SIZE(pg); i++) {
+		hw->power_step = "domain_limits";
 		ret = bl_gpu_check_raise(BL_GPU_FLOOR_IDX);
 		if (ret)
 			return ret;
+		hw->power_step = pg[i];
 		ret = bl_clk_on(hw, BL_PG0 + i);
 		if (ret)
 			return ret;
@@ -774,6 +794,7 @@ int bl_gpu_power_up(struct bl_gpu_hw *hw, const struct bl_gpu_opp *opp)
 			return -EIO;
 	}
 
+	hw->power_step = "pll_claim";
 	ret = clk_rate_exclusive_get(hw->clk[BL_MAIN]);
 	if (ret)
 		return ret;
@@ -787,6 +808,7 @@ int bl_gpu_power_up(struct bl_gpu_hw *hw, const struct bl_gpu_opp *opp)
 	 * source can be PLL4, whose rate is not a verified parking rate.
 	 */
 	hw->parent_saved = true;
+	hw->power_step = "park";
 	ret = clk_set_parent(hw->sub_mux, hw->park_26m);
 	if (ret)
 		return ret;
@@ -796,9 +818,11 @@ int bl_gpu_power_up(struct bl_gpu_hw *hw, const struct bl_gpu_opp *opp)
 	ret = bl_mux(hw, BL_SUB);
 	if (ret)
 		return ret;
+	hw->power_step = "mux_enable";
 	ret = bl_clk_on(hw, BL_MUX);
 	if (ret)
 		return ret;
+	hw->power_step = "pll_enable";
 	ret = bl_clk_on(hw, BL_MAIN);
 	if (ret)
 		return ret;
@@ -807,26 +831,36 @@ int bl_gpu_power_up(struct bl_gpu_hw *hw, const struct bl_gpu_opp *opp)
 		return -EIO;
 	hw->have_pcw = true;
 	/* Program the floor on the parked, gated domain before opening BG3D. */
+	hw->power_step = "pll_program";
 	ret = bl_program(hw, bl_pcw(opp));
 	if (ret)
 		return ret;
+	hw->power_step = "pll_readback";
 	ret = bl_sync_ccf(hw, opp->khz);
 	if (ret)
 		return ret;
+	hw->power_step = "gate_limits";
 	ret = bl_gpu_check_raise(BL_GPU_FLOOR_IDX);
 	if (ret)
 		return ret;
+	hw->power_step = "bg3d";
 	ret = bl_clk_on(hw, BL_GATE);
 	if (ret)
 		return ret;
+	hw->power_step = "mux_main";
 	ret = bl_mux(hw, BL_MAIN);
 	if (ret)
 		return ret;
+	hw->power_step = "cg_setup";
 	ret = bl_cg_setup(hw);
 	if (ret)
 		return ret;
 	hw->idx = BL_GPU_FLOOR_IDX;
-	return bl_gpu_health(hw, opp);
+	hw->power_step = "readback";
+	ret = bl_gpu_health(hw, opp);
+	if (!ret)
+		hw->power_step = "ready";
+	return ret;
 }
 
 int bl_gpu_power_down(struct bl_gpu_hw *hw)
