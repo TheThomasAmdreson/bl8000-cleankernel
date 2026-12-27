@@ -5,20 +5,27 @@
  * The I2C address and the interrupt-controller/charger descriptions are
  * siblings. Keep the I2C client's own of_node intact for the bus core.
  */
+#include <linux/atomic.h>
+#include <linux/capability.h>
+#include <linux/delay.h>
 #include <linux/gpio.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/irqdomain.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of_gpio.h>
 #include <linux/of_platform.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
+#include <linux/sysfs.h>
+#include <linux/timekeeping.h>
 
 #include "mt6360_pmu.h"
+#include "bl8000-power-internal.h"
 
 #define MT6360_PMU_DEV_INFO		0x00
 #define MT6360_PMU_VENDOR_MASK		0xf0
@@ -33,15 +40,34 @@
 #define MT6360_PMU_FAULTB_BANK		(MT6360_PMU_FAULTB_MASK - MT6360_PMU_IRQ_MASK)
 #define MT6360_PMU_IRQ_BANKS		16
 #define MT6360_PMU_IRQ_COUNT		(8 * MT6360_PMU_IRQ_BANKS)
+#define MT6360_PMU_TREG			4
+#define MT6360_PMU_WDTMRI		35
 #define MT6360_PMU_ATTACHI		48
+#define MT6360_PMU_CHRDET_EXT		60
 
 struct mt6360_pmu {
 	struct i2c_client *client;
 	struct platform_device *chg;
 	struct mutex io_lock;
 	struct mutex mask_lock;
+	struct mutex meter_lock;
+	struct mutex irq_lock;
+	atomic_t cable_epoch;
+	bool meter_attr;
+	bool meter_blocked;
+	bool meter_suspended;
 	struct irq_domain *domain;
+	int gpio;
 	int irq;
+	bool wake_wired;
+	bool irq_wake;
+	bool sleeping;
+	bool deferred;
+	u32 sleep_entries;
+	u32 sleep_resumes;
+	u32 irq_edges;
+	u32 early_edges;
+	int sleep_error;
 	u8 masks[MT6360_PMU_IRQ_BANKS];
 };
 
@@ -121,6 +147,450 @@ int mt6360_pmu_reg_update_bits(struct mt6360_pmu *pmu, u8 reg, u8 mask,
 	}
 	mutex_unlock(&pmu->io_lock);
 	return ret;
+}
+
+/*
+ * Manual BL8000 measurement. See Documentation/bl8000/usb-meter.rst.
+ * No ADC device is instantiated by this PMU driver. Borrow the idle
+ * converter only when its interrupt is both unclaimed and masked.
+ */
+#define MT6360_ADC_CTRL			0x56
+#define MT6360_ADC_REPORT		0x5a
+#define MT6360_ADC_PREF			GENMASK(7, 4)
+#define MT6360_ADC_DONE			44
+#define MT6360_ADC_MASK			(MT6360_PMU_IRQ_MASK + 5)
+#define MT6360_ADC_EVENT		(MT6360_PMU_IRQ_STATUS + 5)
+#define MT6360_ADC_BIT			BIT(4)
+#define MT6360_ADC_EN			BIT(7)
+#define MT6360_ADC_DIE			8
+#define MT6360_ADC_VBUS			1
+#define MT6360_ADC_IBUS			5
+#define MT6360_ADC_AICR			0x13
+#define MT6360_ADC_CHRDET		0xe7
+#define MT6360_ADC_CHRDET_BIT		BIT(4)
+#define MT6360_ADC_TIMEOUT_MS		240
+#define MT6360_ADC_TOTAL_MS		1200
+
+struct mt6360_meter_reading {
+	const char *stage;
+	u64 start_ns;
+	int epoch;
+	int online;
+	int aicr;
+	u8 channel;
+	u8 ctrl[3];
+	u8 select;
+	u16 raw_die, raw_vbus, raw_ibus;
+};
+
+static bool mt6360_meter_board(struct mt6360_pmu *pmu,
+			       struct device_node *np, int rev)
+{
+	static const char * const names[] = {
+		"USBID", "VBUSDIV5", "VSYS", "VBAT",
+		"IBUS", "IBAT", "TEMP_JC", "TS",
+	};
+	static const u8 channels[] = { 0, 1, 3, 4, 5, 6, 8, 10 };
+	struct i2c_client *client = pmu->client;
+	struct device_node *adc, *chg;
+	struct of_phandle_args args;
+	unsigned int i;
+	bool match, ok = false;
+	u32 val;
+
+	if (rev != 0x53 || !pmu->chg || !client->dev.of_node ||
+	    client->addr != 0x34 || client->adapter->nr != 5 ||
+	    !of_machine_is_compatible("mediatek,MT6877") ||
+	    !of_device_is_compatible(client->dev.of_node, "mediatek,subpmic") ||
+	    !np || np->parent != client->dev.of_node->parent)
+		return false;
+
+	chg = pmu->chg->dev.of_node;
+	adc = of_get_child_by_name(np, "adc");
+	if (!adc || !chg || chg->parent != np || !of_device_is_available(adc) ||
+	    of_node_check_flag(adc, OF_POPULATED) ||
+	    !of_device_is_compatible(adc, "mediatek,mt6360_pmu_adc") ||
+	    of_property_match_string(adc, "interrupt-names",
+				     "adc_donei") != 2 ||
+	    of_property_count_u32_elems(adc, "interrupts") != 6 ||
+	    of_property_read_u32_index(adc, "interrupts", 4, &val) ||
+	    val != MT6360_ADC_DONE ||
+	    of_property_count_strings(chg, "io-channel-names") !=
+		ARRAY_SIZE(names) ||
+	    of_count_phandle_with_args(chg, "io-channels",
+					"#io-channel-cells") !=
+		ARRAY_SIZE(names))
+		goto out;
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		if (of_property_match_string(chg, "io-channel-names",
+					     names[i]) != (int)i ||
+		    of_parse_phandle_with_args(chg, "io-channels",
+					       "#io-channel-cells", i, &args))
+			goto out;
+		match = args.np == adc && args.args_count == 1 &&
+			args.args[0] == channels[i];
+		of_node_put(args.np);
+		if (!match)
+			goto out;
+	}
+	ok = true;
+out:
+	of_node_put(adc);
+	return ok;
+}
+
+/*
+ * The parent IRQ thread ANDs pending[] with ~masks[] before its W1C.
+ * Never unmask or retrigger the PMU here. Only a conversion we started
+ * can authorize acknowledging a masked ADC_DONE latch (D5 bit 4).
+ * Do not keep mask_lock over a conversion delay.
+ */
+static int mt6360_meter_event(struct mt6360_pmu *pmu, bool clear)
+{
+	int ret;
+
+	mutex_lock(&pmu->mask_lock);
+	ret = -EBUSY;
+	if (!(pmu->masks[5] & MT6360_ADC_BIT) ||
+	    irq_find_mapping(pmu->domain, MT6360_ADC_DONE))
+		goto out;
+	ret = mt6360_pmu_reg_read(pmu, MT6360_ADC_MASK);
+	if (ret < 0)
+		goto out;
+	if (!(ret & MT6360_ADC_BIT)) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = mt6360_pmu_reg_read(pmu, MT6360_ADC_EVENT);
+	if (ret < 0)
+		goto out;
+	ret = !!(ret & MT6360_ADC_BIT);
+	if (!ret || !clear)
+		goto out;
+	ret = mt6360_pmu_reg_write(pmu, MT6360_ADC_EVENT, MT6360_ADC_BIT);
+	if (ret)
+		goto out;
+	ret = mt6360_pmu_reg_read(pmu, MT6360_ADC_EVENT);
+	if (ret >= 0)
+		ret = ret & MT6360_ADC_BIT ? -EAGAIN : 0;
+out:
+	mutex_unlock(&pmu->mask_lock);
+	return ret;
+}
+
+/* Detect a cable change even if the final level equals the first one. */
+static int mt6360_meter_source(struct mt6360_pmu *pmu,
+				struct mt6360_meter_reading *s)
+{
+	int aicr, online;
+
+	if (ktime_get_boot_ns() - s->start_ns >=
+	    MT6360_ADC_TOTAL_MS * NSEC_PER_MSEC)
+		return -ETIMEDOUT;
+	online = mt6360_pmu_reg_read(pmu, MT6360_ADC_CHRDET);
+	if (online < 0)
+		return online;
+	online = !!(online & MT6360_ADC_CHRDET_BIT);
+	aicr = mt6360_pmu_reg_read(pmu, MT6360_ADC_AICR);
+	if (aicr < 0)
+		return aicr;
+	if (s->epoch != atomic_read(&pmu->cable_epoch) ||
+	    (s->online >= 0 && (s->online != online || s->aicr != aicr)))
+		return -EAGAIN;
+	s->online = online;
+	s->aicr = aicr;
+	return 0;
+}
+
+/* No ADC channels or extra scan features may be active at entry.
+ * Preserve ADC_EN and the previous preferred-channel selector.
+ */
+static int mt6360_meter_idle(struct mt6360_pmu *pmu,
+			      struct mt6360_meter_reading *s)
+{
+	int val, ret;
+
+	ret = mt6360_block_read(pmu, MT6360_ADC_CTRL, sizeof(s->ctrl),
+				s->ctrl);
+	if (ret)
+		return ret;
+	if ((s->ctrl[0] & ~MT6360_ADC_EN) || s->ctrl[1] || s->ctrl[2])
+		return -EBUSY;
+	val = mt6360_pmu_reg_read(pmu, MT6360_ADC_REPORT);
+	if (val < 0)
+		return val;
+	s->select = val & MT6360_ADC_PREF;
+	ret = mt6360_meter_event(pmu, false);
+	return ret > 0 ? -EBUSY : ret;
+}
+
+/* Restore and read back even after a lost write acknowledgment. Only the
+ * high nibble of ADC_REPORT is software-controlled. An unverified restore
+ * latches a fault and prevents subsequent requests.
+ */
+static int mt6360_meter_restore(struct mt6360_pmu *pmu,
+				 struct mt6360_meter_reading *s, bool armed)
+{
+	u8 ctrl[3];
+	int ret, sel;
+
+	if (armed) {
+		u8 mine[2] = { MT6360_ADC_EN, 0 };
+
+		/* Never clobber an unexpected channel during rollback. */
+		mine[s->channel < 8] |= BIT(s->channel % 8);
+		ret = mt6360_block_read(pmu, MT6360_ADC_CTRL, sizeof(ctrl),
+					ctrl);
+		if (ret)
+			return ret;
+		if ((ctrl[0] & ~mine[0]) || (ctrl[1] & ~mine[1]) || ctrl[2])
+			return -EBUSY;
+		ret = mt6360_block_write(pmu, MT6360_ADC_CTRL, 2, s->ctrl);
+		if (ret)
+			return ret;
+		ret = mt6360_block_read(pmu, MT6360_ADC_CTRL,
+					sizeof(ctrl), ctrl);
+		if (ret || memcmp(ctrl, s->ctrl, sizeof(ctrl)))
+			return ret ?: -EIO;
+	}
+	sel = mt6360_pmu_reg_read(pmu, MT6360_ADC_REPORT);
+	if (sel < 0)
+		return sel;
+	if ((sel & MT6360_ADC_PREF) != ((unsigned int)s->channel << 4) &&
+	    (sel & MT6360_ADC_PREF) != s->select)
+		return -EBUSY;
+	ret = mt6360_pmu_reg_update_bits(pmu, MT6360_ADC_REPORT,
+					  MT6360_ADC_PREF, s->select);
+	if (ret)
+		return ret;
+	sel = mt6360_pmu_reg_read(pmu, MT6360_ADC_REPORT);
+	if (sel < 0)
+		return sel;
+	if ((sel & MT6360_ADC_PREF) != s->select)
+		return -EIO;
+	if (!armed)
+		return 0;
+
+	return mt6360_meter_event(pmu, true);
+}
+
+static int mt6360_meter_wait(struct mt6360_pmu *pmu,
+			      struct mt6360_meter_reading *s, u16 *result)
+{
+	u64 start = ktime_get_boot_ns();
+	u8 report[3];
+	int ret, i;
+
+	/* Image +5ba38..5bb80. Always use the longer (75 ms) interval.
+	 * Discard any earlier completion. A new ADC_DONE is mandatory.
+	 */
+	msleep(76);
+	if (ktime_get_boot_ns() - start <= 75 * NSEC_PER_MSEC)
+		return -ETIMEDOUT;
+	ret = mt6360_meter_event(pmu, true);
+	if (ret)
+		return ret;
+	for (i = 0; i < 25; i++) {
+		usleep_range(4000, 5000);
+		if (ktime_get_boot_ns() - start >=
+		    MT6360_ADC_TIMEOUT_MS * NSEC_PER_MSEC)
+			return -ETIMEDOUT;
+		ret = mt6360_meter_event(pmu, false);
+		if (ret < 0)
+			return ret;
+		if (!ret)
+			continue;
+		ret = mt6360_block_read(pmu, MT6360_ADC_REPORT,
+					sizeof(report), report);
+		if (ret)
+			return ret;
+		if (ktime_get_boot_ns() - start >=
+		    MT6360_ADC_TIMEOUT_MS * NSEC_PER_MSEC)
+			return -ETIMEDOUT;
+		if ((report[0] >> 4) != s->channel ||
+		    (report[0] & 0xf) != s->channel)
+			return -EPROTO;
+		*result = (report[1] << 8) | report[2];
+		return *result == 0xffff ? -ERANGE : 0;
+	}
+	return -ETIMEDOUT;
+}
+
+static int mt6360_meter_channel(struct mt6360_pmu *pmu,
+				 struct mt6360_meter_reading *s, u16 *result)
+{
+	u8 active[2] = { MT6360_ADC_EN, 0 };
+	u8 verify[2];
+	int ret, cleanup;
+	bool armed = false;
+
+	s->stage = "idle";
+	ret = mt6360_meter_idle(pmu, s);
+	if (ret)
+		return ret;
+
+	s->stage = "select";
+	ret = mt6360_pmu_reg_update_bits(pmu, MT6360_ADC_REPORT,
+					  MT6360_ADC_PREF, s->channel << 4);
+	if (ret)
+		goto restore;
+	active[s->channel < 8] |= BIT(s->channel % 8);
+	s->stage = "start";
+	armed = true;
+	ret = mt6360_block_write(pmu, MT6360_ADC_CTRL, sizeof(active), active);
+	if (ret)
+		goto restore;
+	ret = mt6360_block_read(pmu, MT6360_ADC_CTRL, sizeof(verify), verify);
+	if (ret || memcmp(active, verify, sizeof(verify))) {
+		ret = ret ?: -EIO;
+		goto restore;
+	}
+	s->stage = "conversion";
+	ret = mt6360_meter_wait(pmu, s, result);
+restore:
+	cleanup = mt6360_meter_restore(pmu, s, armed);
+	if (cleanup) {
+		/* Retry only cleanup of this attempt, never a measurement. */
+		if (mt6360_meter_restore(pmu, s, armed))
+			pmu->meter_blocked = true;
+		s->stage = "restore";
+		return cleanup;
+	}
+	if (ret)
+		return ret;
+	s->stage = "source";
+	return mt6360_meter_source(pmu, s);
+}
+
+/* Image +5bd48..5be08. Preserve signed division toward zero. */
+static int mt6360_meter_temp(u16 raw)
+{
+	return ((int)raw * 105 - 8000) / 100;
+}
+
+static int mt6360_meter_ibus(u16 raw, int aicr)
+{
+	return raw * ((aicr & 0xf8) < 0x18 ? 1900 : 2500);
+}
+
+static int mt6360_meter_sample(struct mt6360_pmu *pmu,
+				struct mt6360_meter_reading *s)
+{
+	int ret;
+
+	s->stage = "identity";
+	ret = mt6360_pmu_reg_read(pmu, MT6360_PMU_DEV_INFO);
+	if (ret < 0 || ret != 0x53)
+		return ret < 0 ? ret : -ENODEV;
+	s->stage = "source";
+	s->epoch = atomic_read(&pmu->cable_epoch);
+	ret = mt6360_meter_source(pmu, s);
+	if (ret)
+		return ret;
+	s->channel = MT6360_ADC_DIE;
+	ret = mt6360_meter_channel(pmu, s, &s->raw_die);
+	if (ret)
+		return ret;
+	/* +870780..8707f8 retries/reuses a previous temperature at 120 C.
+	 * This diagnostic cannot claim a fresh result in that case.
+	 */
+	if (!s->raw_die || mt6360_meter_temp(s->raw_die) >= 120) {
+		s->stage = "die-range";
+		return -ERANGE;
+	}
+	s->channel = MT6360_ADC_VBUS;
+	ret = mt6360_meter_channel(pmu, s, &s->raw_vbus);
+	if (ret)
+		return ret;
+	if (s->online && !s->raw_vbus) {
+		s->stage = "vbus-range";
+		return -ERANGE;
+	}
+	s->channel = MT6360_ADC_IBUS;
+	return mt6360_meter_channel(pmu, s, &s->raw_ibus);
+}
+
+static int mt6360_meter_capture(struct mt6360_pmu *pmu,
+				struct mt6360_meter_reading *s,
+				unsigned int *elapsed, bool *blocked)
+{
+	struct device *parent = &pmu->client->dev;
+	int ret;
+
+	if (!mutex_trylock(&pmu->meter_lock))
+		return -EBUSY;
+	s->start_ns = ktime_get_boot_ns();
+	if (pmu->meter_blocked) {
+		s->stage = "blocked";
+		ret = -EIO;
+	} else if (pmu->meter_suspended) {
+		ret = -EBUSY;
+	} else {
+		pm_stay_awake(parent);
+		ret = pm_runtime_get_sync(parent);
+		if (ret < 0) {
+			pm_runtime_put_noidle(parent);
+		} else {
+			ret = mt6360_meter_sample(pmu, s);
+			pm_runtime_put(parent);
+		}
+		pm_relax(parent);
+	}
+	*elapsed = div_u64(ktime_get_boot_ns() - s->start_ns, NSEC_PER_MSEC);
+	*blocked = pmu->meter_blocked;
+	mutex_unlock(&pmu->meter_lock);
+	if (!ret && *elapsed >= MT6360_ADC_TOTAL_MS) {
+		s->stage = "deadline";
+		ret = -ETIMEDOUT;
+	}
+	return ret;
+}
+
+static ssize_t usb_meter_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct mt6360_meter_reading s = { .stage = "pm", .online = -1 };
+	struct mt6360_pmu *pmu;
+	struct device *parent;
+	unsigned int elapsed;
+	bool blocked;
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	parent = dev->parent;
+	pmu = dev_get_drvdata(parent);
+	if (!pmu)
+		return -ENODEV;
+	ret = mt6360_meter_capture(pmu, &s, &elapsed, &blocked);
+	if (ret == -EBUSY && !s.start_ns)
+		return ret;
+	if (ret)
+		return scnprintf(buf, PAGE_SIZE,
+				 "stage=%s error=%d blocked=%u channel=%u elapsed_ms=%u\n",
+				 s.stage, ret, blocked, s.channel, elapsed);
+
+	return scnprintf(buf, PAGE_SIZE,
+			 "stage=ok error=0 blocked=0 die_c=%d vbus_uv=%u ibus_ua=%d raw_die=%u raw_vbus=%u raw_ibus=%u elapsed_ms=%u online=%d\n",
+			 mt6360_meter_temp(s.raw_die), s.raw_vbus * 6250U,
+			 mt6360_meter_ibus(s.raw_ibus, s.aicr), s.raw_die,
+			 s.raw_vbus, s.raw_ibus, elapsed, s.online);
+}
+static struct device_attribute dev_attr_usb_meter =
+	__ATTR_RO_MODE(usb_meter, 0400);
+
+static void mt6360_meter_register(struct mt6360_pmu *pmu,
+				   struct device_node *np, int rev)
+{
+	int ret;
+
+	if (!mt6360_meter_board(pmu, np, rev))
+		return;
+	ret = device_create_file(&pmu->chg->dev, &dev_attr_usb_meter);
+	if (ret)
+		dev_warn(&pmu->client->dev, "USB meter unavailable: %d\n", ret);
+	else
+		pmu->meter_attr = true;
 }
 
 /* Gate the interrupt indicator while changing masks and clearing events.
@@ -232,24 +702,23 @@ static const struct irq_domain_ops mt6360_pmu_irq_domain_ops = {
 	.xlate = irq_domain_xlate_onetwocell,
 };
 
-static irqreturn_t mt6360_pmu_irq_handler(int irq, void *data)
+/* Called by the IRQ thread, or once during resume for a deferred edge. */
+static int mt6360_pmu_dispatch(struct mt6360_pmu *pmu)
 {
-	struct mt6360_pmu *pmu = data;
 	struct device *dev = &pmu->client->dev;
 	u8 pending[MT6360_PMU_IRQ_BANKS], masks[MT6360_PMU_IRQ_BANKS];
 	unsigned int bank, bit, virq;
 	int ret;
 
-	ret = pm_runtime_get_sync(dev);
-	if (ret < 0) {
-		pm_runtime_put_noidle(dev);
-		return IRQ_HANDLED;
-	}
-
 	mutex_lock(&pmu->mask_lock);
 	ret = mt6360_block_read(pmu, MT6360_PMU_IRQ_STATUS, sizeof(pending),
 				pending);
 	memcpy(masks, pmu->masks, sizeof(masks));
+	if (!ret && ((pending[MT6360_PMU_ATTACHI / 8] &
+		     BIT(MT6360_PMU_ATTACHI % 8)) ||
+		    (pending[MT6360_PMU_CHRDET_EXT / 8] &
+		     BIT(MT6360_PMU_CHRDET_EXT % 8))))
+		atomic_inc(&pmu->cable_epoch);
 	mutex_unlock(&pmu->mask_lock);
 	if (ret)
 		goto out;
@@ -270,6 +739,11 @@ static irqreturn_t mt6360_pmu_irq_handler(int irq, void *data)
 						     bank * 8 + bit);
 		}
 	}
+	/* The parent IRQ thread can follow a resume replay of the same
+	 * assertion. A second, empty pass has no latches to acknowledge.
+	 */
+	if (!memchr_inv(pending, 0, sizeof(pending)))
+		return 0;
 	ret = mt6360_block_write(pmu, MT6360_PMU_IRQ_STATUS, sizeof(pending),
 				 pending);
 	if (!ret)
@@ -279,7 +753,48 @@ static irqreturn_t mt6360_pmu_irq_handler(int irq, void *data)
 out:
 	if (ret)
 		dev_err_ratelimited(dev, "PMU interrupt I/O failed: %d\n", ret);
-	pm_runtime_put(dev);
+	return ret;
+}
+
+static irqreturn_t mt6360_pmu_irq_entry(int irq, void *data)
+{
+	struct mt6360_pmu *pmu = data;
+
+	/* Cover the window between the device callback and genirq arming
+	 * IRQD_WAKEUP_ARMED, even without a userspace wakeup_count write.
+	 */
+	WRITE_ONCE(pmu->irq_edges, pmu->irq_edges + 1);
+	if (READ_ONCE(pmu->sleeping)) {
+		WRITE_ONCE(pmu->early_edges, pmu->early_edges + 1);
+		pm_wakeup_hard_event(&pmu->client->dev);
+	}
+	return IRQ_WAKE_THREAD;
+}
+
+static irqreturn_t mt6360_pmu_irq_handler(int irq, void *data)
+{
+	struct mt6360_pmu *pmu = data;
+	struct device *dev = &pmu->client->dev;
+	int ret;
+
+	mutex_lock(&pmu->irq_lock);
+	if (pmu->sleeping) {
+		/* GPIO4 is active low. Leave all PMU latches intact until
+		 * I2C5 is available again. The line need not fall twice.
+		 */
+		WRITE_ONCE(pmu->deferred, true);
+		pm_wakeup_hard_event(dev);
+	} else {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(dev);
+		} else {
+			ret = mt6360_pmu_dispatch(pmu);
+			pm_runtime_put(dev);
+		}
+		WRITE_ONCE(pmu->deferred, !!ret);
+	}
+	mutex_unlock(&pmu->irq_lock);
 	return IRQ_HANDLED;
 }
 
@@ -299,7 +814,9 @@ static int mt6360_pmu_irq_register(struct mt6360_pmu *pmu,
 				   struct device_node *np)
 {
 	struct device *dev = &pmu->client->dev;
+	struct irq_data *line;
 	const char *label;
+	u32 num;
 	int gpio, ret;
 
 	gpio = of_get_named_gpio(np, "mt6360,intr_gpio", 0);
@@ -318,12 +835,18 @@ static int mt6360_pmu_irq_register(struct mt6360_pmu *pmu,
 	pmu->irq = gpio_to_irq(gpio);
 	if (pmu->irq < 0)
 		return pmu->irq;
+	pmu->gpio = gpio;
+	line = irq_get_irq_data(pmu->irq);
+	pmu->wake_wired = line && irqd_to_hwirq(line) == 4 &&
+		pmu->client->addr == 0x34 && pmu->client->adapter->nr == 5 &&
+		!of_property_read_u32(np, "mt6360,intr_gpio_num", &num) &&
+		num == 4;
 
 	pmu->domain = irq_domain_add_linear(np, MT6360_PMU_IRQ_COUNT,
 					    &mt6360_pmu_irq_domain_ops, pmu);
 	if (!pmu->domain)
 		return -ENOMEM;
-	ret = devm_request_threaded_irq(dev, pmu->irq, NULL,
+	ret = devm_request_threaded_irq(dev, pmu->irq, mt6360_pmu_irq_entry,
 					mt6360_pmu_irq_handler,
 					IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
 					dev_name(dev), pmu);
@@ -339,6 +862,8 @@ static void mt6360_pmu_irq_unregister(struct mt6360_pmu *pmu)
 {
 	struct device *dev = &pmu->client->dev;
 
+	if (pmu->irq_wake)
+		disable_irq_wake(pmu->irq);
 	devm_free_irq(dev, pmu->irq, pmu);
 	mt6360_pmu_remove_domain(pmu);
 	device_init_wakeup(dev, false);
@@ -409,6 +934,9 @@ static int mt6360_pmu_i2c_probe(struct i2c_client *client,
 	pmu->client = client;
 	mutex_init(&pmu->io_lock);
 	mutex_init(&pmu->mask_lock);
+	mutex_init(&pmu->meter_lock);
+	mutex_init(&pmu->irq_lock);
+	atomic_set(&pmu->cable_epoch, 0);
 	i2c_set_clientdata(client, pmu);
 	pm_runtime_set_active(dev);
 
@@ -424,6 +952,7 @@ static int mt6360_pmu_i2c_probe(struct i2c_client *client,
 	ret = mt6360_pmu_subdev_register(pmu, np);
 	if (ret)
 		goto free_irq;
+	mt6360_meter_register(pmu, np, rev);
 	dev_info(dev, "MT6360 PMU revision %x, IRQ %d\n", rev & 0xf, pmu->irq);
 	of_node_put(np);
 	return 0;
@@ -443,6 +972,9 @@ static int mt6360_pmu_i2c_remove(struct i2c_client *client)
 {
 	struct mt6360_pmu *pmu = i2c_get_clientdata(client);
 
+	/* Drain an in-flight sysfs read before releasing the child or IRQ. */
+	if (pmu->meter_attr)
+		device_remove_file(&pmu->chg->dev, &dev_attr_usb_meter);
 	if (pmu->chg)
 		of_platform_device_destroy(&pmu->chg->dev, NULL);
 	mt6360_pmu_irq_unregister(pmu);
@@ -451,28 +983,208 @@ static int mt6360_pmu_i2c_remove(struct i2c_client *client)
 	return 0;
 }
 
+ssize_t mt6360_pmu_sleep_state(struct mt6360_pmu *pmu, char *buf)
+{
+	struct irq_data *line = irq_get_irq_data(pmu->irq);
+	bool wake = pmu->wake_wired && device_may_wakeup(&pmu->client->dev) &&
+		    line && !irqd_irq_disabled(line);
+
+	return scnprintf(buf, PAGE_SIZE,
+			 "irq=%d hwirq=%d wake=%u armed=%u sleeping=%u entries=%u resumes=%u edges=%u early=%u last_error=%d\n",
+			 pmu->irq, line ? (int)irqd_to_hwirq(line) : -1, wake,
+			 READ_ONCE(pmu->irq_wake), READ_ONCE(pmu->sleeping),
+			 READ_ONCE(pmu->sleep_entries), READ_ONCE(pmu->sleep_resumes),
+			 READ_ONCE(pmu->irq_edges), READ_ONCE(pmu->early_edges),
+			 READ_ONCE(pmu->sleep_error));
+}
+
+int mt6360_pmu_suspend_ready(struct mt6360_pmu *pmu)
+{
+	struct irq_data *line;
+	int level;
+
+	if (!pmu || !pmu->wake_wired || !device_may_wakeup(&pmu->client->dev))
+		return -ENODEV;
+	line = irq_get_irq_data(pmu->irq);
+	if (!line || irqd_irq_disabled(line))
+		return -EIO;
+	if (READ_ONCE(pmu->masks[MT6360_PMU_TREG / 8]) &
+	    BIT(MT6360_PMU_TREG % 8))
+		return -ENODEV;
+	if (READ_ONCE(pmu->sleeping) || READ_ONCE(pmu->deferred))
+		return -EBUSY;
+	level = gpio_get_value_cansleep(pmu->gpio);
+	return level < 0 ? level : level ? 0 : -EBUSY;
+}
+
+/*
+ * Check the real mask and level while the bus is live. In particular
+ * do not read 0x11 (watchdog service), the event banks, or any ADC.
+ * No stale diagnostic snapshot is required to enter sleep on battery.
+ */
+static int mt6360_pmu_sleep_levels(struct mt6360_pmu *pmu)
+{
+	static const u8 events[] = {
+		MT6360_PMU_TREG, MT6360_PMU_WDTMRI,
+		MT6360_PMU_ATTACHI, MT6360_PMU_CHRDET_EXT,
+	};
+	static const struct {
+		u8 addr;
+		u8 mask;
+	} reject[] = {
+		{ MT6360_ADC_CHRDET, MT6360_ADC_CHRDET_BIT },
+		{ 0x22, BIT(7) },		/* USBCHGEN */
+		{ 0xe0, BIT(4) },		/* charger thermal regulation */
+		{ 0xe1, BIT(1) | GENMASK(7, 4) },
+		{ 0xe3, BIT(3) },		/* safety timer */
+	};
+	unsigned int i;
+	int value;
+
+	value = mt6360_pmu_reg_read(pmu, MT6360_PMU_IND_MASK);
+	if (value)
+		return value < 0 ? value : -EIO;
+	for (i = 0; i < ARRAY_SIZE(events); i++) {
+		u8 bank = events[i] / 8;
+		u8 bit = BIT(events[i] % 8);
+
+		value = mt6360_pmu_reg_read(pmu, MT6360_PMU_IRQ_MASK + bank);
+		if (value < 0)
+			return value;
+		if ((value | pmu->masks[bank]) & bit)
+			return -EIO;
+	}
+	for (i = 0; i < ARRAY_SIZE(reject); i++) {
+		value = mt6360_pmu_reg_read(pmu, reject[i].addr);
+		if (value < 0)
+			return value;
+		if (value & reject[i].mask)
+			return -EBUSY;
+	}
+	value = mt6360_pmu_reg_read(pmu, 0x4a);
+	if (value < 0 || (value >> 6) == 3)
+		return value < 0 ? value : -EIO;
+	value = gpio_get_value_cansleep(pmu->gpio);
+	return value < 0 ? value : value ? 0 : -EBUSY;
+}
+
+static int mt6360_pmu_disarm(struct mt6360_pmu *pmu)
+{
+	int ret;
+
+	if (!pmu->irq_wake)
+		return 0;
+	ret = disable_irq_wake(pmu->irq);
+	if (!ret)
+		WRITE_ONCE(pmu->irq_wake, false);
+	return ret;
+}
+
 static int __maybe_unused mt6360_pmu_i2c_suspend(struct device *dev)
 {
 	struct mt6360_pmu *pmu = dev_get_drvdata(dev);
+	int ret;
 
-	if (device_may_wakeup(dev))
-		enable_irq_wake(pmu->irq);
-	disable_irq(pmu->irq);
-	return 0;
+	if (!mutex_trylock(&pmu->irq_lock)) {
+		WRITE_ONCE(pmu->sleep_error, -EBUSY);
+		return -EBUSY;
+	}
+	ret = IS_ENABLED(CONFIG_BL8000_SYSTEM_SLEEP) ?
+		mt6360_pmu_suspend_ready(pmu) : 0;
+	if (ret)
+		goto out;
+	if (!mutex_trylock(&pmu->meter_lock)) {
+		ret = -EBUSY;
+		goto out;
+	}
+	/* Image +869718 arms GPIO4. Keeping the line enabled here closes
+	 * the gap before mtk_eint_do_suspend() installs the wake mask.
+	 * Only IRQ dispatch is deferred, including on an aborted suspend.
+	 */
+	WRITE_ONCE(pmu->sleeping, true);
+	if (device_may_wakeup(dev) && !pmu->irq_wake) {
+		ret = enable_irq_wake(pmu->irq);
+		if (!ret)
+			WRITE_ONCE(pmu->irq_wake, true);
+	}
+	if (!ret && IS_ENABLED(CONFIG_BL8000_SYSTEM_SLEEP)) {
+		mutex_lock(&pmu->mask_lock);
+		ret = mt6360_pmu_sleep_levels(pmu);
+		mutex_unlock(&pmu->mask_lock);
+	}
+	if (ret) {
+		if (mt6360_pmu_disarm(pmu))
+			dev_err(dev, "could not disarm PMU wake\n");
+		WRITE_ONCE(pmu->sleeping, false);
+	} else {
+		pmu->meter_suspended = true;
+		WRITE_ONCE(pmu->sleep_entries, pmu->sleep_entries + 1);
+	}
+	mutex_unlock(&pmu->meter_lock);
+out:
+	WRITE_ONCE(pmu->sleep_error, ret);
+	mutex_unlock(&pmu->irq_lock);
+	return ret;
 }
 
 static int __maybe_unused mt6360_pmu_i2c_resume(struct device *dev)
 {
 	struct mt6360_pmu *pmu = dev_get_drvdata(dev);
+	int level, ret, err = 0;
 
-	enable_irq(pmu->irq);
-	if (device_may_wakeup(dev))
-		disable_irq_wake(pmu->irq);
-	return 0;
+	mutex_lock(&pmu->irq_lock);
+	ret = mt6360_pmu_disarm(pmu);
+	level = gpio_get_value_cansleep(pmu->gpio);
+	if (pmu->deferred || level == 0) {
+		err = mt6360_pmu_dispatch(pmu);
+		WRITE_ONCE(pmu->deferred, !!err);
+	}
+	WRITE_ONCE(pmu->sleeping, false);
+	mutex_lock(&pmu->meter_lock);
+	pmu->meter_suspended = false;
+	mutex_unlock(&pmu->meter_lock);
+	ret = ret ?: err ?: (level < 0 ? level : 0);
+	WRITE_ONCE(pmu->sleep_resumes, pmu->sleep_resumes + 1);
+	WRITE_ONCE(pmu->sleep_error, ret);
+	mutex_unlock(&pmu->irq_lock);
+	return ret;
 }
 
 static SIMPLE_DEV_PM_OPS(mt6360_pmu_pm_ops, mt6360_pmu_i2c_suspend,
 			 mt6360_pmu_i2c_resume);
+
+#ifdef CONFIG_BL8000_POWER
+/* The same bounded transaction as usb_meter. A second consumer may
+ * never bypass board identity, ownership, restoration or freshness.
+ */
+int bl8000_input_snapshot(struct mt6360_pmu *pmu,
+			   struct bl8000_input_reading *out)
+{
+	struct mt6360_meter_reading s = { .stage = "pm", .online = -1 };
+	unsigned int elapsed;
+	bool blocked;
+	int ret;
+
+	if (!pmu || !READ_ONCE(pmu->meter_attr))
+		return -ENODEV;
+	ret = mt6360_meter_capture(pmu, &s, &elapsed, &blocked);
+	if (ret)
+		return ret;
+	if (blocked)
+		return -EIO;
+	out->vbus_uv = s.raw_vbus * 6250;
+	out->ibus_ua = mt6360_meter_ibus(s.raw_ibus, s.aicr);
+	out->die_c = mt6360_meter_temp(s.raw_die);
+	out->online = s.online;
+	out->epoch = (u32)s.epoch;
+	return 0;
+}
+
+int bl8000_input_epoch(struct mt6360_pmu *pmu)
+{
+	return atomic_read(&pmu->cable_epoch);
+}
+#endif
 
 static const struct of_device_id mt6360_pmu_of_id[] = {
 	{ .compatible = "mediatek,mt6360_pmu" },

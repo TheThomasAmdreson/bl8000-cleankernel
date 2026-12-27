@@ -45,7 +45,7 @@ struct bl8000_video { int ready; };
 #define bl8000_dirty(info, first, end) assert((info) && (first) == 0 && (end) == BL_HEIGHT)
 #define schedule_delayed_work(work, delay) assert((delay) == 0 && main_fb.connected)
 #define bl8000_scanout_init(dir, layout, gates, video) assert((dir) && (video)->ready)
-#define bl8000_scanout_slots() 5
+#define bl8000_scanout_slots() slots
 #define bl8000_touch_status_init(dir) assert((dir) && main_fb.connected && !main_fb.result)
 struct bl8000_fb {
     int link, result;
@@ -60,6 +60,7 @@ static struct kobject directory;
 static struct fb_info info;
 static int link_rc, fb_rc, dsi_rc, pwm_rc, kms_rc;
 static unsigned int fb_calls, dsi_calls, pwm_calls, kms_calls;
+static unsigned int refresh_calls, slots;
 static bool board, sysfs;
 #define of_machine_is_compatible(s) (board && !strcmp((s), "mediatek,MT6877"))
 #define kobject_create_and_add(a, b) (sysfs ? &directory : NULL)
@@ -93,6 +94,12 @@ static int bl8000_kms_register(int dev)
     kms_calls++;
     return kms_rc;
 }
+static void bl8000_refresh_register(struct kobject *dir)
+{
+    assert(dir == &directory && slots && kms_calls == 1);
+    assert(!main_fb.connected && !dsi_rc);
+    refresh_calls++;
+}
 static int bl8000_backlight_register(void)
 {
     assert(!bl8000_display_ready() && !pwm_calls);
@@ -104,9 +111,11 @@ int main(void)
 {
     assert(bl8000_init() == -ENODEV);
     board = true;
-    for (unsigned int i = 0; i < 128; i++) {
+    for (unsigned int i = 0; i < 256; i++) {
         main_fb = (struct bl8000_fb){ .link = -EPROBE_DEFER };
         fb_calls = dsi_calls = pwm_calls = kms_calls = 0;
+        refresh_calls = 0;
+        slots = i & 128 ? 0 : 5;
         link_rc = i & 1 ? -EPROBE_DEFER : (i & 2 ? -ENODEV : 0);
         fb_rc = i & 4 ? -ENOENT : 0;
         dsi_rc = i & 8 ? -ENODEV : 0;
@@ -119,9 +128,10 @@ int main(void)
         assert(main_fb.connected == (!link_rc && !fb_rc));
         assert(pwm_calls == !link_rc);
         assert(dsi_calls == (!link_rc && !fb_rc && sysfs));
-        assert(kms_calls == (dsi_calls && !dsi_rc));
+        assert(kms_calls == (dsi_calls && !dsi_rc && slots));
+        assert(refresh_calls == kms_calls);
     }
-    puts("Display init, clock ordering and 128 dependency outcomes passed.");
+    puts("Display init, refresh publication, clock ordering and 256 dependency outcomes passed.");
     return 0;
 }
 '''

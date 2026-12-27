@@ -2,7 +2,7 @@
 /*
  * MT6877 EMI memory protection. Image +0x7facec..+0x7fb118,
  * +0x7fb408..+0x7fc27c, +0x1bdf33c, +0x1be13ec and +0x1beaf50.
- * Only the AP and the three factory shared-memory policies are exposed.
+ * Only the AP and the fixed factory shared-memory policies are exposed.
  */
 #include <linux/arm-smccc.h>
 #include <linux/init.h>
@@ -26,6 +26,7 @@
 #define EMI_REGION_SSPM		5
 #define EMI_REGION_SCP		7
 #define EMI_REGION_MCUPM	19
+#define EMI_REGION_CONN		27
 
 struct emi_policy {
 	const char *compatible;
@@ -152,6 +153,47 @@ int mt6877_emi_protect_scp(phys_addr_t start, size_t size)
 	mutex_unlock(&emi_lock);
 	return ret;
 }
+
+#ifdef CONFIG_MTK_BL8000_CONNINFRA
+/* conninfra.ko +0x11784..0x11810. No caller-selectable domains.
+ * Accept only the complete, dedicated no-map CONNSYS reservation.
+ * A WLAN DMA allocation is a different pool.
+ */
+int mt6877_emi_protect_conn(phys_addr_t start, size_t size)
+{
+	static const u32 apc[EMI_DOMAIN_CNT] = {
+		0, 5, 0, 0, 5, 5, 5, 5,
+		5, 5, 5, 5, 5, 5, 5, 5,
+	};
+	struct device_node *consumer, *np;
+	struct reserved_mem *mem;
+	int ret = -EINVAL;
+
+	if (size != 0x780000 || !IS_ALIGNED(start, SZ_1M) ||
+	    start < 0x50000000ULL || start > 0x90000000ULL - size)
+		return -ERANGE;
+	consumer = of_find_node_by_path("/consys@18000000");
+	if (!consumer || !of_device_is_available(consumer) ||
+	    !of_device_is_compatible(consumer, "mediatek,mt6877-consys"))
+		goto put;
+	np = of_parse_phandle(consumer, "memory-region", 0);
+	if (np && of_device_is_available(np) &&
+	    of_device_is_compatible(np, "mediatek,consys-reserve-memory") &&
+	    of_property_read_bool(np, "no-map") &&
+	    !of_property_read_bool(np, "reusable")) {
+		mem = of_reserved_mem_lookup(np);
+		if (mem && mem->base == start && mem->size == size) {
+			mutex_lock(&emi_lock);
+			ret = emi_set_region(EMI_REGION_CONN, start, start + size - 1, apc);
+			mutex_unlock(&emi_lock);
+		}
+	}
+	of_node_put(np);
+put:
+	of_node_put(consumer);
+	return ret;
+}
+#endif
 
 /* Device registration and the service handshakes may complete after the
  * factory late_initcall boundary. Serialize all three events. Never repeat

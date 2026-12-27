@@ -5,9 +5,11 @@
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
+#include <linux/soc/mediatek/mt6877-ufs-reset.h>
 #include <asm/unaligned.h>
 
 #include "ufshcd-pltfrm.h"
@@ -36,6 +38,7 @@
 #define UFS_MTK_AHIT_10_MS		0xc0a
 
 struct ufs_mtk_host {
+	struct ufs_hba_variant_ops vops;
 	struct phy *mphy;
 	struct regulator *va09;
 	struct reset_control *hci_rst;
@@ -52,6 +55,7 @@ struct ufs_mtk_host {
 	bool clocks_on;
 	bool unipro_lpm;
 	bool ahit_on;
+	bool lk_handoff;
 };
 
 static unsigned int ufs_mtk_get_boot_type(void)
@@ -75,18 +79,78 @@ static unsigned int ufs_mtk_get_boot_type(void)
 	return type <= UFS_MTK_BOOT_UFS ? type : 1;
 }
 
-static struct reset_control *ufs_mtk_get_reset(struct device *dev,
-					       const char *name)
+/* Link the consumer before acquiring exclusive handles. No unbind can
+ * free the provider's devres while the controller still holds a handle.
+ */
+static int ufs_mtk_link_resets(struct device *dev)
 {
-	struct reset_control *rst;
+	struct device_node *np = dev->of_node, *bank;
+	struct platform_device *supplier;
+	struct of_phandle_args spec;
+	unsigned int i;
+	int ret = -EINVAL;
 
-	rst = devm_reset_control_get_exclusive(dev, name);
-	if (IS_ERR(rst)) {
-		/* Even a missing syscon reset provider is optional here. */
-		dev_info(dev, "Failed to get %s: %ld\n", name, PTR_ERR(rst));
-		return NULL;
+	bank = of_find_node_by_path("/syscon@10001000/reset-controller");
+	if (!mt6877_ufs_reset_bank(bank) ||
+	    of_count_phandle_with_args(np, "resets", "#reset-cells") != 3)
+		goto out;
+	for (i = 0; i < 3; i++) {
+		if (of_parse_phandle_with_args(np, "resets", "#reset-cells",
+					       i, &spec))
+			goto out;
+		if (spec.np != bank || spec.args_count != 1 ||
+		    spec.args[0] != i) {
+			of_node_put(spec.np);
+			goto out;
+		}
+		of_node_put(spec.np);
 	}
-	return rst;
+	supplier = of_find_device_by_node(bank);
+	ret = -EPROBE_DEFER;
+	if (!supplier)
+		goto out;
+	if (device_trylock(&supplier->dev)) {
+		if (device_is_registered(&supplier->dev) &&
+		    supplier->dev.driver)
+			ret = device_link_add(dev, &supplier->dev,
+					      DL_FLAG_AUTOREMOVE_CONSUMER) ?
+				0 : -EINVAL;
+		device_unlock(&supplier->dev);
+	}
+	put_device(&supplier->dev);
+out:
+	of_node_put(bank);
+	return ret;
+}
+
+static int ufs_mtk_get_resets(struct device *dev, struct ufs_mtk_host *host)
+{
+	static const char * const names[] = {
+		"hci_rst", "unipro_rst", "crypto_rst",
+	};
+	struct reset_control *lines[ARRAY_SIZE(names)];
+	unsigned int i;
+	int ret;
+
+	if (!of_find_property(dev->of_node, "resets", NULL))
+		return 0;
+	if (host->lk_handoff) {
+		ret = ufs_mtk_link_resets(dev);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		if (host->lk_handoff && of_property_match_string(dev->of_node,
+					"reset-names", names[i]) != (int)i)
+			return -EINVAL;
+		lines[i] = devm_reset_control_get_exclusive(dev, names[i]);
+		if (IS_ERR(lines[i]))
+			return PTR_ERR(lines[i]);
+	}
+	host->hci_rst = lines[0];
+	host->unipro_rst = lines[1];
+	host->crypto_rst = lines[2];
+	return 0;
 }
 
 static void ufs_mtk_sip_power(unsigned int supply, bool on)
@@ -250,18 +314,35 @@ static int ufs_mtk_hce_enable_notify(struct ufs_hba *hba,
 				     enum ufs_notify_change_status status)
 {
 	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+	struct reset_control *lines[] = {
+		host->hci_rst, host->crypto_rst, host->unipro_rst,
+	};
+	unsigned int i;
+	int ret = 0, err;
 
-	if (status != PRE_CHANGE || host->unipro_lpm)
+	if (status != PRE_CHANGE || host->unipro_lpm || !host->hci_rst)
 		return 0;
 
-	reset_control_assert(host->hci_rst);
-	reset_control_assert(host->crypto_rst);
-	reset_control_assert(host->unipro_rst);
-	usleep_range(100, 110);
-	reset_control_deassert(host->unipro_rst);
-	reset_control_deassert(host->crypto_rst);
-	reset_control_deassert(host->hci_rst);
-	return 0;
+	/* Keep the tested first LK handoff. Subsequent recovery can use
+	 * Image +bd2ebc..bd2ef0 now that all three lines have real owners.
+	 */
+	if (host->lk_handoff) {
+		host->lk_handoff = false;
+		return 0;
+	}
+	for (i = 0; i < ARRAY_SIZE(lines); i++) {
+		ret = reset_control_assert(lines[i]);
+		if (ret)
+			break;
+	}
+	if (i)
+		usleep_range(100, 110);
+	while (i) {
+		err = reset_control_deassert(lines[--i]);
+		if (err && !ret)
+			ret = err;
+	}
+	return ret;
 }
 
 /* Called after writing HCE. A retained UniPro link needs no start delay. */
@@ -503,12 +584,9 @@ static int ufs_mtk_pm_link(struct ufs_hba *hba, bool resume)
 static int ufs_mtk_init(struct ufs_hba *hba)
 {
 	struct device *dev = hba->dev;
-	struct ufs_mtk_host *host;
+	struct ufs_mtk_host *host = container_of(hba->vops,
+						struct ufs_mtk_host, vops);
 	int ret;
-
-	host = devm_kzalloc(dev, sizeof(*host), GFP_KERNEL);
-	if (!host)
-		return -ENOMEM;
 
 	host->mphy = devm_of_phy_get_by_index(dev, dev->of_node, 0);
 	if (IS_ERR(host->mphy)) {
@@ -517,9 +595,6 @@ static int ufs_mtk_init(struct ufs_hba *hba)
 		host->mphy = NULL;
 	}
 
-	host->hci_rst = ufs_mtk_get_reset(dev, "hci_rst");
-	host->unipro_rst = ufs_mtk_get_reset(dev, "unipro_rst");
-	host->crypto_rst = ufs_mtk_get_reset(dev, "crypto_rst");
 	of_property_read_u32(dev->of_node, "mediatek,refclk_ctrl",
 			     &host->refclk_ctrl);
 
@@ -581,7 +656,9 @@ static struct ufs_hba_variant_ops ufs_hba_mtk_vops = {
 
 static int ufs_mtk_probe(struct platform_device *pdev)
 {
+	struct ufs_mtk_host *host;
 	struct resource *res;
+	int ret;
 
 	if (ufs_mtk_get_boot_type() != UFS_MTK_BOOT_UFS)
 		return -ENODEV;
@@ -590,7 +667,18 @@ static int ufs_mtk_probe(struct platform_device *pdev)
 	if (!res || resource_size(res) < UFS_MTK_REG_STATE + sizeof(u32))
 		return -EINVAL;
 
-	return ufshcd_pltfrm_init(pdev, &ufs_hba_mtk_vops);
+	/* Resolve deferral before the generic probe can enable or unwind
+	 * VCC. Pass the host through the per-instance variant ops.
+	 */
+	host = devm_kzalloc(&pdev->dev, sizeof(*host), GFP_KERNEL);
+	if (!host)
+		return -ENOMEM;
+	host->lk_handoff = of_machine_is_compatible("mediatek,MT6877");
+	ret = ufs_mtk_get_resets(&pdev->dev, host);
+	if (ret)
+		return ret;
+	host->vops = ufs_hba_mtk_vops;
+	return ufshcd_pltfrm_init(pdev, &host->vops);
 }
 
 static int ufs_mtk_remove(struct platform_device *pdev)

@@ -18,9 +18,9 @@
 #include <unistd.h>
 #include "phone.h"
 
-enum service { POWER, USB, ACM, SSH, SCREEN, MONITOR, NSERVICES };
+enum service { POWER, USB, ACM, SSH, SCREEN, MONITOR, SLEEP, NSERVICES };
 enum action { NONE, OFF, RESTART, BOOTLOADER };
-static const char *names[] = { "power keys", "USB", "ACM shell", "SSH", "screen", "monitor" };
+static const char *names[] = { "power keys", "USB", "ACM shell", "SSH", "screen", "monitor", "sleep" };
 
 static bool bootloader_available(void)
 {
@@ -211,6 +211,8 @@ static pid_t start(enum service svc)
 		_exit(keys(false));
 	if (svc == MONITOR)
 		_exit(monitor_service());
+	if (svc == SLEEP)
+		_exit(sleep_service());
 	if (svc == SCREEN) {
 		execl("/sbin/phone", "phone", "screen", "toggle", (char *)NULL);
 		_exit(127);
@@ -331,6 +333,8 @@ int supervise(void)
 			if (i == SSH && (access(AUTH, R_OK) || access(RUN "net", R_OK)))
 				continue;
 			if (i == SCREEN && !toggle)
+				continue;
+			if (i == SLEEP && (!children[POWER] || !children[MONITOR]))
 				continue;
 			children[i] = start(i);
 			if (i == SCREEN && children[i])

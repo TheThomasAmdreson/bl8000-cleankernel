@@ -40,6 +40,7 @@ static struct ili_panel panel = {
 };
 static DEFINE_MUTEX(control_lock);
 static DEFINE_MUTEX(event_lock);
+static unsigned int visible_epoch;
 #ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM
 static DEFINE_MUTEX(iram_lock);
 #endif
@@ -84,6 +85,8 @@ void bl8000_touch_screen(bool lit)
 	mutex_lock(&iram_lock);
 #endif
 	mutex_lock(&event_lock);
+	if (visible != lit)
+		visible_epoch++;
 	WRITE_ONCE(visible, lit);
 	if (!lit)
 		ili_release(&panel);
@@ -108,12 +111,18 @@ static irqreturn_t ili_thread(int irq, void *data)
 	struct ili_panel *p = data;
 	struct bl8000_ili_frame frame;
 	unsigned long now = jiffies;
+	unsigned int epoch;
+	bool allowed;
 	int ret;
 
 	/* Only the ONESHOT thread reads reports. Stop drains this IRQ before
 	 * closing the bus. The input core tracks lifetimes via DROP_UNUSED.
 	 * Decode absolute slot positions independent of screen blanking.
 	 */
+	mutex_lock(&event_lock);
+	epoch = visible_epoch;
+	allowed = visible;
+	mutex_unlock(&event_lock);
 	if (time_after_eq(now, p->window + HZ)) {
 		p->window = now;
 		p->rate = 0;
@@ -138,7 +147,7 @@ static irqreturn_t ili_thread(int irq, void *data)
 		p->frames++;
 		p->streak = 0;
 		p->error = 0;
-		if (visible)
+		if (allowed && visible && visible_epoch == epoch)
 			ili_emit(p, &frame);
 		else
 			p->suppressed++;
@@ -384,6 +393,7 @@ static int ili_open(struct ili_panel *p, bool identify, u32 load_pid)
 		return ret;
 	mutex_lock(&event_lock);
 	s->step = "running";
+	visible_epoch++;
 	p->window = jiffies;
 	p->error = 0;
 	/* Publish all session fields before allowing report IRQs. */
@@ -407,12 +417,12 @@ static ssize_t state_show(struct kobject *k, struct kobj_attribute *a,
 	mutex_lock(&control_lock);
 	mutex_lock(&event_lock);
 	n = scnprintf(buf, PAGE_SIZE,
-		      "running=%u step=%s error=%d lit=%u avdd_added=%u pid=%08x core=%08x format=%02x ack=%02x header=%02x frames=%u rejected=%u dark=%u contacts=%u iram=%s bound=%08x used=%u blocked=%u\n",
+		      "running=%u step=%s error=%d lit=%u avdd_added=%u pid=%08x core=%08x format=%02x ack=%02x header=%02x frames=%u rejected=%u dark=%u contacts=%u iram=%s bound=%08x used=%u blocked=%u epoch=%u\n",
 		      p->running, s->step, p->error, visible, p->power_added,
 		      s->pid, s->core, s->format, READ_ONCE(s->ack),
 		      READ_ONCE(s->header), p->frames, p->bad, p->suppressed,
 		      hweight32(p->active), bound ? "manual" : "off", bound,
-		      p->iram_used, s->uncertain);
+		      p->iram_used, s->uncertain, visible_epoch);
 	mutex_unlock(&event_lock);
 	mutex_unlock(&control_lock);
 	return n;
@@ -517,3 +527,23 @@ static int __init bl8000_ili_init(void)
 	return ret;
 }
 late_initcall(bl8000_ili_init);
+
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+/* The optional manual transport owns SPI1 directly. Its open DMA/ICE
+ * session is not managed by spi_master_suspend(). Never suspend through
+ * such a transaction or restart a volatile download on wake.
+ */
+int bl8000_touch_suspend(bool *active)
+{
+	int ret = 0;
+
+	*active = false;
+	if (!mutex_trylock(&control_lock))
+		return -EBUSY;
+	if (panel.running || panel.session.bus || panel.avdd_pin >= 0 ||
+	    panel.shutting_down)
+		ret = -EBUSY;
+	mutex_unlock(&control_lock);
+	return ret;
+}
+#endif

@@ -4927,6 +4927,13 @@ static int regulator_late_cleanup(struct device *dev, void *data)
 	if (!regulator_ops_is_valid(rdev, REGULATOR_CHANGE_STATUS))
 		return 0;
 
+	/* Cleanup only visits unowned rails. A provider may require a
+	 * balanced enable/disable pair before it can change that state.
+	 */
+	if (rdev->desc->disable_requires_use_count && !rdev->ena_pin &&
+	    ops->disable)
+		return 0;
+
 	regulator_lock(rdev);
 
 	if (rdev->use_count)

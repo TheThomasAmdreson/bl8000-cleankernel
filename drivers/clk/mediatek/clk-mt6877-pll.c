@@ -82,6 +82,17 @@ static const struct mt6877_pll_desc mfg_plls[] = {
 
 static const struct mt6877_power_status mfg_power = { 0xef8, 0xefc, 0x3f };
 
+/* Both GPU PLLs share one bank. A partial domain transition, a posted
+ * acknowledgement in only one SPM register or a failed read cannot
+ * authorize a register access. APMIXED has no MFG power dependency.
+ */
+static bool mt6877_pll_accessible(const struct mt6877_pll *pll)
+{
+	if (!IS_ENABLED(CONFIG_BL8000_GPU_POWER) || !pll->spm)
+		return true;
+	return mt6877_mfg_accessible(pll->spm, &mfg_power);
+}
+
 static inline void pll_update(void __iomem *reg, u32 mask, bool set)
 {
 	u32 val = readl(reg);
@@ -95,6 +106,8 @@ static int mt6877_pll_prepare(struct clk_hw *hw)
 	const struct mt6877_pll_desc *d = pll->desc;
 	void __iomem *base = pll->base;
 
+	if (!mt6877_pll_accessible(pll))
+		return -EHOSTDOWN;
 	pll_update(base + d->power, PLL_PWR_ON, true);
 	udelay(1);
 	pll_update(base + d->power, PLL_ISO, false);
@@ -116,6 +129,8 @@ static void mt6877_pll_unprepare(struct clk_hw *hw)
 	void __iomem *base = pll->base;
 	int i;
 
+	if (!mt6877_pll_accessible(pll))
+		return;
 	/* Three reset pulses before holding reset low (+63f2ec..63f4b4). */
 	if (d->reset) {
 		for (i = 0; i < 3; i++) {
@@ -137,7 +152,8 @@ static int mt6877_pll_is_prepared(struct clk_hw *hw)
 {
 	struct mt6877_pll *pll = to_mt6877_pll(hw);
 
-	if (!mt6877_clk_powered(pll->spm, &mfg_power))
+	if (IS_ENABLED(CONFIG_BL8000_GPU_POWER) ?
+	    !mt6877_pll_accessible(pll) : !mt6877_clk_powered(pll->spm, &mfg_power))
 		return 0;
 	return !!(readl(pll->base + pll->desc->con0) & PLL_EN);
 }
@@ -158,6 +174,12 @@ static unsigned long mt6877_pll_recalc_rate(struct clk_hw *hw,
 	struct mt6877_pll *pll = to_mt6877_pll(hw);
 	const struct mt6877_pll_desc *d = pll->desc;
 	u32 shift, pcw;
+
+	/* gpufreq parks MFGPLL1 under its atomic shader-transition lock.
+	 * Do not touch an unpowered MFG register during CCF re-evaluation.
+	 */
+	if (!mt6877_pll_accessible(pll))
+		return 0;
 
 	shift = (readl(pll->base + d->divider) & PLL_POSTDIV) >> 24;
 	pcw = readl(pll->base + d->pcw) & GENMASK(d->pcw_bits - 1, 0);
@@ -202,6 +224,8 @@ static int mt6877_pll_set_rate(struct clk_hw *hw, unsigned long rate,
 
 	if (!parent)
 		return -EINVAL;
+	if (!mt6877_pll_accessible(pll))
+		return -EHOSTDOWN;
 	pcw = pll_calc_pcw(d, rate, parent, &shift);
 	if (d->pcw_bits == 32) {
 		val = readl(base + 0x0c);
@@ -280,6 +304,8 @@ static int mt6877_register_plls(struct platform_device *pdev,
 			d = &lp5_univpll;
 		init.name = d->name;
 		init.flags = d->critical ? CLK_IS_CRITICAL : 0;
+		if (IS_ENABLED(CONFIG_BL8000_GPU_POWER) && table == mfg_plls)
+			init.flags |= CLK_GET_RATE_NOCACHE;
 		plls[i].desc = d;
 		plls[i].base = base;
 		plls[i].spm = spm;

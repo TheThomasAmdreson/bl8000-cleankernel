@@ -23,6 +23,7 @@
 #endif
 #define SYS BL_TEST_ROOT "/sys/"
 #define DISPLAY SYS "kernel/bl8000_display/"
+#define MAIN_TOUCH SYS "kernel/bl8000_touch/"
 #define PSY SYS "class/power_supply/"
 #define BC12 PSY "primary_chg/device/"
 #define UDC SYS "class/udc/usb0/"
@@ -58,6 +59,7 @@ struct observer {
 	unsigned int trial_transitions;
 	int abort_code;
 	bool edge;
+	bool retry;
 	bool eligible;
 	bool layout;
 	int64_t next;
@@ -75,6 +77,8 @@ static const char * const phases[] = {
 static const char * const handoff[] = {
 	"none", "wait", "stable", "ready", "expired", "cancel",
 };
+
+static const char * const policies[] = { "auto", "observe", "compare" };
 
 static int64_t uptime_ms(void)
 {
@@ -268,6 +272,7 @@ int heat_cmd(void)
 	show_attr("cable", BC12 "cable_state");
 	show_attr("USB type", PSY "primary_chg/usb_type");
 	show_attr("USB link", UDC "device/link_state");
+	show_attr("USB profile", UDC "device/port_profile");
 	show_attr("UDC", UDC "state");
 	show_attr("speed", UDC "current_speed");
 	a = activity_snapshot();
@@ -575,6 +580,9 @@ static void record_sample(int fd, unsigned int seq, int64_t ms,
 	char raw[1024], speed[48], soc[32], line[RECORD_SIZE] = {0};
 	char sodi[24], infra[24], golden[24], irq[48], rate[16], level[16], low[32];
 	char stream[48], ovl[48], hrt[16], srt[16], xfer[16];
+	char hz[8], uf[4], abnormal[4], dsi[4], relay[4], frames[16], bad[16];
+	char session[16], changes[16];
+	char stream_view[8], plane_view[8], bw_err[16];
 	unsigned int slot = seq < EARLY ? seq : EARLY + (seq - EARLY) % RING;
 	int n;
 
@@ -582,14 +590,37 @@ static void record_sample(int fd, unsigned int seq, int64_t ms,
 	token(idle, "infra", infra, sizeof(infra));
 	token(idle, "golden", golden, sizeof(golden));
 	token(idle, "irq", irq, sizeof(irq));
+	token(idle, "hz", hz, sizeof(hz));
+	token(idle, "rdma_uf", uf, sizeof(uf));
+	token(idle, "rdma_abnormal", abnormal, sizeof(abnormal));
+	if (read_line(DISPLAY "refresh", raw, sizeof(raw)) ||
+	    strncmp(raw, "available=1 ", sizeof("available=1 ") - 1))
+		raw[0] = 0;
+	token(raw, "dsi_uf", dsi, sizeof(dsi));
+	token(raw, "dsi_relay", relay, sizeof(relay));
+	token(raw, "changes", changes, sizeof(changes));
+	/* Frame counts only. No input nodes, locations or touch events. */
+	read_line(MAIN_TOUCH "state", raw, sizeof(raw));
+	token(raw, "frames", frames, sizeof(frames));
+	token(raw, "rejected", bad, sizeof(bad));
+	token(raw, "epoch", session, sizeof(session));
 	read_line(DISPLAY "stream", raw, sizeof(raw));
+	token(raw, "status", stream_view, sizeof(stream_view));
+	if (strcmp(stream_view, "live"))
+		raw[0] = 0;
 	token(raw, "added", stream, sizeof(stream));
 	token(raw, "low", low, sizeof(low));
 	read_line(DISPLAY "planes", raw, sizeof(raw));
+	token(raw, "status", plane_view, sizeof(plane_view));
+	if (strcmp(plane_view, "live"))
+		raw[0] = 0;
 	token(raw, "added", ovl, sizeof(ovl));
 	token(raw, "retired", xfer, sizeof(xfer));
 	read_line(DISPLAY "bandwidth", raw, sizeof(raw));
 	token(raw, "dram", rate, sizeof(rate));
+	token(raw, "hw", bw_err, sizeof(bw_err));
+	if (strcmp(bw_err, "0"))
+		raw[0] = 0;
 	token(raw, "level", level, sizeof(level));
 	token(raw, "srt100", srt, sizeof(srt));
 	token(raw, "hrt30", hrt, sizeof(hrt));
@@ -606,7 +637,10 @@ static void record_sample(int fd, unsigned int seq, int64_t ms,
 		     "dram=%s level=%s srt100=%s hrt30=%s sodi=%s infra=%s golden=%s "
 		     "rdma_ovl=%s fifo=%s added_stream=%s added_ovl=%s retired=%s "
 		     "irq_usb=%lld irq_wdt=%lld rx=%lld tx=%lld "
-		     "type=%d handoff=%s remain_ms=%lld",
+		     "type=%d handoff=%s remain_ms=%lld policy=%s hz=%s rate_changes=%s "
+		     "rdma_uf=%s rdma_abnormal=%s dsi_uf=%s dsi_relay=%s "
+		     "touch_frames=%s touch_rejected=%s touch_epoch=%s "
+		     "stream_view=%s plane_view=%s bw_err=%s retry=%d",
 		     (long long)ms, phases[o->phase], r->role, r->transitions, s->phys,
 		     s->clocks, s->error, s->attach, s->online, s->detected, s->source,
 		     r->udc, speed, o->eligible, o->layout,
@@ -616,7 +650,9 @@ static void record_sample(int fd, unsigned int seq, int64_t ms,
 		     number(LIGHT "actual_brightness"), number(LIGHT "bl_power"),
 		     rate, level, srt, hrt, sodi, infra, golden, irq, low, stream, ovl, xfer,
 		     a.usb, a.wdt, a.rx, a.tx, s->type, handoff[o->window.event],
-		     o->phase == SETTLE ? (long long)(o->window.deadline - ms) : 0LL);
+		     o->phase == SETTLE ? (long long)(o->window.deadline - ms) : 0LL,
+		     policies[o->trial.mode], hz, changes, uf, abnormal, dsi, relay,
+		     frames, bad, session, stream_view, plane_view, bw_err, o->retry);
 	if (n < 0 || (size_t)n >= sizeof(line) || flock(fd, LOCK_EX | LOCK_NB))
 		return;
 	ssize_t done = pwrite(fd, line, sizeof(line), (off_t)slot * RECORD_SIZE);
@@ -705,7 +741,7 @@ int monitor_service(void)
 		struct idle_trial preview;
 		int64_t now = uptime_ms();
 		struct reading scan;
-		bool changed, sample, command, udc_known;
+		bool changed, sample, command, udc_known, guard;
 		bool had_vote = o.request_fd >= 0;
 		int rc;
 
@@ -725,7 +761,7 @@ int monitor_service(void)
 		}
 		read_source(&scan, link, cable);
 		udc_known = read_udc(&scan);
-		if (o.phase == SETTLE && strcmp(prev_udc, scan.udc))
+		if (strcmp(prev_udc, scan.udc))
 			changed = true;
 		strcpy(prev_udc, scan.udc);
 		/* POLLPRI can merge a quick reconnect and detach. A changed
@@ -747,9 +783,22 @@ int monitor_service(void)
 		if (o.settled && now >= o.settled)
 			o.settled = 0;
 		if (sample) {
+			char error[16];
+
 			o.layout = latency_layout();
+			o.retry = false;
 			o.eligible = !read_line(DISPLAY "idle", idle, sizeof(idle)) &&
 				!strncmp(idle, "eligible=1 ", 11);
+			token(idle, "err", error, sizeof(error));
+			/* One fresh read before dropping an existing AUTO vote on
+			 * an isolated row timeout. Never grant on stale evidence.
+			 */
+			if (!o.eligible && had_vote && o.layout && o.trial.mode == AUTO &&
+			    !strcmp(error, "-110")) {
+				o.retry = true;
+				o.eligible = !read_line(DISPLAY "idle", idle, sizeof(idle)) &&
+					!strncmp(idle, "eligible=1 ", 11);
+			}
 		}
 		if (o.trial.start && !o.trial.finished && (!o.layout || !o.eligible)) {
 			o.abort_code = 2;
@@ -766,8 +815,9 @@ int monitor_service(void)
 			o.trial_transitions = scan.transitions;
 		if (phase != o.phase)
 			sample = true;
-		if (!wants_guard(phase) || o.request_fd >= 0 || sample)
-			o.issue_error = set_constraint(&o, wants_guard(phase));
+		guard = wants_guard(o.trial.mode, phase, o.layout && o.eligible);
+		if (!guard || o.request_fd >= 0 || sample)
+			o.issue_error = set_constraint(&o, guard);
 		if ((phase == FIRST || phase == LAST) && o.issue_error) {
 			o.trial.finished = true;
 			o.abort_code = 3;

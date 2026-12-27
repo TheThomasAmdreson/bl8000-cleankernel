@@ -3,6 +3,7 @@
  * BL8000 MT6359P RTC. The RTC banks use the wrapper's 16-bit register
  * map directly, including the calendar write trigger shared with MFD.
  */
+#include <linux/alarmtimer.h>
 #include <linux/capability.h>
 #include <linux/completion.h>
 #include <linux/cpu.h>
@@ -16,7 +17,9 @@
 #include <linux/regmap.h>
 #include <linux/rtc.h>
 #include <linux/sched/clock.h>
+#include <linux/soc/mediatek/mt6877-wdt.h>
 #include <linux/suspend.h>
+#include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 #include <asm/unaligned.h>
@@ -82,10 +85,24 @@ struct mt6359p_rtc {
 	struct notifier_block pm;
 	struct completion resumed;
 	struct work_struct reboot;
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	struct {
+		u32 cycle, fired, alarms, low_power;
+		unsigned int enabled, mask;
+		time64_t now, target;
+		u64 guard_ns;
+		int result, irq_error;
+		bool verified;
+	} sleep;
+#endif
 };
 
 static int mt_rtc_commit(struct mt6359p_rtc *rtc)
 {
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	/* A write after validation invalidates the late alarm snapshot. */
+	WRITE_ONCE(rtc->bus->alarm_checked, false);
+#endif
 	return mt6359p_rtc_trigger(rtc->bus, rtc->base);
 }
 
@@ -422,6 +439,23 @@ static int mt_rtc_pm_event(struct notifier_block *nb, unsigned long event,
 
 	mutex_lock(&rtc->bus->lock);
 	rtc->suspending = event == PM_SUSPEND_PREPARE;
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	WRITE_ONCE(rtc->bus->alarm_checked, false);
+	if (rtc->suspending) {
+		rtc->sleep.cycle++;
+		rtc->sleep.result = -EINPROGRESS;
+		rtc->sleep.irq_error = 0;
+		rtc->sleep.verified = false;
+		rtc->sleep.enabled = 0;
+		rtc->sleep.mask = 0;
+		rtc->sleep.fired = 0;
+		rtc->sleep.now = 0;
+		rtc->sleep.target = 0;
+		rtc->sleep.guard_ns = 0;
+	} else if (rtc->sleep.result == -EINPROGRESS) {
+		rtc->sleep.result = -ECANCELED;
+	}
+#endif
 	if (!rtc->suspending && rtc->reboot_waiting) {
 		rtc->reboot_waiting = false;
 		complete(&rtc->resumed);
@@ -429,6 +463,154 @@ static int mt_rtc_pm_event(struct notifier_block *nb, unsigned long event,
 	mutex_unlock(&rtc->bus->lock);
 	return NOTIFY_OK;
 }
+
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+/*
+ * Check the live compare registers, not just RTC core's cached
+ * rtc_wkalrm. The core owns the timer queue and restores an earlier
+ * user alarm when the temporary alarmtimer entry is removed.
+ *
+ * Do not let a temporary wake alarm overwrite an unqueued direct
+ * power-on alarm. Check before any device's .suspend and repeat
+ * after alarmtimer_suspend(), under the normal RTC lock order.
+ */
+static int mt_rtc_verify_locked(struct mt6359p_rtc *rtc, bool late)
+{
+	struct timerqueue_node *next;
+	struct rtc_time now, target, expected;
+	time64_t delta, offset;
+	u64 due = late ? mt6877_wdt_sleep_deadline() : 0;
+	u64 boot;
+	u16 regs[MT_FIELDS];
+	unsigned int en, mask;
+	int ret;
+
+	lockdep_assert_held(&rtc->rtc->ops_lock);
+	lockdep_assert_held(&rtc->bus->lock);
+	if (due == U64_MAX || !rtc->suspending || rtc->reboot_waiting)
+		return -EBUSY;
+	if (due && alarmtimer_get_rtcdev() != rtc->rtc)
+		return -ENODEV;
+	rtc->sleep.guard_ns = due;
+	rtc->sleep.target = 0;
+	rtc->sleep.now = 0;
+	rtc->sleep.mask = 0;
+	ret = regmap_read(rtc->bus->map, rtc->base + MT_RTC_IRQ_EN, &en);
+	if (ret)
+		return ret;
+	rtc->sleep.enabled = en;
+	next = timerqueue_getnext(&rtc->rtc->timerqueue);
+	if (!(en & MT_RTC_IRQ_AL))
+		return next || due ? -ENXIO : 0;
+	if (!device_may_wakeup(rtc->dev) || !(en & MT_RTC_IRQ_ONESHOT))
+		return -EACCES;
+	if (!next)
+		return -EBUSY;
+	ret = regmap_read(rtc->bus->map, rtc->base + MT_RTC_AL_MASK, &mask);
+	if (ret)
+		return ret;
+	rtc->sleep.mask = mask;
+	if (mask != MT_RTC_AL_MASK_DOW)
+		return -EPROTO;
+	ret = regmap_bulk_read(rtc->bus->map, rtc->base + MT_RTC_AL_SEC,
+			       regs, ARRAY_SIZE(regs));
+	if (!ret)
+		ret = mt_rtc_decode(regs, &target);
+	if (!ret)
+		ret = mt_rtc_read_locked(rtc, &now);
+	if (ret)
+		return ret;
+	rtc->sleep.now = rtc_tm_to_time64(&now);
+	rtc->sleep.target = rtc_tm_to_time64(&target);
+	delta = rtc->sleep.target - rtc->sleep.now;
+	if (delta <= 0)
+		return -ETIME;
+	expected = rtc_ktime_to_tm(next->expires);
+	offset = rtc->sleep.target - rtc_tm_to_time64(&expected);
+	/* Existing alarms are imported exactly at registration. Ordinary
+	 * set_alarm adds one second (+cc6658), preserving factory behavior.
+	 */
+	if (offset != 0 && offset != 1)
+		return -ESTALE;
+	if (!due)
+		return 0;
+	boot = ktime_get_boot_ns();
+	if (boot >= due)
+		return -ETIME;
+	/* rtc_ktime_to_tm rounds up, then the MT6359P adds one second.
+	 * An earlier user alarm may legitimately win over the guard.
+	 */
+	if ((u64)delta > 1 + DIV_ROUND_UP_ULL(due - boot, NSEC_PER_SEC))
+		return -ERANGE;
+	return 0;
+}
+
+static int mt_rtc_sleep_check(struct device *dev, bool late)
+{
+	struct mt6359p_rtc *rtc = dev_get_drvdata(dev);
+	int ret;
+
+	mutex_lock(&rtc->rtc->ops_lock);
+	mutex_lock(&rtc->bus->lock);
+	ret = mt_rtc_verify_locked(rtc, late);
+	if (late || ret)
+		rtc->sleep.result = ret;
+	rtc->sleep.verified = late && !ret;
+	WRITE_ONCE(rtc->bus->alarm_checked, rtc->sleep.verified);
+	mutex_unlock(&rtc->bus->lock);
+	mutex_unlock(&rtc->rtc->ops_lock);
+	if (ret)
+		dev_warn_ratelimited(dev, "wake alarm %s failed: %d\n",
+				     late ? "readback" : "prepare", ret);
+	return ret;
+}
+
+static int mt_rtc_sleep_prepare(struct device *dev)
+{
+	if (pm_suspend_target_state == PM_SUSPEND_ON)
+		return 0;
+	return mt_rtc_sleep_check(dev, false);
+}
+
+static int mt_rtc_suspend_late(struct device *dev)
+{
+	return mt_rtc_sleep_check(dev, true);
+}
+
+static const struct dev_pm_ops mt_rtc_sleep_ops = {
+	.prepare = mt_rtc_sleep_prepare,
+	.suspend_late = mt_rtc_suspend_late,
+};
+
+static ssize_t sleep_alarm_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct mt6359p_rtc *rtc = dev_get_drvdata(dev);
+	ssize_t len;
+
+	mutex_lock(&rtc->bus->lock);
+	len = scnprintf(buf, PAGE_SIZE,
+			"cycle=%u check=%d verified=%u en=%x mask=%x "
+			"now_s=%lld target_s=%lld guard_ns=%llu fired=%u "
+			"alarms=%u low_power=%u irq_error=%d\n",
+			rtc->sleep.cycle, rtc->sleep.result, rtc->sleep.verified,
+			rtc->sleep.enabled, rtc->sleep.mask, rtc->sleep.now,
+			rtc->sleep.target, rtc->sleep.guard_ns, rtc->sleep.fired,
+			rtc->sleep.alarms, rtc->sleep.low_power,
+			rtc->sleep.irq_error);
+	mutex_unlock(&rtc->bus->lock);
+	return len;
+}
+static DEVICE_ATTR_RO(sleep_alarm);
+
+static struct attribute *mt_rtc_sleep_attrs[] = {
+	&dev_attr_sleep_alarm.attr,
+	NULL,
+};
+static const struct attribute_group mt_rtc_sleep_group = {
+	.attrs = mt_rtc_sleep_attrs,
+};
+#endif
 
 static void mt_rtc_reboot(struct work_struct *work)
 {
@@ -527,6 +709,10 @@ static irqreturn_t mt_rtc_irq(int irq, void *data)
 	mutex_lock(&rtc->bus->lock);
 	ret = regmap_read(rtc->bus->map, rtc->base + MT_RTC_IRQ_STA, &status);
 	if (ret) {
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+		if (rtc->suspending)
+			rtc->sleep.irq_error = ret;
+#endif
 		mutex_unlock(&rtc->bus->lock);
 		dev_err_ratelimited(rtc->dev, "RTC IRQ read failed: %d\n", ret);
 		return IRQ_NONE;
@@ -536,6 +722,17 @@ static irqreturn_t mt_rtc_irq(int irq, void *data)
 		if (!ret)
 			ret = mt_rtc_check_power_alarm(rtc);
 	}
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	if (status & MT_RTC_IRQ_AL) {
+		rtc->sleep.alarms++;
+		if (rtc->suspending)
+			rtc->sleep.fired++;
+	}
+	if (status & MT_RTC_IRQ_LP)
+		rtc->sleep.low_power++;
+	if (ret && rtc->suspending)
+		rtc->sleep.irq_error = ret;
+#endif
 	mutex_unlock(&rtc->bus->lock);
 
 	if (ret)
@@ -586,6 +783,8 @@ static void mt_rtc_cleanup(void *data)
 {
 	struct mt6359p_rtc *rtc = data;
 
+	WRITE_ONCE(rtc->bus->registered, false);
+	WRITE_ONCE(rtc->bus->alarm_checked, false);
 	disable_irq(rtc->irq);
 	unregister_pm_notifier(&rtc->pm);
 	cancel_work_sync(&rtc->reboot);
@@ -618,6 +817,8 @@ static int mt6359p_rtc_probe(struct platform_device *pdev)
 	rtc->irq = platform_get_irq_byname(pdev, "rtc");
 	if (rtc->irq < 0)
 		return rtc->irq;
+	if (!mt6359p_irq_matches(dev->parent, rtc->irq, 64, "rtc"))
+		return -EINVAL;
 	rtc->rtc = devm_rtc_allocate_device(dev);
 	if (IS_ERR(rtc->rtc))
 		return PTR_ERR(rtc->rtc);
@@ -652,7 +853,17 @@ static int mt6359p_rtc_probe(struct platform_device *pdev)
 	mutex_unlock(&rtc->bus->lock);
 	if (ret)
 		return ret;
-	return rtc_register_device(rtc->rtc);
+	ret = rtc_register_device(rtc->rtc);
+	if (ret)
+		return ret;
+	WRITE_ONCE(rtc->bus->registered, true);
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	rtc->sleep.result = -ENODATA;
+	ret = devm_device_add_group(dev, &mt_rtc_sleep_group);
+	if (ret)
+		dev_warn(dev, "alarm trace unavailable: %d\n", ret);
+#endif
+	return 0;
 
 drop_notifier:
 	unregister_pm_notifier(&rtc->pm);
@@ -673,6 +884,9 @@ static struct platform_driver mt6359p_rtc_driver = {
 	.driver = {
 		.name = "mt6359-rtc",
 		.of_match_table = mt6359p_rtc_match,
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+		.pm = &mt_rtc_sleep_ops,
+#endif
 		.suppress_bind_attrs = true,
 	},
 };

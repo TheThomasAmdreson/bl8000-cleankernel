@@ -277,6 +277,8 @@ struct ssusb_mtk {
 	bool clks_on;
 	bool phys_on;
 	bool mt6877;
+	bool bl8000;
+	bool usb2_only;
 	bool force_vbus;
 	bool noise_still_tr;
 	bool clk_mgr;
@@ -284,6 +286,11 @@ struct ssusb_mtk {
 	struct work_struct dp_pullup_work;
 	struct usb_role_switch *role_sw;
 	enum usb_role role;
+#ifdef CONFIG_BL8000_PORT_LAB
+	struct task_struct *host_caller;
+	int host_error;
+	bool host_cc2;
+#endif
 	bool initial_host;
 	bool vbus_enabled;
 	/* otg */
@@ -302,6 +309,11 @@ struct ssusb_mtk {
 #if IS_ENABLED(CONFIG_USB_MTU3_MT6877)
 	spinlock_t snapshot_lock;
 	struct ssusb_link_snapshot snapshot;
+#ifdef CONFIG_PM_SLEEP
+	/* Serialized with link publication, also for a userspace role write. */
+	bool role_changing;
+	bool sleep_held;
+#endif
 #endif
 };
 

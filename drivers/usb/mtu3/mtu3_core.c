@@ -915,6 +915,8 @@ int ssusb_gadget_init(struct ssusb_mtk *ssusb)
 	ssusb->u3d = mtu;
 	mtu->ssusb = ssusb;
 	mtu->max_speed = usb_get_maximum_speed(dev);
+	if (ssusb->usb2_only && mtu->max_speed != USB_SPEED_FULL)
+		mtu->max_speed = USB_SPEED_HIGH;
 
 	/* check the max_speed parameter */
 	switch (mtu->max_speed) {

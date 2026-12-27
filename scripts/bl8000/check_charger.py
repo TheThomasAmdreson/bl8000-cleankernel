@@ -187,6 +187,10 @@ static const unsigned int allowed[] =
     {0x12, 0x13, 0x14, 0x16, 0x17, 0x19, 0x1c, 0x4a, 0xe0, 0xe1, 0xe3};
 static u8 regs[256];
 static unsigned int seen, fail, transition, old;
+#define CONFIG_BL8000_POWER 1
+static unsigned int bounce;
+static int epoch = 1;
+static int bl8000_input_epoch(void *unused) { return epoch; }
 static int mt6360_pmu_reg_read(void *owner, u8 reg)
 {
     struct mt6360_bc12 *bc = owner;
@@ -195,6 +199,7 @@ static int mt6360_pmu_reg_read(void *owner, u8 reg)
                  (seen < ARRAY_SIZE(allowed) && reg == allowed[seen]));
     seen++;
     if (transition == seen) bc->detected = !bc->detected;
+    if (bounce == seen) ++epoch;
     return fail == seen ? -EIO : regs[reg];
 }
 static const int mt6360_diag_group = 1, mt6360_power_group = 2;
@@ -263,6 +268,11 @@ int main(void)
         assert(power_state_show(&d, NULL, got) == -EAGAIN && !bc.lock);
         assert(seen == k && got[0] == '?');
         transition = 0;
+        seen = 0;
+        bounce = k;
+        assert(power_state_show(&d, NULL, got) == -EAGAIN && !bc.lock);
+        assert(seen == k && got[0] == '?');
+        bounce = 0;
     }
     /* Synthesize the DT selector values without assuming live hardware state. */
     regs[0x12] = 0x11;

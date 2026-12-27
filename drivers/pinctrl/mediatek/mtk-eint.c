@@ -112,10 +112,12 @@ static void mtk_eint_mask(struct irq_data *d)
 	u32 mask = BIT(d->hwirq & 0x1f);
 	void __iomem *reg = mtk_eint_get_offset(eint, d->hwirq,
 						eint->regs->mask_set);
+	unsigned long flags;
 
+	raw_spin_lock_irqsave(&eint->mask_lock, flags);
 	eint->cur_mask[d->hwirq >> 5] &= ~mask;
-
 	writel(mask, reg);
+	raw_spin_unlock_irqrestore(&eint->mask_lock, flags);
 }
 
 static void mtk_eint_unmask(struct irq_data *d)
@@ -124,10 +126,12 @@ static void mtk_eint_unmask(struct irq_data *d)
 	u32 mask = BIT(d->hwirq & 0x1f);
 	void __iomem *reg = mtk_eint_get_offset(eint, d->hwirq,
 						eint->regs->mask_clr);
+	unsigned long flags;
 
+	raw_spin_lock_irqsave(&eint->mask_lock, flags);
 	eint->cur_mask[d->hwirq >> 5] |= mask;
-
 	writel(mask, reg);
+	raw_spin_unlock_irqrestore(&eint->mask_lock, flags);
 
 	if (eint->dual_edge[d->hwirq])
 		mtk_eint_flip_edge(eint, d->hwirq);
@@ -199,11 +203,14 @@ static int mtk_eint_irq_set_wake(struct irq_data *d, unsigned int on)
 	struct mtk_eint *eint = irq_data_get_irq_chip_data(d);
 	int shift = d->hwirq & 0x1f;
 	int reg = d->hwirq >> 5;
+	unsigned long flags;
 
+	raw_spin_lock_irqsave(&eint->mask_lock, flags);
 	if (on)
 		eint->wake_mask[reg] |= BIT(shift);
 	else
 		eint->wake_mask[reg] &= ~BIT(shift);
+	raw_spin_unlock_irqrestore(&eint->mask_lock, flags);
 
 	return 0;
 }
@@ -331,6 +338,7 @@ static void mtk_eint_irq_handler(struct irq_desc *desc)
 			 * interrupt (as would mtk_eint_resume do anyway later
 			 * in the resume sequence).
 			 */
+			raw_spin_lock(&eint->mask_lock);
 			if (eint->wake_mask[mask_offset] & BIT(offset) &&
 			    !(eint->cur_mask[mask_offset] & BIT(offset))) {
 				writel_relaxed(BIT(offset), reg -
@@ -338,6 +346,7 @@ static void mtk_eint_irq_handler(struct irq_desc *desc)
 					eint->regs->mask_set);
 			}
 
+			raw_spin_unlock(&eint->mask_lock);
 			dual_edge = eint->dual_edge[index];
 			if (dual_edge) {
 				/*
@@ -376,14 +385,22 @@ static void mtk_eint_irq_handler(struct irq_desc *desc)
 
 int mtk_eint_do_suspend(struct mtk_eint *eint)
 {
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&eint->mask_lock, flags);
 	mtk_eint_chip_write_mask(eint, eint->base, eint->wake_mask);
+	raw_spin_unlock_irqrestore(&eint->mask_lock, flags);
 
 	return 0;
 }
 
 int mtk_eint_do_resume(struct mtk_eint *eint)
 {
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&eint->mask_lock, flags);
 	mtk_eint_chip_write_mask(eint, eint->base, eint->cur_mask);
+	raw_spin_unlock_irqrestore(&eint->mask_lock, flags);
 
 	return 0;
 }
@@ -456,6 +473,8 @@ int mtk_eint_find_irq(struct mtk_eint *eint, unsigned long eint_n)
 int mtk_eint_do_init(struct mtk_eint *eint)
 {
 	int i;
+
+	raw_spin_lock_init(&eint->mask_lock);
 
 	/* If clients don't assign a specific regs, let's use generic one */
 	if (!eint->regs)

@@ -534,6 +534,7 @@ static const struct mt6877_gate_desc mfgcfg_clks[] = {
 
 static const struct mt6877_gate_bank mfgcfg_bank = {
 	.desc = mfgcfg_clks,
+	.explicit_mfg = IS_ENABLED(CONFIG_BL8000_GPU_POWER),
 	.num = ARRAY_SIZE(mfgcfg_clks),
 	.power = { 0xef8, 0xefc, 0x3f },
 };

@@ -11,6 +11,7 @@
 #include <linux/ctype.h>
 #include <linux/fb.h>
 #include <linux/initrd.h>
+#include <linux/i2c.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/kobject.h>
@@ -25,6 +26,7 @@
 #include <linux/regmap.h>
 #include <linux/soc/mediatek/bl8000-display.h>
 #include <linux/sysfs.h>
+#include <linux/suspend.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <asm/cacheflush.h>
@@ -46,6 +48,9 @@ struct bl8000_fb {
 	unsigned int previews;
 	unsigned int preview_match;
 	bool connected;
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	bool restoring_kms;
+#endif
 	bool first_frame;
 	u8 *staging;
 	unsigned int deferred;
@@ -82,6 +87,60 @@ int bl8000_display_ready(void)
 	return smp_load_acquire(&main_fb.link);
 }
 
+#ifdef CONFIG_SND_SOC_AW88394
+/* Factory DT 2689..2706, 5772, 7230..7252, 8062 and 8076. GPIO107 is
+ * also a tiny-panel PWM and an alternate full-size panel enable. The
+ * board has no tiny-panel driver. Never switch its mux or either rail
+ * on behalf of the amplifier, even if the main display is blanked.
+ */
+int bl8000_pa_panel_permit(void)
+{
+	static const struct {
+		u16 offset;
+		u32 mask, expected;
+	} pins[] = {
+		{ 0x3d0, GENMASK(15, 12), 0 }, /* 107 in GPIO mode */
+		{ 0x410, GENMASK(11, 8), 0 },  /* tiny BL supply, GPIO138 */
+		{ 0x040, BIT(10), BIT(10) }, { 0x140, BIT(10), 0 },
+		{ 0x440, GENMASK(19, 16), 0 }, /* tiny 3V3, GPIO164 */
+		{ 0x050, BIT(4), BIT(4) }, { 0x150, BIT(4), 0 },
+	};
+	struct device_node *node;
+	struct resource res;
+	struct regmap *map;
+	unsigned int i, value;
+	int ret;
+
+	if (bl8000_display_ready() || !smp_load_acquire(&main_fb.connected) ||
+	    (main_fb.layout.panel != BL8000_PANEL_DJ &&
+	     main_fb.layout.panel != BL8000_PANEL_LS))
+		return -ENODEV;
+	node = of_find_node_by_path("/i2c6@11f00000/gate_ic@11");
+	ret = node && !of_device_is_available(node) ? 0 : -EBUSY;
+	of_node_put(node);
+	if (ret)
+		return ret;
+	node = of_find_compatible_node(NULL, NULL, "mediatek,gpio");
+	if (!node)
+		return -ENODEV;
+	if (!of_device_is_available(node) || of_address_to_resource(node, 0, &res) ||
+	    res.start != 0x10005000 || resource_size(&res) != SZ_4K) {
+		of_node_put(node);
+		return -ENODEV;
+	}
+	map = syscon_node_to_regmap(node);
+	of_node_put(node);
+	if (IS_ERR(map))
+		return PTR_ERR(map);
+	for (i = 0; i < ARRAY_SIZE(pins); ++i) {
+		ret = regmap_read(map, pins[i].offset, &value);
+		if (ret || (value & pins[i].mask) != pins[i].expected)
+			return ret ?: -EBUSY;
+	}
+	return 0;
+}
+#endif
+
 static const char *panel_name(enum bl8000_panel_id panel)
 {
 	switch (panel) {
@@ -114,6 +173,66 @@ static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr,
 }
 
 static struct kobj_attribute status_attr = __ATTR_RO(status);
+
+int bl8000_console_begin(void)
+{
+	struct bl8000_fb *fb = &main_fb;
+	int ret;
+
+	/* Paired with publishing the initial scanout in bl8000_connect. */
+	if (!smp_load_acquire(&fb->connected))
+		return -ENODEV;
+	if (!mutex_trylock(&scan_lock))
+		return -EBUSY;
+	if (fb->result || !fb->info || !fb->first_frame)
+		ret = -ENOLINK;
+	else if (fb->kms_front || fb->preview)
+		ret = -EBUSY;
+	else
+		return 0;
+	mutex_unlock(&scan_lock);
+	return ret;
+}
+
+/* CPU view of the last copy only, never a read of the panel or the
+ * changing fbcon shadow. Skip the invisible eight pixels of row padding.
+ * This relatively long check is reserved for an explicit measurement.
+ */
+static int bl8000_frame_match(bool allow_kms)
+{
+	struct bl8000_fb *fb = &main_fb;
+	unsigned int slots = bl8000_scanout_slots();
+	unsigned int offset, row;
+
+	lockdep_assert_held(&scan_lock);
+	if (!fb->vram || !fb->staging || !fb->first_frame ||
+	    (fb->kms_front && !allow_kms) || fb->preview ||
+	    (slots != BIT(0) && slots != BIT(2)))
+		return -ENOLINK;
+	offset = slots == BIT(0) ? 0 : 2 * BL_FRAME;
+	if (offset + BL_BYTES > fb->layout.size)
+		return -ERANGE;
+	for (row = 0; row < BL_HEIGHT; row++) {
+		unsigned int start = row * BL_PITCH;
+
+		if (memcmp(fb->vram + offset + start, fb->staging + start,
+			   BL_WIDTH * 4))
+			return 0;
+		if (!(row % 128))
+			cond_resched();
+	}
+	return 1;
+}
+
+int bl8000_console_match(void)
+{
+	return bl8000_frame_match(false);
+}
+
+void bl8000_console_end(void)
+{
+	mutex_unlock(&scan_lock);
+}
 
 static enum bl8000_panel_id __init bl8000_panel_endpoint(void)
 {
@@ -462,7 +581,7 @@ static void bl8000_copy(struct work_struct *work)
 	spin_unlock_irqrestore(&fb->dirty_lock, flags);
 
 	mutex_lock(&scan_lock);
-	if (fb->kms_front || fb->preview)
+	if (!fb->connected || fb->kms_front || fb->preview)
 		goto done;
 	for (first = find_first_bit(rows, BL_HEIGHT); first < BL_HEIGHT;
 	     first = find_next_bit(rows, BL_HEIGHT, end)) {
@@ -493,6 +612,12 @@ static int bl8000_present(const void *src, size_t size, u32 pitch,
 	if (!bl8000_scanout_slots())
 		return -ENOLINK;
 	mutex_lock(&scan_lock);
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	if (!fb->connected && (preview || !fb->restoring_kms)) {
+		ret = -EHOSTDOWN;
+		goto out;
+	}
+#endif
 	if (fb->preview || (preview && fb->kms_front)) {
 		ret = -EBUSY;
 		goto out;
@@ -538,7 +663,10 @@ void bl8000_display_restore(void)
 	mutex_lock(&scan_lock);
 	if (fb->kms_front) {
 		fb->kms_front = false;
-		bl8000_copy_rows(fb, 0, BL_HEIGHT);
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+		if (fb->connected)
+#endif
+			bl8000_copy_rows(fb, 0, BL_HEIGHT);
 	}
 	mutex_unlock(&scan_lock);
 }
@@ -575,6 +703,13 @@ static int bl8000_preview_release(struct inode *inode, struct file *file)
 	(void)inode;
 	mutex_lock(&scan_lock);
 	if (fb->preview == file) {
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+		if (!fb->connected) {
+			fb->preview = NULL;
+			mutex_unlock(&scan_lock);
+			return 0;
+		}
+#endif
 		/* CPU readback only. This cannot attest to the LCD image. */
 		fb->preview_match = 0;
 		for (slot = 0; slot <= 2; slot += 2)
@@ -827,6 +962,10 @@ static int __init bl8000_register_fb(struct bl8000_fb *fb)
 	return 0;
 }
 
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+static void __init bl8000_sleep_register(struct kobject *dir);
+#endif
+
 static void __init bl8000_connect(struct bl8000_fb *fb)
 {
 	struct bl8000_video video = { };
@@ -854,6 +993,7 @@ static void __init bl8000_connect(struct bl8000_fb *fb)
 		pr_warn("BL8000: KMS registration failed (%d), fbdev retained\n",
 			ret);
 #endif
+	bl8000_refresh_register(fb->dir);
 start_console:
 	/* Registering fbcon can dirty the shadow before clocks/planes have
 	 * been inspected. The first transfer must cover the entire screen.
@@ -901,6 +1041,10 @@ static int __init bl8000_init(void)
 			panel_name(fb->layout.panel), BL_WIDTH, BL_HEIGHT,
 			BL_PITCH, fb->layout.fps100);
 	bl8000_connect(fb);
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	if (fb->dir)
+		bl8000_sleep_register(fb->dir);
+#endif
 	if (!fb->result && fb->dir)
 		bl8000_touch_status_init(fb->dir);
 #ifdef CONFIG_BACKLIGHT_BL8000
@@ -914,3 +1058,363 @@ static int __init bl8000_init(void)
 	return fb->result;
 }
 late_initcall_sync(bl8000_init);
+
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+/*
+ * The platform begin/end hooks bracket device PM, with tasks frozen and
+ * the console available. Take no driver, console or DRM lock across PM.
+ * The LCD continues to scan. Never infer a powered-off panel from PWM=0.
+ */
+struct bl8000_sleep {
+	struct bl8000_pm_video before, after;
+	const char *stage;
+	unsigned int attempts, resumed, level, keep, slots;
+	bool armed, blocked, touch, dark, kms, saved, frozen;
+	int error, recovery, kms_error, pwm_error, touch_error, match;
+};
+
+static DEFINE_MUTEX(sleep_lock);
+static struct bl8000_sleep display_sleep = {
+	.stage = "idle",
+	.match = -1,
+};
+
+/* Safe to consult without sleeping. Publish a snapshot only after all
+ * owners have quiesced. A live RDMA, clock reference, inaccessible cold
+ * panel transport or retained touch RAM independently vetoes MM loss.
+ */
+bool bl8000_display_power_collapse_ready(void)
+{
+	struct bl8000_sleep *s = &display_sleep;
+
+	return smp_load_acquire(&s->armed) && READ_ONCE(s->frozen) &&
+	       READ_ONCE(s->dark) && !READ_ONCE(s->keep) &&
+	       !READ_ONCE(s->blocked);
+}
+
+/* The two LK OCP2131 descriptors (+cdb4c and +e7108) select bus 7
+ * and 7-bit address 0x3e. Merely finding the controller or its unrelated
+ * neighbour gate_ic@11 is insufficient. Look for a bound owner without
+ * creating a client, probing the address or initiating any transfer.
+ */
+static bool bl8000_bias_bound(void)
+{
+#if IS_REACHABLE(CONFIG_I2C)
+	struct device_node *bus, *np;
+	struct resource r;
+	struct i2c_client *client;
+	bool bound = false;
+	u32 id;
+
+	bus = of_find_node_by_path("/i2c7@11d01000");
+	if (!bus)
+		return false;
+	if (!of_device_is_available(bus) ||
+	    !of_device_is_compatible(bus, "mediatek,i2c") ||
+	    of_property_read_u32(bus, "id", &id) || id != 7 ||
+	    of_address_to_resource(bus, 0, &r) ||
+	    r.start != 0x11d01000 || resource_size(&r) != SZ_4K ||
+	    of_address_to_resource(bus, 1, &r) || r.start != 0x10220880)
+		goto out;
+	for_each_available_child_of_node(bus, np) {
+		if (!of_device_is_compatible(np, "mediatek,I2C_LCD_BIAS") ||
+		    of_property_read_u32(np, "reg", &id) || id != 0x3e)
+			continue;
+		client = of_find_i2c_device_by_node(np);
+		if (client) {
+			if (device_trylock(&client->dev)) {
+				bound = client->adapter->dev.of_node == bus &&
+					client->addr == 0x3e &&
+					!(client->flags & I2C_CLIENT_TEN) &&
+					device_is_bound(&client->dev);
+				device_unlock(&client->dev);
+			}
+			put_device(&client->dev);
+		}
+		of_node_put(np);
+		break;
+	}
+out:
+	of_node_put(bus);
+	return bound;
+#else
+	return false;
+#endif
+}
+
+static int bl8000_sleep_preflight(struct bl8000_fb *fb,
+				   struct bl8000_sleep *s)
+{
+	int ret = 0;
+
+	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		return -EOPNOTSUPP;
+	if (!smp_load_acquire(&fb->connected))
+		return -ENOLINK;
+	mutex_lock(&scan_lock);
+	s->slots = bl8000_scanout_slots();
+	if (fb->result || !fb->info || !fb->staging || !fb->vram ||
+	    !fb->first_frame || (s->slots != BIT(0) && s->slots != BIT(2)))
+		ret = -ENOLINK;
+	else if (fb->preview || fb->info->state != FBINFO_STATE_RUNNING)
+		ret = -EBUSY;
+	mutex_unlock(&scan_lock);
+	if (ret)
+		return ret;
+
+	s->stage = "video";
+	ret = bl8000_dsi_retention(&s->before, NULL);
+	if (ret)
+		return ret;
+	s->keep = s->before.keep;
+	if (fb->held || fb->domain || fb->pwm)
+		s->keep |= BL8000_KEEP_CLOCKS;
+	if (!bl8000_bias_bound())
+		s->keep |= BL8000_KEEP_BIAS;
+	return 0;
+}
+
+static int bl8000_sleep_freeze(struct bl8000_fb *fb,
+				struct bl8000_sleep *s)
+{
+	mutex_lock(&scan_lock);
+	if (fb->preview || fb->kms_front || !fb->connected ||
+	    s->slots != bl8000_scanout_slots()) {
+		mutex_unlock(&scan_lock);
+		return -EBUSY;
+	}
+	/* A worker already queued by fbcon rechecks this under scan_lock.
+	 * Redraw the entire shadow on return, including dirtied mmap rows.
+	 */
+	smp_store_release(&fb->connected, false);
+	mutex_unlock(&scan_lock);
+	cancel_delayed_work_sync(&fb->copy);
+	console_lock();
+	fb_set_suspend(fb->info, 1);
+	console_unlock();
+	s->frozen = true;
+	return 0;
+}
+
+static int bl8000_sleep_frame(struct bl8000_fb *fb, struct bl8000_sleep *s)
+{
+	bool front;
+	int ret;
+
+	/* No preview, no copy worker, and the blocking atomic restore
+	 * has completed. On a KMS error retain the console as a fallback.
+	 */
+	if (s->slots != bl8000_scanout_slots())
+		return -ESTALE;
+	mutex_lock(&scan_lock);
+	front = fb->kms_front;
+	mutex_unlock(&scan_lock);
+	if (!front) {
+		console_lock();
+		memcpy(fb->staging, fb->info->screen_buffer, BL_BYTES);
+		console_unlock();
+	}
+	mutex_lock(&scan_lock);
+	ret = front == fb->kms_front ? bl8000_display_clocked() : -ESTALE;
+	if (!ret && !front)
+		bl8000_push_rows(fb, 0, BL_HEIGHT);
+	if (!ret) {
+		s->match = bl8000_frame_match(true);
+		if (s->match != 1)
+			ret = s->match < 0 ? s->match : -EIO;
+	}
+	mutex_unlock(&scan_lock);
+	return ret;
+}
+
+/* Entry failure and an aborted system suspend unwind the same completed
+ * steps. Once storage or link state is untrusted no push or relight is
+ * attempted. Keep the RAM console and USB diagnostics available.
+ */
+static int bl8000_sleep_restore(struct bl8000_fb *fb, struct bl8000_sleep *s)
+{
+	int ret = 0;
+
+	if (s->dark) {
+		s->stage = "resume-video";
+		ret = bl8000_dsi_retention(&s->after, &s->before);
+	}
+	if (s->frozen) {
+		console_lock();
+		fb_set_suspend(fb->info, 0);
+		console_unlock();
+	}
+#ifdef CONFIG_DRM_BL8000_LK
+	if (s->saved) {
+		mutex_lock(&scan_lock);
+		fb->restoring_kms = !ret;
+		mutex_unlock(&scan_lock);
+		s->kms_error = bl8000_kms_resume(!ret);
+		mutex_lock(&scan_lock);
+		fb->restoring_kms = false;
+		if (!s->kms_error && fb->kms_front != s->kms)
+			s->kms_error = -EIO;
+		mutex_unlock(&scan_lock);
+	}
+#endif
+	if (!ret && s->frozen) {
+		s->stage = "resume-frame";
+		ret = bl8000_sleep_frame(fb, s);
+		if (!ret) {
+			s->stage = "resume-scan";
+			ret = bl8000_dsi_retention(&s->after, &s->before);
+		}
+	}
+	if (ret) {
+		s->blocked = true;
+		mutex_lock(&scan_lock);
+		smp_store_release(&fb->connected, false);
+		smp_store_release(&fb->link, ret);
+		mutex_unlock(&scan_lock);
+	} else if (s->frozen) {
+		mutex_lock(&scan_lock);
+		smp_store_release(&fb->connected, true);
+		mutex_unlock(&scan_lock);
+		bl8000_dirty(fb->info, 0, BL_HEIGHT);
+	}
+#ifdef CONFIG_BACKLIGHT_BL8000
+	if (s->dark) {
+		s->pwm_error = bl8000_light_resume(!ret);
+		if (!ret && s->pwm_error) {
+			s->stage = "resume-light";
+			s->blocked = true;
+			ret = s->pwm_error;
+		}
+	}
+#endif
+#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI_LEGACY
+	if (s->touch) {
+		s->touch_error = bl8000_touch_resume(!ret);
+		if (!ret && s->touch_error) {
+			s->stage = "resume-touch";
+			ret = s->touch_error;
+		}
+	}
+#endif
+	if (!ret && s->kms_error) {
+		s->stage = "resume-kms";
+		ret = s->kms_error;
+	}
+	return ret;
+}
+
+int bl8000_display_suspend(int *restore)
+{
+	struct bl8000_fb *fb = &main_fb;
+	struct bl8000_sleep *s = &display_sleep;
+	const char *stage;
+	int ret;
+
+	*restore = 0;
+	mutex_lock(&sleep_lock);
+	if (s->armed || s->blocked) {
+		ret = s->armed ? -EBUSY : -EIO;
+		goto out;
+	}
+	*s = (struct bl8000_sleep){
+		.stage = "preflight", .attempts = s->attempts + 1,
+		.resumed = s->resumed, .match = -1,
+	};
+	ret = bl8000_sleep_preflight(fb, s);
+	if (ret)
+		goto fail;
+#if defined(CONFIG_TOUCHSCREEN_BL8000_ILI) || \
+	defined(CONFIG_TOUCHSCREEN_BL8000_ILI_LEGACY)
+	s->stage = "touch";
+	ret = bl8000_touch_suspend(&s->touch);
+	if (ret)
+		goto fail;
+	if (s->touch)
+		s->keep |= BL8000_KEEP_TOUCH;
+#endif
+	s->stage = "light";
+#ifdef CONFIG_BACKLIGHT_BL8000
+	ret = bl8000_light_suspend(&s->level);
+#else
+	ret = -EOPNOTSUPP;
+#endif
+	if (ret)
+		goto fail;
+	s->dark = true;
+#ifdef CONFIG_DRM_BL8000_LK
+	s->stage = "kms";
+	ret = bl8000_kms_suspend(&s->kms);
+	if (ret)
+		goto fail;
+	s->saved = true;
+#endif
+	s->stage = "fbcon";
+	ret = bl8000_sleep_freeze(fb, s);
+	if (ret)
+		goto fail;
+	s->stage = "retained";
+	smp_store_release(&s->armed, true);
+	goto out;
+fail:
+	stage = s->stage;
+	s->error = ret;
+	s->recovery = bl8000_sleep_restore(fb, s);
+	*restore = s->recovery;
+	s->stage = stage;
+out:
+	mutex_unlock(&sleep_lock);
+	return ret;
+}
+
+int bl8000_display_resume(void)
+{
+	struct bl8000_sleep *s = &display_sleep;
+	int ret = 0;
+
+	mutex_lock(&sleep_lock);
+	if (s->armed) {
+		smp_store_release(&s->armed, false);
+		ret = bl8000_sleep_restore(&main_fb, s);
+		s->error = ret;
+		if (!ret) {
+			s->stage = "restored";
+			s->resumed++;
+		}
+	}
+	mutex_unlock(&sleep_lock);
+	return ret;
+}
+
+static ssize_t sleep_show(struct kobject *kobj, struct kobj_attribute *attr,
+			  char *buf)
+{
+	const struct bl8000_sleep *s = &display_sleep;
+	ssize_t n;
+
+	mutex_lock(&sleep_lock);
+	n = scnprintf(buf, PAGE_SIZE,
+		      "stage=%s error=%d recovery=%d armed=%u blocked=%u attempts=%u restored=%u panel=%s keep=%x collapse_ready=%u ",
+		      s->stage, s->error, s->recovery, s->armed, s->blocked,
+		      s->attempts, s->resumed, panel_name(main_fb.layout.panel),
+		      s->keep, bl8000_display_power_collapse_ready());
+	n += scnprintf(buf + n, PAGE_SIZE - n,
+		       "hz=%u vfp=%u before_mhz=%u after_mhz=%u rdma=%x,%x dsi=%x,%x ",
+		       s->before.hz, s->before.vfp, s->before.measured_mhz,
+		       s->after.measured_mhz, s->before.rdma_irq,
+		       s->after.rdma_irq, s->before.dsi_irq, s->after.dsi_irq);
+	n += scnprintf(buf + n, PAGE_SIZE - n,
+		       "level=%u kms=%u touch=%u vram_match=%d kms_err=%d pwm_err=%d touch_err=%d\n",
+		       s->level, s->kms, s->touch, s->match, s->kms_error,
+		       s->pwm_error, s->touch_error);
+	mutex_unlock(&sleep_lock);
+	return n;
+}
+
+static struct kobj_attribute sleep_attr = __ATTR(sleep, 0400, sleep_show, NULL);
+
+static void __init bl8000_sleep_register(struct kobject *dir)
+{
+	if (sysfs_create_file(dir, &sleep_attr.attr))
+		pr_warn("BL8000: display sleep diagnostics unavailable\n");
+}
+#endif

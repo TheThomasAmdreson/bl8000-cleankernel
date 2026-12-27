@@ -20,6 +20,35 @@ typedef uint32_t u32;
 typedef int32_t s32;
 typedef uint64_t u64;
 #define CONFIG_BL8000_NANOHUB 1
+#define __iomem
+#define lower_32_bits(a) ((u32)(a))
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+static unsigned long jiffies;
+struct notifier_block;
+struct wakeup_source { bool held; };
+#define NOTIFY_DONE 0
+#define pr_warn(...) ((void)0)
+static void __pm_stay_awake(struct wakeup_source *ws)
+{
+	assert(ws && !ws->held);
+	ws->held = true;
+}
+static void __pm_relax(struct wakeup_source *ws)
+{
+	assert(ws && ws->held);
+	ws->held = false;
+}
+static void put_unaligned_le32(u32 val, u8 *p)
+{
+	for (int i = 0; i < 4; ++i)
+		p[i] = (u8)(val >> (i * 8));
+}
+static void usleep_range(unsigned int lo, unsigned int hi)
+{
+	assert(lo == 100 && hi == 200);
+}
+static void synchronize_irq(int irq);
+static void memcpy_fromio(void *out, const u8 *p, size_t size);
 #define SZ_1M 0x100000
 #define SZ_16M 0x1000000
 #define IS_ALIGNED(x, a) (!((x) % (a)))
@@ -86,7 +115,7 @@ static bool mutex_trylock(int *lock)
 struct kobject;
 struct kobj_attribute;
 struct scp_pin { u8 id, box, words, bit; bool ack; };
-struct scp_mailbox { u8 *base, *set; struct scp_pin *rx[32]; u32 rx_mask; };
+struct scp_mailbox { int irq; u8 *base, *set; struct scp_pin *rx[32]; u32 rx_mask; };
 struct scp_block { u64 start; u8 *base; size_t size; };
 enum scp_state {
 	SCP_STOPPED, SCP_BOOTING, SCP_SYNCING,
@@ -185,6 +214,8 @@ static void receive(const void *payload, size_t size)
 	scp_sensors_receive(&chip, &msg);
 }
 
+/* STREAM */
+
 static void scp_request_reset(struct mt6877_scp *scp, int reason)
 {
 	assert(scp == &chip && reason == SCP_RESET_AWAKE);
@@ -193,6 +224,8 @@ static void scp_request_reset(struct mt6877_scp *scp, int reason)
 
 static unsigned long wait_for_completion_timeout(int *c, unsigned long timeout)
 {
+	if (c == &frame_arrived || c == &push_arrived)
+		return stream_wait_fake(c, timeout);
 	assert(c == &answer && timeout == 500 && !chip.tx_lock && !reply_lock);
 	if (pending) {
 		pending = false;
@@ -216,6 +249,10 @@ static u32 readl(u8 *p)
 {
 	assert(chip.tx_lock);
 	reads++;
+	if (in_pool(p)) {
+		assert(p == FBASE || p == FBASE + 8 || p == FBASE + 4);
+		return get_unaligned_le32(p);
+	}
 	if (p == doorbell)
 		return busy ? 1 : 0;
 	assert(p == infra + INFRA_IRQ_SET);
@@ -246,6 +283,10 @@ static void respond(void)
 	writes = 0;
 	sends++;
 	memset(packet, 0, sizeof(packet));
+	if (id == 1 || id == 2 || (id == 3 && a == 4)) {
+		stream_respond_fake(id, n);
+		return;
+	}
 	for (i = 0; i < 128; i++) {
 		if (id == 3 && (i < 2 || (i == 4 && a == 5)))
 			continue;
@@ -307,6 +348,14 @@ static void writel(u32 value, u8 *p)
 	} else if (p == infra + INFRA_IRQ_CLR) {
 		assert(awake == value);
 		awake = 0;
+		if (once_fault) {
+			behavior = OK;
+			once_fault = false;
+		}
+	} else if (in_pool(p)) {
+		assert(p == FBASE || p == FBASE + 4 || p == FBASE + 8);
+		mem_writes++;
+		put_unaligned_le32(value, p);
 	} else if (p == cfg + SCP_CFG_IRQ_SET) {
 		assert(value == BIT(16));
 		forced++;
@@ -341,6 +390,8 @@ static void reboot(void)
 	chip.mbox[2].rx[17] = &chip.rx[12];
 	chip.mbox[2].rx_mask = BIT(17);
 	chip.mbox[2].base = tx;
+	chip.mbox[2].irq = 10;
+	capture_ws = &wake;
 	chip.mbox[2].set = doorbell;
 	scp_sensors_restart(&chip);
 	chip.state = SCP_ONLINE;
@@ -356,7 +407,7 @@ static ssize_t query(const char *cmd)
 {
 	ssize_t ret = query_store(NULL, NULL, cmd, strlen(cmd));
 
-	assert(!reply_lock && !chip.state_lock && !query_lock &&
+	assert(!wake.held && !reply_lock && !chip.state_lock && !query_lock &&
 	       !chip.tx_lock && !awake && !resets && !forced && !writes);
 	return ret;
 }
@@ -595,6 +646,177 @@ static void test_replies(void)
 	assert(resets == 1 && forced == 1);
 }
 
+static void fresh_stream(int mode)
+{
+	memset(pool, 0x5a, sizeof(pool));
+	reboot();
+	controls = receipts = configs = enables = disables = 0;
+	mem_writes = pushes = copies = irq_syncs = 0;
+	once_fault = sent_ack = running = false;
+	wire_seq = wire_size = wire_handle = 0;
+	scenario = mode;
+	jiffies = 3000;
+}
+
+static void test_stream(void)
+{
+	static const char *const requests[] = {
+		"sample accel", "sample mag", "sample gyro",
+		"sample light", "sample proximity\n",
+	};
+	static const int failures[] = {
+		CONFIG_REJECT, CONFIG_WRONG, BAD_PREP, LOST_ENABLE, LOST_STOP,
+		WRONG_SEQ, MISSING_PUSH, BAD_PUSH, SHORT_PUSH, BAD_CAP,
+		BAD_RP, TOO_MANY, NO_DATA, BAD_TAG, MISSED_RELEASE, IGNORED_RECORD,
+		RESTART_ON_PUSH, RESTART_ON_FRAME, DUPLICATE, INVALID_SIZE,
+		CRC_FAIL, ZERO_REPLY, EN_BUSY, LATE_RESULT, UNKNOWN_RESULT,
+		INTERRUPTED_CONFIG, LATE_FRAME,
+	};
+	static const int succeeds[] = {
+		GOOD, DIRECT_RESULT, ACK_ZERO, PENDING_NOTIFY, LOST_ONCE, LATE_ACK,
+	};
+	size_t i;
+	char buf[PAGE_SIZE];
+	u32 p;
+	int val;
+	bool sent;
+
+	resets = forced = 0;
+	fresh_stream(GOOD);
+	assert(scp_sensor_crc((const u8 *)"123456789", 9) == 0xaff19057);
+	for (i = 0; i < 112; i++) {
+		u8 bytes[112];
+		for (size_t j = 0; j < i; j++)
+			bytes[j] = (u8)(j * 77 + 13);
+		assert(scp_sensor_crc(bytes, i) == ref_crc(bytes, i));
+	}
+	admin = false;
+	assert(query("sample mag") == -EPERM);
+	admin = true;
+	assert(query("sample ") == -EINVAL && query("sample pressure") == -EINVAL);
+	assert(query("sample identify") == -EINVAL && query("sample stop") == -EINVAL);
+	assert(query("sample accel\n\n") == -EINVAL && query("sample") == -EINVAL);
+	assert(query("stop") == 4 && !sends && !reads && !mem_writes);
+	chip.tx_lock = 1;
+	assert(scp_sensor_stream_locked(&chip, 5, true, 1, 0, &sent) == -EINVAL && !sent);
+	assert(scp_sensor_stream_locked(&chip, 0, true, 0, 0, &sent) == -EINVAL);
+	assert(scp_sensor_stream_locked(&chip, 0, false, 0, 113, &sent) == -EINVAL);
+	assert(scp_sensor_stream_locked(&chip, 0, true, 1, 14, &sent) == -EINVAL);
+	chip.tx_lock = 0;
+	chip.blocks[2].start += 4;
+	assert(query("sample gyro") == -EINVAL && !sends && !mem_writes);
+	chip.blocks[2].start -= 4;
+	chip.blocks[2].size -= 4;
+	assert(query("sample gyro") == -EINVAL && !sends && !mem_writes);
+
+	/* A busy mailbox with no submitted SET_CONFIG must be recoverable.
+	 * Do not reinitialize or overwrite a changed header on retry.
+	 */
+	fresh_stream(GOOD);
+	assert(query("identify") == 8);
+	busy = true;
+	assert(query("sample gyro") == -EBUSY);
+	assert(!configs && mem_writes == 3 && !link_state.stream.fifo_error);
+	busy = false;
+	assert(query("sample gyro") == 11);
+	assert(configs == 1 && mem_writes == 4 && !running);
+	fresh_stream(GOOD);
+	assert(query("identify") == 8);
+	busy = true;
+	assert(query("sample mag") == -EBUSY);
+	busy = false;
+	put_unaligned_le32(44, FBASE + 4);
+	assert(query("sample mag") == -EIO && mem_writes == 3 && !configs);
+	assert(query("sample mag") == -EIO && mem_writes == 3 && !configs);
+
+	/* Reproduce a live hub with five name replies but zero direct data tags. */
+	fresh_stream(GOOD);
+	assert(query("identify") == 8);
+	stamp = 0;
+	for (i = 0; i < 5; i++)
+		assert(query(sensors[i].label) == -ENODATA);
+	assert(sends == 11 && link_state.replies == 10 && !mem_writes);
+	assert(results_show(NULL, NULL, buf) > 0 && strstr(buf,"stamp_state=zero"));
+	assert(!strstr(buf, " raw="));
+	stamp = 1ULL << 63;
+	assert(query("mag") == -ENODATA);
+	assert(results_show(NULL, NULL, buf) > 0 && strstr(buf,"stamp_state=invalid"));
+	stamp = 100;
+	for (i = 0; i < 5; i++) {
+		assert(query(requests[i]) == (ssize_t)strlen(requests[i]));
+		assert(!running && !link_state.stream.active && !link_state.stream.stop_error);
+		assert(controls == (i + 1) * 3 && receipts == controls * 2);
+		assert(disables == 2 * enables && enables == i + 1);
+		assert(configs == 1 && mem_writes == 3 + i + 1);
+		assert(get_unaligned_le32(FBASE) == (i + 1) * 44);
+		assert(sensors[i].sample.valid && sensors[i].sample.from_fifo);
+		assert(sensor_read_raw(&devices[i], &devices[i].channels[0], &val, NULL, 0) == IIO_VAL_INT);
+		assert(val == -123);
+	}
+	assert(results_show(NULL, NULL, buf) > 0 && strstr(buf, "source=fifo stamp_state=ok"));
+	assert(strstr(buf, "raw=-123,456,-9876") && strstr(buf, "raw=-123 prox_event=456"));
+	passive(buf);
+	assert(strstr(buf,"fifo=1 active=-1 stop_err=0 stream_err=0"));
+	assert(strstr(buf,"stream_tx=45 stream_rx=30 pushes=5"));
+	for (i = 0; i < sizeof(pool); i++)
+		if (i < 0x4e300 || i >= 0x4e300 + 16 + 5 * 44)
+			assert(pool[i] == 0x5a);
+	assert(get_unaligned_le32(FBASE + 12) == 0x5a5a5a5a);
+
+	/* Handle the exact end and the wrap of this 44-byte ring.
+	 * The next I/O reads position zero without touching the slack.
+	 */
+	p = FIFO_LIMIT - FIFO_RECORD;
+	link_state.stream.wp = link_state.stream.rp = p;
+	put_unaligned_le32(p, FBASE);
+	assert(query("sample mag") == 10 && get_unaligned_le32(FBASE) == FIFO_LIMIT);
+	assert(query("sample mag") == 10 && get_unaligned_le32(FBASE) == FIFO_RECORD);
+	p = FIFO_LIMIT + 16;
+	for (; p < SZ_1M; p++)
+		assert(FBASE[p] == 0x5a);
+	now += 5ULL * NSEC_PER_SEC + 1;
+	assert(sensor_read_raw(&devices[1], &devices[1].channels[0], &val, NULL, 0) == -ENODATA);
+
+	for (i = 0; i < ARRAY_SIZE(succeeds); i++) {
+		fresh_stream(succeeds[i]);
+		assert(query("sample accel") == 12);
+		assert(sensors[0].sample.valid && !running && !link_state.stream.active);
+		assert(enables == 1 && disables == (scenario == LOST_ONCE ? 3U : 2U));
+	}
+	for (i = 0; i < ARRAY_SIZE(failures); i++) {
+		fresh_stream(failures[i]);
+		assert(query("sample accel") < 0);
+		if (scenario == RESTART_ON_PUSH || scenario == RESTART_ON_FRAME) {
+			assert(!link_state.stream.active && !link_state.stream.ready);
+			assert(!running && enables == 1 && disables == 1);
+		} else if (scenario == LOST_STOP) {
+			assert(link_state.stream.stop_error && link_state.stream.active == 1);
+			assert(query("gyro") == -EBUSY && query("sample mag") == -EBUSY);
+			scenario = GOOD;
+			assert(query("stop") == 4 && !link_state.stream.active && !running);
+			assert(disables == 4 && enables == 1 && !link_state.stream.stop_error);
+			assert(query("stop") == 4 && disables == 4);
+		} else {
+			assert(!running && !link_state.stream.active);
+			assert(!enables || (enables == 1 && disables >= 2));
+		}
+		assert(!wake.held && !resets && !forced && !writes);
+		assert(sensor_read_raw(&devices[0], &devices[0].channels[0], &val, NULL, 0) == -ENODATA);
+		assert(results_show(NULL, NULL, buf) > 0 && !strstr(buf," raw="));
+		if (scenario == BAD_RP || scenario == BAD_CAP || scenario == TOO_MANY ||
+		    scenario == SHORT_PUSH || scenario == BAD_PUSH)
+			assert(!copies);
+	}
+	fresh_stream(LOST_STOP);
+	assert(query("sample light") == -ETIMEDOUT);
+	scenario = GOOD;
+	assert(sensor_shutdown(NULL,0,NULL) == NOTIFY_DONE);
+	assert(!running && !link_state.stream.active && !wake.held);
+	assert(query("sample light") == -ESHUTDOWN);
+	puts("NanoHub: zero timestamps, five active samples, FIFO wrap, CRC, late replies, stop and restart passed");
+}
+
+
 int main(void)
 {
 	memset(pool, 0x5a, sizeof(pool));
@@ -604,6 +826,7 @@ int main(void)
 	test_replies();
 	for (size_t i = 0; i < sizeof(pool); i++)
 		assert(pool[i] == 0x5a);
+	test_stream();
 	puts("BL8000 NanoHub: mailbox, handshake, six raw snapshots, errors, stale ACK and reset checks passed");
 	return 0;
 }

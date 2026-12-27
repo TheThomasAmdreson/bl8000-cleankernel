@@ -352,6 +352,56 @@ static int of_property_read_u32_array(struct device_node *np, const char *key,
 	return 0;
 }
 
+/* DVFS TYPES */
+struct mt6877_dvfsrc {
+	u8 *base;
+	int lock;
+	u32 rsv;
+	bool enabled, forced;
+};
+static u8 dvfs_regs[4096];
+static struct mt6877_dvfsrc model = { .base = dvfs_regs, .enabled = true };
+static struct mt6877_dvfsrc *controller = &model;
+static int controller_error = -EIO;
+static struct mt6877_display_status hw_state = {
+	.request = 0x30, .level = BIT(16), .srt_units = 34, .hrt_units = 100,
+};
+static unsigned long mm_rate = 546000000;
+static unsigned int sample_step;
+static bool initial_target, initial_level_change;
+
+static u32 dvfs_readl(u8 *addr)
+{
+	static const unsigned int order[] = {
+		0xd48, 0xd44, 0x26c, 0x290, 0x00c, 0xd44, 0xd48,
+	};
+	unsigned int step = sample_step;
+
+	assert(!atomic_phase && model.enabled && model.lock);
+	assert(addr == dvfs_regs + order[step]);
+	sample_step = (step + 1) % ARRAY_SIZE(order);
+	switch (step) {
+	case 0: return initial_target ? 1 : hw_state.target;
+	case 1: return initial_level_change ? BIT(15) : hw_state.level;
+	case 2: return hw_state.srt_units;
+	case 3: return hw_state.hrt_units;
+	case 4: return hw_state.request;
+	case 5: return hw_state.level;
+	default: return hw_state.target;
+	}
+}
+
+#define smp_load_acquire(p) (*(p))
+#define READ_ONCE(p) (p)
+#define __ffs(v) __builtin_ctz(v)
+#define readl(p) dvfs_readl(p)
+/* DVFS PROVIDER */
+#undef readl
+
+#define CONFIG_MT6877_HELIO_DVFSRC 1
+#define mtk_pm_qos_request_active(q) ((q)->id)
+#define clk_get_rate(c) (mm_rate)
+#define DIV_ROUND_UP(a,b) (((a)+(b)-1)/(b))
 /* BANDWIDTH */
 
 static void test_bw(void)
@@ -410,6 +460,102 @@ static void test_bw(void)
 		assert(add_votes(&display) == -EIO && votes == BIT(5));
 	failure = 0;
 	assert(!add_votes(&display) && votes == (BIT(1) | BIT(3) | BIT(5)));
+	display.type = 8;
+	display.layers = 2;
+	display.error = display.clock_error = 0;
+	const struct bl8000_votes before = display;
+	for (int i = 0; i < 3; ++i)
+		assert(!bl8000_rate_bandwidth(dj_modes + i));
+	assert(!memcmp(&display, &before, sizeof(display)));
+	mm_rate++;
+	assert(bl8000_rate_bandwidth(ls_modes) == -ESTALE);
+	mm_rate--;
+	pll.name = "univpll_d6";
+	assert(bl8000_rate_bandwidth(ls_modes) == -ESTALE);
+	pll.name = "mainpll_d4";
+	controller = NULL;
+	assert(bl8000_rate_bandwidth(dj_modes) == -EIO);
+	controller = &model;
+	model.enabled = false;
+	assert(bl8000_rate_bandwidth(dj_modes) == -ENODEV);
+	model.enabled = true;
+	assert(!model.lock && !sample_step);
+	const struct mt6877_display_status old_hw = hw_state;
+	for (int i = 0; i < 17; ++i) {
+		switch (i) {
+		case 0: hw_state.level = 0; break;
+		case 1: hw_state.level = U32_MAX; break;
+		case 2: hw_state.target = 1; break;
+		case 3: hw_state.request = U32_MAX; break;
+		case 4: hw_state.request = 0x20; break;
+		case 5: hw_state.hrt_units = 99; break;
+		case 6: hw_state.hrt_units = 0x3ff; break;
+		case 7: hw_state.srt_units = 33; break;
+		case 8: hw_state.srt_units = 0xff; break;
+		case 9: hw_state.request = 0x50; break;
+		case 10: hw_state.level = BIT(16) | BIT(17); break;
+		case 11: hw_state.level = BIT(30); break;
+		case 12: hw_state.level = BIT(31); break;
+		case 13: initial_target = true; break;
+		case 14: initial_level_change = true; break;
+		case 15: model.forced = true; break;
+		case 16: hw_state.hrt_units = 128; break;
+		}
+		assert(bl8000_rate_bandwidth(dj_modes + 2) == -EAGAIN);
+		assert(!model.lock && !sample_step);
+		hw_state = old_hw;
+		initial_target = initial_level_change = model.forced = false;
+	}
+	/* Check all 30 board levels. 100 units of 30 MB/s require
+	 * DDR OPP 5 or faster, 546 MHz requires VCORE OPP 1 or faster.
+	 */
+	assert(ARRAY_SIZE(level_map) == 30);
+	for (unsigned int i = 0; i < ARRAY_SIZE(level_map); i++) {
+		struct mt6877_display_status s;
+		bool ok = level_map[i].vcore <= 1 && level_map[i].ddr <= 5;
+
+		hw_state.level = BIT(i);
+		assert(!mt6877_dvfsrc_display_status(&s));
+		assert(s.vcore_opp == level_map[i].vcore && !s.forced);
+		assert(s.ddr_opp == level_map[i].ddr && s.hrt_opp == 5);
+		assert(bl8000_rate_bandwidth(dj_modes) == (ok ? 0 : -EAGAIN));
+		assert(!model.lock && !sample_step);
+	}
+	/* A transient on the first read must not be hidden by a good
+	 * last sample, even if both levels individually meet the floor.
+	 */
+	hw_state = old_hw;
+	initial_level_change = true;
+	struct mt6877_display_status unstable;
+	assert(!mt6877_dvfsrc_display_status(&unstable));
+	assert(unstable.level == BIT(16) && !unstable.target);
+	assert(unstable.vcore_opp == -1 && unstable.ddr_opp == -1);
+	initial_level_change = false;
+	/* The other valid clock profile tolerates VCORE OPP 2. */
+	pll.name = "univpll_d6";
+	display.rate = mm_rate = 416000000;
+	display.vopp = 2;
+	hw_state.request = 0x20;
+	hw_state.level = BIT(17);
+	assert(!bl8000_rate_bandwidth(ls_modes + 1));
+	hw_state.level = BIT(18);
+	assert(bl8000_rate_bandwidth(ls_modes + 1) == -EAGAIN);
+	hw_state.level = BIT(21);
+	assert(bl8000_rate_bandwidth(ls_modes + 1) == -EAGAIN);
+	pll.name = "mainpll_d4";
+	mm_rate = 546000000;
+	display = before;
+	hw_state = old_hw;
+	display.srt_mbs = 3300;
+	assert(bl8000_rate_bandwidth(dj_modes + 1) == -ERANGE);
+	display = before;
+	display.hrt_mbs = 2870;
+	assert(bl8000_rate_bandwidth(dj_modes) == -ERANGE);
+	display = before;
+	display.hrt.id = 0;
+	assert(bl8000_rate_bandwidth(dj_modes) == -ENOLINK);
+	display = before;
+	assert(votes == (BIT(1) | BIT(3) | BIT(5)));
 }
 
 int main(void)

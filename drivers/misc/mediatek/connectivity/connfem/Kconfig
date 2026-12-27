@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config MTK_BL8000_CONNFEM
+	bool "BL8000 MT6877 Wi-Fi front end"
+	depends on OF && MACH_MT6877 && PINCTRL_MT6877
+	help
+	  Register board FEM information for the built-in MT6877 WLAN
+	  driver. Leave unselected RF profiles and antenna pins untouched.

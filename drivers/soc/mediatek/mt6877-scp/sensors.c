@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* BL8000 NanoHub. Direct, explicit SCP queries only. No stream or DMA. */
+/* BL8000 NanoHub. Manual queries and a bounded single-sensor capture. */
 #include <linux/capability.h>
 #include <linux/errno.h>
+#include <linux/delay.h>
+#include <linux/reboot.h>
 #include <linux/iio/iio.h>
 #include <linux/init.h>
 #include <linux/kobject.h>
@@ -11,10 +13,35 @@
 #include <asm/unaligned.h>
 
 #include "scp.h"
+#include <linux/pm_wakeup.h>
 
 #define SENSOR_TIMEOUT_MS	500	/* +8ba028, 125 ticks at 250 Hz */
 #define SENSOR_CACHE_NS		(5ULL * NSEC_PER_SEC)
 #define SENSOR_NAME_LEN		16
+
+#define FIFO_HEADER		16
+#define FIFO_RECORD		44
+#define FIFO_SLOTS		((SZ_1M - FIFO_HEADER) / FIFO_RECORD)
+#define FIFO_LIMIT		(FIFO_SLOTS * FIFO_RECORD)
+#define FRAME_WAIT_MS		100
+#define PUSH_WAIT_MS		700
+
+struct stream_state {
+	u32 wp;
+	u32 rp;
+	u32 tx;
+	u32 rx;
+	u32 pushes;
+	u32 rejected;
+	u32 receipt;
+	u32 frame_len;
+	int fifo_error;
+	int stop_error;
+	int error;
+	u8 active;	/* one-based, nonzero until disable is confirmed */
+	bool claimed;
+	bool ready;
+};
 
 /* The IRQ side may only signal the matching request in this SCP boot. */
 struct sensor_link {
@@ -31,6 +58,7 @@ struct sensor_link {
 	u8 pending;
 	u8 handle;
 	u8 reply[SCP_SENSOR_BYTES];
+	struct stream_state stream;
 };
 
 struct sensor_sample {
@@ -44,6 +72,8 @@ struct sensor_sample {
 	s32 raw[3];
 	bool checked;
 	bool valid;
+	const char *stamp_state;
+	bool from_fifo;
 };
 
 struct sensor {
@@ -77,6 +107,12 @@ static DEFINE_MUTEX(query_lock);
 static DEFINE_SPINLOCK(reply_lock);
 static DECLARE_COMPLETION(answer);
 static struct sensor_link link_state;
+static DECLARE_COMPLETION(frame_arrived);
+static DECLARE_COMPLETION(push_arrived);
+static u8 frame_bytes[SCP_SENSOR_PACKET];
+static u32 stream_seq;
+static bool closing;
+static struct wakeup_source *capture_ws;
 
 /* Called before each SCP boot. No MMIO or messages from this path. */
 void scp_sensors_restart(struct mt6877_scp *scp)
@@ -88,6 +124,8 @@ void scp_sensors_restart(struct mt6877_scp *scp)
 	epoch = link_state.epoch + 1;
 	if (link_state.pending)
 		complete(&answer);
+	complete(&frame_arrived);
+	complete(&push_arrived);
 	memset(&link_state, 0, sizeof(link_state));
 	link_state.scp = scp;
 	link_state.epoch = epoch;
@@ -104,6 +142,49 @@ static void sensor_block_locked(int error)
 	}
 }
 
+/* The IRQ path never touches FIFO memory or writes a receipt. The
+ * sender does not release its packet until the AP returns the byte count.
+ */
+static void stream_rx_locked(const u8 *p, size_t len)
+{
+	struct stream_state *s = &link_state.stream;
+
+	if (!s->claimed)
+		return;
+	if (s->frame_len || !p || !len || len > sizeof(frame_bytes)) {
+		s->rejected++;
+		s->fifo_error = -EPROTO;
+		complete(&frame_arrived);
+		return;
+	}
+	memcpy(frame_bytes, p, len);
+	s->frame_len = len;
+	s->rx++;
+	complete(&frame_arrived);
+}
+
+/* +8b7474..7480, +8b76d4. The event, not an arbitrary header field,
+ * supplies the write boundary. Validate before pointer arithmetic.
+ */
+static void stream_notify_locked(const u8 *p, size_t len)
+{
+	struct stream_state *s = &link_state.stream;
+	u32 end;
+
+	if (len < 12 || len > SCP_SENSOR_BYTES || !s->claimed) {
+		s->fifo_error = -EPROTO;
+	} else {
+		end = get_unaligned_le32(p + 8);
+		if (end > FIFO_LIMIT || end % FIFO_RECORD)
+			s->fifo_error = -EPROTO;
+		else {
+			s->wp = end;
+			s->pushes++;
+		}
+	}
+	complete(&push_arrived);
+}
+
 /* +8b915c, +8b7458. Notification 0 may precede the AP's READY event. */
 void scp_sensors_receive(struct mt6877_scp *scp,
 			 const struct mt6877_scp_message *msg)
@@ -113,16 +194,30 @@ void scp_sensors_receive(struct mt6877_scp *scp,
 	unsigned long flags;
 	u8 pending;
 
-	if (msg->channel || msg->id != 3)
+	if (msg->channel || (msg->id != 1 && msg->id != 3))
 		return;
 	spin_lock_irqsave(&reply_lock, flags);
 	state = READ_ONCE(scp->state);
 	if (link_state.scp != scp || (state != SCP_ONLINE &&
 	    state != SCP_BOOTING && state != SCP_SYNCING))
 		goto out;
+	if (msg->id == 1) {
+		if (state == SCP_ONLINE)
+			stream_rx_locked(p, msg->size);
+		goto out;
+	}
 	pending = link_state.pending;
+	if (p && msg->size >= 3 && p[1] == SCP_SENSOR_INIT &&
+	    (p[2] == 1 || p[2] == 4) && link_state.stream.claimed) {
+		stream_notify_locked(p, msg->size);
+		goto out;
+	}
 	if (p && msg->size >= 3 && msg->size <= SCP_SENSOR_BYTES &&
 	    p[1] == SCP_SENSOR_INIT && !p[2]) {
+		if (link_state.stream.claimed) {
+			link_state.stream.fifo_error = -EPIPE;
+			complete(&push_arrived);
+		}
 		link_state.signals++;
 		link_state.initialized = true;
 		if (pending == SCP_SENSOR_INIT) {
@@ -134,7 +229,7 @@ void scp_sensors_receive(struct mt6877_scp *scp,
 
 	/*
 	 * Neither the legacy header nor GET_DATA has a transaction cookie.
-	 * An unsolicited response, direct-push notification, malformed packet
+	 * An unsolicited response, unowned notification, malformed packet
 	 * or ambiguous completion ends this session until a new SCP boot.
 	 */
 	if (link_state.blocked || state != SCP_ONLINE || !p ||
@@ -155,7 +250,7 @@ out:
 }
 
 /* Verify the *entire* no-map layout inherited from scp_shared_init().
- * No read/write of block contents, no physical address sent to firmware.
+ * Only explicit sample acquisition can claim the already reserved block 2.
  */
 static bool sensor_layout_ok(const struct mt6877_scp *scp)
 {
@@ -216,7 +311,38 @@ static int sensor_available(const struct sensor_link *session)
 		return -EINVAL;
 	if (READ_ONCE(scp->state) != SCP_ONLINE)
 		return -ESHUTDOWN;
-	return session->blocked;
+	return session->blocked ?: session->stream.stop_error;
+}
+
+/* +8b6830..6884. After INIT_DONE this AP owns the FIFO header until
+ * SET_CONFIG. Reinitializing it in the same SCP epoch would lose data.
+ * Use the exact pre-mapped interval. No addresses come from userspace.
+ */
+static int sensor_fifo_init(const struct sensor_link *session)
+{
+	struct stream_state *s = &link_state.stream;
+	struct mt6877_scp *scp = session->scp;
+	void __iomem *fifo;
+
+	if (!sensor_layout_ok(scp) || !sensor_mailbox_ok(scp) ||
+	    !link_state.announced || !link_state.initialized)
+		return -EINVAL;
+	fifo = scp->blocks[SCP_SENSOR_BLOCK].base;
+	if (s->claimed) {
+		/* TX busy before the doorbell: retry only if untouched. */
+		if (s->ready || s->fifo_error || s->pushes || s->frame_len)
+			return -EPROTO;
+	} else {
+		s->claimed = true;
+		writel(0, fifo + 4);
+		writel(0, fifo);
+		writel(FIFO_LIMIT, fifo + 8);
+		/* Publish all three words before SET_CONFIG. */
+		mb();
+	}
+	if (readl(fifo + 4) || readl(fifo) || readl(fifo + 8) != FIFO_LIMIT)
+		return -EIO;
+	return 0;
 }
 
 /* Always entered under query_lock. tx_lock excludes the restart path but
@@ -241,6 +367,11 @@ static int sensor_request(const struct sensor_link *session, u8 handle,
 	if (link_state.blocked) {
 		ret = link_state.blocked;
 		goto unlock;
+	}
+	if (action == SCP_SENSOR_CONFIG) {
+		ret = sensor_fifo_init(session);
+		if (ret)
+			goto unlock;
 	}
 	reinit_completion(&answer);
 	link_state.pending = action;
@@ -327,23 +458,28 @@ static int sensor_decode_name(struct sensor_sample *sample, const u8 *reply)
 /* GET_DATA +8b61ec..62dc. Do not assign units or infer fresh data from a
  * successful transaction alone. An SCP time tag is not AP boottime.
  */
-static int sensor_decode_data(struct sensor *sensor, const u8 *reply)
+static int sensor_decode_data(struct sensor *sensor, const u8 *data, bool fifo)
 {
 	struct sensor_sample *sample = &sensor->sample;
-	u64 stamp = get_unaligned_le64(reply + 8);
+	u64 stamp = get_unaligned_le64(data);
 	unsigned int i;
 
-	if (!stamp || (stamp & BIT_ULL(63)))
+	sample->from_fifo = fifo;
+	if (!stamp || (stamp & BIT_ULL(63))) {
+		sample->stamp_state = stamp ? "invalid" : "zero";
 		return -ENODATA;
-	if (stamp <= sample->stamp)
+	}
+	if (stamp <= sample->stamp) {
+		sample->stamp_state = "old";
 		return -EAGAIN;
-
+	}
 	for (i = 0; i < sensor->axes; i++)
-		sample->raw[i] = (s32)get_unaligned_le32(reply + 16 + i * 4);
+		sample->raw[i] = (s32)get_unaligned_le32(data + 8 + i * 4);
 	/* +8b62c0 and +8b7e1c. Proximity's second word feeds HAL. */
 	if (sensor->type == IIO_PROXIMITY)
-		sample->raw[1] = (s32)get_unaligned_le32(reply + 20);
+		sample->raw[1] = (s32)get_unaligned_le32(data + 12);
 	sample->stamp = stamp;
+	sample->stamp_state = "ok";
 	sample->received = ktime_get_boot_ns();
 	sample->valid = true;
 	return 0;
@@ -456,6 +592,8 @@ static int sensor_fetch(const struct sensor_link *session,
 		return 0;
 
 	sample->valid = false;
+	sample->stamp_state = NULL;
+	sample->from_fifo = false;
 	sample->remote = 0;
 	ret = sensor_request(session, sensor->handle, SCP_SENSOR_DATA, reply);
 	if (ret)
@@ -465,7 +603,7 @@ static int sensor_fetch(const struct sensor_link *session,
 		ret = -EREMOTEIO;
 		goto out;
 	}
-	ret = sensor_decode_data(sensor, reply);
+	ret = sensor_decode_data(sensor, reply + 8, false);
 	if (!ret)
 		sample->iio_error = sensor_register(sensor, session->scp);
 out:
@@ -473,11 +611,16 @@ out:
 	return ret;
 }
 
-static int sensor_query(const struct sensor_link *session, struct sensor *one)
+#include "sensor-stream.h"
+
+static int sensor_query(const struct sensor_link *session, struct sensor *one,
+			bool capture)
 {
 	unsigned int i, found = 0;
 	int ret;
 
+	if (session->stream.active)
+		return -EBUSY;
 	ret = sensor_available(session);
 	if (ret)
 		return ret;
@@ -486,6 +629,8 @@ static int sensor_query(const struct sensor_link *session, struct sensor *one)
 		if (ret)
 			return ret;
 	}
+	if (capture)
+		return stream_capture(session, one);
 	if (one)
 		return sensor_fetch(session, one, false);
 
@@ -507,6 +652,7 @@ static ssize_t query_store(struct kobject *kobj, struct kobj_attribute *attr,
 			   const char *buf, size_t count)
 {
 	struct sensor *one = NULL;
+	bool capture = false, stop;
 	struct sensor_link session;
 	unsigned long flags;
 	unsigned int i;
@@ -514,9 +660,14 @@ static ssize_t query_store(struct kobject *kobj, struct kobj_attribute *attr,
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
-	if (!count || count > 10 || memchr(buf, '\0', count))
+	if (!count || count > 17 || memchr(buf, '\0', count))
 		return -EINVAL;
-	if (!sysfs_streq(buf, "identify")) {
+	stop = sysfs_streq(buf, "stop");
+	if (count > 7 && !memcmp(buf, "sample ", 7)) {
+		buf += 7;
+		capture = true;
+	}
+	if (!stop && (capture || !sysfs_streq(buf, "identify"))) {
 		for (i = 0; i < ARRAY_SIZE(sensors); i++) {
 			if (sysfs_streq(buf, sensors[i].label)) {
 				one = &sensors[i];
@@ -526,19 +677,44 @@ static ssize_t query_store(struct kobject *kobj, struct kobj_attribute *attr,
 		if (!one)
 			return -EINVAL;
 	}
-	if (!mutex_trylock(&query_lock))
+	if (capture && (!one || one->type == IIO_PRESSURE))
+		return -EINVAL;
+	if (stop)
+		mutex_lock(&query_lock);
+	else if (!mutex_trylock(&query_lock))
 		return -EBUSY;
 	sensor_snapshot(&session);
-	ret = sensor_query(&session, one);
+	if (closing || !session.scp) {
+		mutex_unlock(&query_lock);
+		return closing ? -ESHUTDOWN : -ENODEV;
+	}
+	if (one) {
+		one->sample.valid = false;
+		one->sample.stamp_state = NULL;
+	}
+	if (capture || stop)
+		__pm_stay_awake(capture_ws);
+	if (stop)
+		ret = stream_stop(&session);
+	else
+		ret = sensor_query(&session, one, capture);
+	if (capture || stop)
+		__pm_relax(capture_ws);
 	spin_lock_irqsave(&reply_lock, flags);
 	if (link_state.epoch != session.epoch) {
 		ret = -ESHUTDOWN;
 	} else {
 		if (!ret && READ_ONCE(session.scp->state) != SCP_ONLINE)
 			ret = -ESHUTDOWN;
-		if (!ret && link_state.blocked)
+		if (!stop && !ret && link_state.blocked)
 			ret = link_state.blocked;
+		if (ret && one) {
+			one->sample.valid = false;
+			one->sample.error = ret;
+		}
 		link_state.last = ret;
+		if (capture)
+			link_state.stream.error = ret;
 	}
 	spin_unlock_irqrestore(&reply_lock, flags);
 	mutex_unlock(&query_lock);
@@ -583,9 +759,20 @@ static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr,
 			 session.announced, session.initialized,
 			 session.blocked, session.pending);
 	pos += scnprintf(buf + pos, PAGE_SIZE - pos,
-			 "sent=%u replies=%u signals=%u rejected=%u last=%d\n",
+			 "sent=%u replies=%u signals=%u rejected=%u last=%d ",
 			 session.sent, session.replies, session.signals,
 			 session.rejected, session.last);
+	pos += scnprintf(buf + pos, PAGE_SIZE - pos,
+			 "fifo=%u active=%d stop_err=%d stream_err=%d ",
+			 session.stream.ready, (int)session.stream.active - 1,
+			 session.stream.stop_error, session.stream.error);
+	pos += scnprintf(buf + pos, PAGE_SIZE - pos,
+			 "stream_tx=%u stream_rx=%u pushes=%u fifo_err=%d ",
+			 session.stream.tx, session.stream.rx,
+			 session.stream.pushes, session.stream.fifo_error);
+	pos += scnprintf(buf + pos, PAGE_SIZE - pos,
+			 "stream_drop=%u receipt=%u\n",
+			 session.stream.rejected, session.stream.receipt);
 	return pos;
 }
 
@@ -621,6 +808,11 @@ static ssize_t results_show(struct kobject *kobj, struct kobj_attribute *attr,
 			pos += scnprintf(buf + pos, PAGE_SIZE - pos,
 					 " err=%d remote=%d iio_err=%d",
 					 v->error, v->remote, v->iio_error);
+		if (checked && v->stamp_state)
+			pos += scnprintf(buf + pos, PAGE_SIZE - pos,
+					 " source=%s stamp_state=%s",
+					 v->from_fifo ? "fifo" : "direct",
+					 v->stamp_state);
 		if (fresh) {
 			pos += scnprintf(buf + pos, PAGE_SIZE - pos,
 					 " stamp=%llu raw=%d",
@@ -640,6 +832,24 @@ static ssize_t results_show(struct kobject *kobj, struct kobj_attribute *attr,
 	return pos;
 }
 
+static int sensor_shutdown(struct notifier_block *nb, unsigned long event,
+			   void *unused)
+{
+	struct sensor_link session;
+	int ret = 0;
+
+	mutex_lock(&query_lock);
+	closing = true;
+	sensor_snapshot(&session);
+	if (session.scp && session.stream.active)
+		ret = stream_stop(&session);
+	mutex_unlock(&query_lock);
+	if (ret)
+		pr_warn("BL8000 sensors: stop unconfirmed at shutdown (%d)\n",
+			ret);
+	return NOTIFY_DONE;
+}
+
 static struct kobj_attribute status_attr = __ATTR_RO(status);
 static struct kobj_attribute results_attr =
 	__ATTR(results, 0400, results_show, NULL);
@@ -656,9 +866,14 @@ static const struct attribute_group sensor_group = {
 	.attrs = sensor_attrs,
 };
 
+static struct notifier_block sensor_reboot = {
+	.notifier_call = sensor_shutdown,
+};
+
 static int __init bl8000_sensors_init(void)
 {
 	struct device_node *node;
+	int ret;
 
 	node = of_find_node_by_path("/hct_device");
 	board_ok = of_machine_is_compatible("mediatek,MT6877") && node &&
@@ -668,6 +883,18 @@ static int __init bl8000_sensors_init(void)
 	if (node)
 		scp_dt = of_device_is_available(node) ? "enabled" : "disabled";
 	of_node_put(node);
-	return sysfs_create_group(kernel_kobj, &sensor_group);
+	capture_ws = wakeup_source_register(NULL, "bl8000-scp-sample");
+	if (IS_ENABLED(CONFIG_PM_SLEEP) && !capture_ws)
+		return -ENOMEM;
+	ret = register_reboot_notifier(&sensor_reboot);
+	if (ret)
+		goto unregister;
+	ret = sysfs_create_group(kernel_kobj, &sensor_group);
+	if (!ret)
+		return 0;
+	unregister_reboot_notifier(&sensor_reboot);
+unregister:
+	wakeup_source_unregister(capture_ws);
+	return ret;
 }
 late_initcall(bl8000_sensors_init);

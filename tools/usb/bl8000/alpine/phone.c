@@ -11,6 +11,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "phone.h"
+#include "mobile/session.h"
+#include "mobile/data.h"
+#include "mobile/messages.h"
+#include "audio/audio.h"
+#include "wlan/wlan.h"
 
 static bool read_value(const char *path, char *s, size_t cap)
 {
@@ -41,7 +46,7 @@ int status(void)
 	size_t i;
 
 	if (!uname(&uts))
-		printf("BL8000 Alpine 0.5   %s %s\n", uts.release, uts.machine);
+		printf("BL8000 Alpine " BL8000_RELEASE "   %s %s\n", uts.release, uts.machine);
 	show("Alpine", "/etc/alpine-release");
 	show("uptime", "/proc/uptime");
 	display_info();
@@ -113,9 +118,9 @@ int regulators(void)
 		globfree(&regs);
 		return 1;
 	}
-	puts("name                 state       microvolts");
+	puts("name                 state       microvolts  hw_status   users");
 	for (i = 0; i < regs.gl_pathc; i++) {
-		char path[256], name[80], state[64], uv[32];
+		char path[256], name[80], state[64], uv[32], hw[64], users[32];
 
 		snprintf(path, sizeof(path), "%s/name", regs.gl_pathv[i]);
 		read_value(path, name, sizeof(name));
@@ -123,7 +128,11 @@ int regulators(void)
 		read_value(path, state, sizeof(state));
 		snprintf(path, sizeof(path), "%s/microvolts", regs.gl_pathv[i]);
 		read_value(path, uv, sizeof(uv));
-		printf("%-20s %-11s %s\n", name, state, uv);
+		snprintf(path, sizeof(path), "%s/status", regs.gl_pathv[i]);
+		read_value(path, hw, sizeof(hw));
+		snprintf(path, sizeof(path), "%s/num_users", regs.gl_pathv[i]);
+		read_value(path, users, sizeof(users));
+		printf("%-20s %-11s %-11s %-11s %s\n", name, state, uv, hw, users);
 	}
 	globfree(&regs);
 	return 0;
@@ -197,13 +206,54 @@ int main(int argc, char **argv)
 {
 	const char *cmd = argc == 2 ? argv[1] : "";
 
-	if (argc > 1 && (!strcmp(argv[1], "touch") || !strcmp(argv[1], "battery") ||
+	if (argc && !strcmp(argv[0], WL_HOOK))
+		return wlan_lease(argc, argv);
+	if (!strcmp(cmd, "release")) {
+		puts(BL8000_RELEASE);
+		return 0;
+	}
+	if (!strcmp(cmd, "sim")) {
+		char line[4097];
+
+		if (getuid() || geteuid())
+			return 2;
+		if (!read_value("/sys/kernel/bl8000_sim/state", line, sizeof(line))) {
+			fputs("SIM tray attributes unavailable\n", stderr);
+			return 1;
+		}
+		puts(line);
+		return 0;
+	}
+	if (argc > 1 && !strcmp(argv[1], "sleep"))
+		return sleep_command(argc, argv);
+	if (argc > 1 && !strcmp(argv[1], "audio"))
+		return audio_command(argc, argv);
+	if (argc > 1 && !strcmp(argv[1], "wifi"))
+		return wifi_command(argc, argv);
+	if (argc > 1 && !strcmp(argv[1], "gpu"))
+		return gpu_command(argc, argv);
+	if (argc > 1 && !strcmp(argv[1], "modem"))
+		return modem_command(argc, argv);
+	if (argc > 1 && !strcmp(argv[1], "data"))
+		return data_command(argc, argv);
+	if (argc > 1 && !strcmp(argv[1], "sms"))
+		return sms_command(argc, argv);
+	if (argc > 1 && (!strcmp(argv[1], "radio") || !strcmp(argv[1], "call") ||
+			 !strcmp(argv[1], "voice")))
+		return radio_command(argc, argv);
+	if (argc > 1 && (!strcmp(argv[1], "port") || !strcmp(argv[1], "charge") ||
+			 !strcmp(argv[1], "gauge") || !strcmp(argv[1], "trial")))
+		return trial_cmd(argc, argv);
+	if (argc > 1 && (!strcmp(argv[1], "usb-meter") ||
+			 !strcmp(argv[1], "touch") || !strcmp(argv[1], "battery") ||
 			 !strcmp(argv[1], "charger") || !strcmp(argv[1], "sensors")))
 		return peripheral_cmd(argc, argv);
 	if (!strcmp(cmd, "storage"))
 		return devices_cmd(cmd);
 	if (!strcmp(cmd, "heat"))
 		return heat_cmd();
+	if (argc > 1 && !strcmp(argv[1], "refresh"))
+		return argc > 3 ? 2 : refresh_cmd(argc == 3 ? argv[2] : NULL);
 	if (argc > 1 && (!strcmp(argv[1], "idle") || !strcmp(argv[1], "history")))
 		return history_cmd(argc, argv);
 	if (argc > 1 && (!strcmp(argv[1], "display") || !strcmp(argv[1], "screen") ||
@@ -228,12 +278,34 @@ int main(int argc, char **argv)
 		return request_action(cmd);
 	puts("phone status | keys | power | watchdog | authorize | hostkey");
 	puts("phone display | brightness [0..255] | pattern [bars|black|white|red|green|blue]");
+	puts("phone refresh [measure|60|90|120|restore] (main display, console only)");
 	puts("phone screen [on|off|toggle] | kms [bars|flip]");
 	puts("phone storage | battery | charger");
+	puts("phone port | charge [assess] | gauge [sample] (cached unless explicitly requested)");
+	puts("phone trial [watch|frame|meter|stop] (one capture after unplugging the PC)");
+	puts("phone trial [charge|otg|source|pd|pps] (" BL8000_RELEASE "-lab only, explicit one-shot test)");
+	puts("phone sleep [auto|off|once] (battery only, screen off, Power or USB wake)");
+	puts("phone audio [status|record SECONDS [0|6|12|18]|receiver [louder]|speaker|discard] (1..30 s)");
+	puts("phone sim (board wiring and shared tray; card status requires the modem)");
+	puts("phone modem [status|start /run/<private-root>|check-nvdata|start-nvdata|ping|stop]");
+	puts("phone radio start PRIMARY | status [SLOT] | probe [SLOT] | stop");
+	puts("phone radio access SLOT (read registration, NR option and packet bearer)");
+	puts("phone radio on 1|2|both | off | auto SLOT | modes SLOT | mode SLOT ANDROID_ID");
+	puts("phone radio pin SLOT (one local hidden PIN entry only if requested by SIM)");
+	puts("phone call list|dial|answer|reject SLOT | hangup SLOT INDEX (number from stdin)");
+	puts("phone voice prepare | status | start SLOT INDEX | mute mic|ear|both|off | stop");
+	puts("phone wifi [status|start-nvdata|stop] (start reads this phone's Wi-Fi calibration)");
+	puts("phone wifi connect wpa2|wpa3 [internet] (SSID and passphrase on stdin only)");
+	puts("phone wifi link|disconnect");
+	puts("phone gpu [status|limits|budget|start|stop|min|auto|info]");
+	puts("phone data status | allow SLOT | up SLOT [auto|v4|v6|dual] | down SLOT | disallow SLOT");
+	puts("phone sms status|on|off|list SLOT | send SLOT [report] | read|forget SLOT ID");
 	puts("phone touch [identify|start|test|stop]");
-	puts("phone touch load <8-hex-pid> (manual 0.5-iram build only)");
-	puts("phone sensors [identify|accel|gyro|mag|light|proximity|pressure]");
-	puts("phone-collect (one RAM report for the lab)");
+	puts("SPI touch starts at probe. stop/start pause/resume input without resetting the panel.");
+	puts("phone sensors [identify|accel|gyro|mag|light|proximity|pressure|stop]");
+	puts("phone sensors sample accel|gyro|mag|light|proximity (one active reading)");
+	puts("phone usb-meter (manual MT6360 input and die readings)");
+	puts("phone-collect [--meter|--sensors] (one RAM report for the lab)");
 	puts("phone heat | history | idle [auto|observe|compare]");
 	puts("phone poweroff | reboot | fastboot");
 	return argc == 1 || !strcmp(cmd, "help") ? 0 : 2;

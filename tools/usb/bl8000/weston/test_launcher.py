@@ -56,7 +56,7 @@ env() {
     mv "$MOCK/temp" "$MOCK/state"
 }''', 1)
     called = root / 'called'
-    for mode in ('ok', 'iram', 'wrong', 'card', 'blank', 'busy', 'other', 'checksum', 'user',
+    for mode in ('ok', 'iram', 'lab', 'old', 'wrong', 'card', 'blank', 'busy', 'other', 'checksum', 'user',
                  'usb', 'flip', 'seat', 'count', 'hold', 'fail'):
         called.unlink(missing_ok=True)
         s = base.replace('preview=0', 'preview=1') if mode == 'busy' else base
@@ -67,8 +67,8 @@ env() {
             (root / 'seatd.sock').unlink(missing_ok=True)
         values = dict(MOCK=str(root), CARD='bad' if mode == 'card' else 'ok',
                       EUID_VALUE='2200' if mode == 'user' else '0',
-                      VERSION='6.1' if mode == 'wrong' else '4.19.191-bl8000-0.5' +
-                      ('-iram' if mode == 'iram' else ''),
+                      VERSION='4.19.191-bl8000-0.6' if mode == 'old' else '6.1' if mode == 'wrong' else '4.19.191-bl8000-0.12' +
+                      ('-iram' if mode == 'iram' else '-lab' if mode == 'lab' else ''),
                       UDC='absent' if mode == 'usb' else 'configured',
                       PWM='0' if mode == 'blank' else '96',
                       FLIP='bad' if mode == 'flip' else 'ok',

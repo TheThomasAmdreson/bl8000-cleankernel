@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* MT6877 INFRACFG_AO and peripheral clocks, BL8000 Image +63fba0..640220. */
 #include <linux/mfd/syscon.h>
+#include <linux/soc/mediatek/mt6877-ufs-reset.h>
+#include <linux/of_platform.h>
 
 #include "clk-mt6877.h"
 
@@ -17,6 +19,7 @@ struct mt6877_gate_bank {
 	const struct mt6877_gate_desc *desc;
 	unsigned int num;
 	bool inverted;
+	bool explicit_mfg;
 	struct mt6877_power_status power;
 };
 
@@ -30,12 +33,22 @@ struct mt6877_gate {
 
 #define to_mt6877_gate(_hw) container_of(_hw, struct mt6877_gate, hw)
 
+static bool mt6877_gate_accessible(const struct mt6877_gate *gate)
+{
+	if (gate->bank->explicit_mfg)
+		return mt6877_mfg_accessible(gate->spm, &gate->bank->power);
+	return mt6877_clk_powered(gate->spm, &gate->bank->power);
+}
+
 static int mt6877_gate_update(struct clk_hw *hw, bool on)
 {
 	struct mt6877_gate *gate = to_mt6877_gate(hw);
 	const struct mt6877_gate_desc *d = gate->desc;
 	bool set = on == gate->bank->inverted;
 	u32 mask = BIT(d->bit);
+
+	if (gate->bank->explicit_mfg && !mt6877_gate_accessible(gate))
+		return -EHOSTDOWN;
 
 	/* Audio and a few singleton gates have only one R/W register. */
 	if (d->clear == d->set)
@@ -60,7 +73,7 @@ static int mt6877_gate_is_enabled(struct clk_hw *hw)
 	struct mt6877_gate *gate = to_mt6877_gate(hw);
 	unsigned int status;
 
-	if (!mt6877_clk_powered(gate->spm, &gate->bank->power))
+	if (!mt6877_gate_accessible(gate))
 		return 0;
 
 	if (regmap_read(gate->map, gate->desc->status, &status))
@@ -74,7 +87,7 @@ static void mt6877_gate_disable_unused(struct clk_hw *hw)
 	struct mt6877_gate *gate = to_mt6877_gate(hw);
 	struct clk_hw *parent = clk_hw_get_parent(hw);
 
-	if (mt6877_clk_powered(gate->spm, &gate->bank->power) &&
+	if (mt6877_gate_accessible(gate) &&
 	    parent && clk_hw_is_enabled(parent))
 		mt6877_gate_disable(hw);
 }
@@ -120,9 +133,17 @@ static int mt6877_register_bank(struct platform_device *pdev,
 			.ops = &mt6877_gate_ops,
 			.parent_names = &d->parent,
 			.num_parents = 1,
-			.flags = CLK_SET_RATE_PARENT | CLK_OPS_PARENT_ENABLE,
+			.flags = CLK_SET_RATE_PARENT,
 		};
 
+		/* In 4.19 orphan attachment and disable_unused both prepare
+		 * the parent unconditionally with CLK_OPS_PARENT_ENABLE, then
+		 * drop a reference even when a cold PLL rejected preparation.
+		 * BG3D needs no parent for a status read. The owner brings
+		 * up the MFG domains before the normal prepare/enable path.
+		 */
+		if (!bank->explicit_mfg)
+			init.flags |= CLK_OPS_PARENT_ENABLE;
 		gates[i].desc = d;
 		gates[i].bank = bank;
 		gates[i].map = map;
@@ -161,9 +182,38 @@ static int __maybe_unused mt6877_gate_probe(struct platform_device *pdev)
 
 #include "clk-mt6877-banks.h"
 
+/* INFRACFG_AO is a syscon, not a simple-bus. The normal OF walk stops
+ * here, leaving all three UFS reset consumers deferred indefinitely.
+ * Register only the checked child. Registering it performs no pulse.
+ */
+static void mt6877_ifrao_reset_child(struct platform_device *pdev)
+{
+	struct device_node *child;
+
+	if (!IS_ENABLED(CONFIG_RESET_TI_SYSCON))
+		return;
+	child = of_get_child_by_name(pdev->dev.of_node, "reset-controller");
+	if (!child || !of_device_is_available(child) ||
+	    of_node_check_flag(child, OF_POPULATED))
+		goto out;
+	if (!mt6877_ufs_reset_bank(child)) {
+		dev_warn(&pdev->dev, "unexpected reset provider layout\n");
+		goto out;
+	}
+	if (!of_platform_device_create(child, NULL, &pdev->dev) &&
+	    !of_node_check_flag(child, OF_POPULATED))
+		dev_err(&pdev->dev, "UFS reset provider creation failed\n");
+out:
+	of_node_put(child);
+}
+
 int mt6877_ifrao_probe(struct platform_device *pdev)
 {
-	return mt6877_register_bank(pdev, &ifrao_bank);
+	int ret = mt6877_register_bank(pdev, &ifrao_bank);
+
+	if (!ret)
+		mt6877_ifrao_reset_child(pdev);
+	return ret;
 }
 
 /*

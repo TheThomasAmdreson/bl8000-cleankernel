@@ -6,6 +6,9 @@
 #include <linux/types.h>
 
 int mt6877_emi_protect_scp(phys_addr_t start, size_t size);
+#ifdef CONFIG_MTK_BL8000_CONNINFRA
+int mt6877_emi_protect_conn(phys_addr_t start, size_t size);
+#endif
 
 /* Called from process context after the firmware accepted its share. */
 #ifdef CONFIG_MEDIATEK_EMI

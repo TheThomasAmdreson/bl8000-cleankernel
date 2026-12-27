@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * BL8000 MT6359P battery snapshot. Only an explicit read of "sample"
- * requests conversions. No charging policy, FG reset or capacity estimate.
+ * BL8000 MT6359P battery snapshot. Sampling follows an explicit "sample"
+ * request or a supervised power session. No FG reset or capacity estimate.
  */
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -12,9 +12,20 @@
 #include <linux/of.h>
 #include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
+#ifdef CONFIG_BL8000_GPU_POWER
+#include <linux/soc/mediatek/mt6877-gpu.h>
+#endif
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/sysfs.h>
+
+#ifdef CONFIG_BL8000_POWER
+#include "bl8000-power-internal.h"
+#endif
+#ifdef CONFIG_BL8000_GAUGE_SOC
+#include <linux/mfd/mt6359p-rtc.h>
+#include <linux/power/bl8000-gauge.h>
+#endif
 
 #define MT6359P_FG_CTRL		0x0d0a
 #define MT6359P_FG_REQ		BIT(0)
@@ -150,7 +161,8 @@ static int mt6359p_fg_wait(struct regmap *map, bool ready)
  * to SSPM. Never write a whole control word, reset bits or IRQ status.
  * Once the first request has been attempted, always try to release it.
  */
-static int mt6359p_fg_read(struct mt6359p_battery *bat, unsigned int *raw)
+static int mt6359p_fg_latched(struct mt6359p_battery *bat, unsigned int *raw,
+			      u32 *counts)
 {
 	struct regmap *map = bat->bus->map;
 	unsigned int ctrl, value = ~0U;
@@ -169,6 +181,21 @@ static int mt6359p_fg_read(struct mt6359p_battery *bat, unsigned int *raw)
 		ret = mt6359p_fg_wait(map, true);
 	if (!ret)
 		ret = regmap_read(map, MT6359P_FG_OUT, &value);
+	if (!ret && counts) {
+		/* Image +850ab8, +84f914. Same FG latch as current, so
+		 * rollover cannot combine the two halves of different reads.
+		 */
+		static const u16 offsets[] = { 0xd16, 0xd18, 0xd38, 0xd3a };
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(offsets); i++) {
+			ret = regmap_read(map, offsets[i], &counts[i]);
+			if (ret || counts[i] > 0xffff) {
+				ret = ret ?: -EIO;
+				break;
+			}
+		}
+	}
 
 	cleanup = regmap_update_bits(map, MT6359P_FG_CTRL,
 				     MT6359P_FG_CLEAR, MT6359P_FG_CLEAR);
@@ -194,6 +221,11 @@ static int mt6359p_fg_read(struct mt6359p_battery *bat, unsigned int *raw)
 		return -EIO;
 	*raw = value;
 	return 0;
+}
+
+static int mt6359p_fg_read(struct mt6359p_battery *bat, unsigned int *raw)
+{
+	return mt6359p_fg_latched(bat, raw, NULL);
 }
 
 static void mt6359p_measure(struct mt6359p_battery *bat)
@@ -434,3 +466,272 @@ int mt6359p_battery_register(struct device *dev, struct mt6359p_auxadc *adc,
 
 MODULE_DESCRIPTION("Blackview BL8000 on-demand MT6359P battery measurements");
 MODULE_LICENSE("GPL v2");
+
+#ifdef CONFIG_BL8000_GAUGE_SOC
+/* A read-only view of the NAFG block, never an interrupt or a request
+ * to arm or rearm it. Image field IDs 0x910..0x91d. Do not read any
+ * intervening IRQ or ACK register as part of a block transfer.
+ */
+static int bl8000_nag_pair(struct regmap *map, u16 *snapshot)
+{
+	static const u16 regs[] = {
+		0x11be, 0x11c0, 0x11c2, 0x11c4, 0x11c6,
+		0x11c8, 0x11ca, 0x11cc, 0x11ce, 0x11d2,
+	};
+	unsigned int pass, i, val;
+	int ret;
+
+	for (pass = 0; pass < 2; pass++) {
+		for (i = 0; i < ARRAY_SIZE(regs); i++) {
+			ret = regmap_read(map, regs[i], &val);
+			if (ret)
+				return ret;
+			if (!i && (!(val & BIT(0)) || !(val & BIT(10)) ||
+				   val == 0xffff))
+				return -ENODATA;
+			if (pass && val != snapshot[i])
+				return -EAGAIN;
+			snapshot[i] = val;
+		}
+	}
+	return snapshot[9] & BIT(15) ? 0 : -ENODATA;
+}
+
+/* RTC alarm registers share a latch with spare fields. Read the exact
+ * two upper bytes from the factory table, under the RTC owner's lock.
+ * No ACK, reset, alarm write or write trigger is issued here.
+ */
+static int bl8000_fg_hints(struct device *dev, struct mt6359p_battery *bat,
+			   struct bl8000_fg_raw *out)
+{
+	struct mt6359p_rtc_bus *rtc = mt6359p_rtc_get_bus(dev->parent);
+	struct regmap *map = bat->bus->map;
+	unsigned int a, b;
+	int ret;
+
+	if (!rtc || !rtc->map)
+		return -ENODEV;
+	if (!mutex_trylock(&rtc->lock))
+		return -EBUSY;
+	ret = regmap_read(rtc->map, MT6359P_RTC_BASE + 0x24, &a);
+	if (!ret)
+		ret = regmap_read(rtc->map, MT6359P_RTC_BASE + 0x2a, &b);
+	mutex_unlock(&rtc->lock);
+	if (ret)
+		return ret;
+	out->rtc0 = (a >> 8) & 0xff;
+	out->rtc_ui = (b >> 8) & 0xff;
+	ret = regmap_read(map, 0x008, &a);
+	if (!ret)
+		ret = regmap_read(map, 0xd9a, &b);
+	if (ret)
+		return ret;
+	out->chip = a;
+	out->con0 = b;
+	/* Read the boot and ZCV latches without clearing their ready bits. */
+	ret = regmap_read(map, 0x10aa, &a);
+	if (!ret)
+		ret = regmap_read(map, 0x10b6, &b);
+	if (ret)
+		return ret;
+	out->pon = a;
+	out->zcv = b;
+	ret = regmap_read(map, 0xd14, &a);
+	if (ret)
+		return ret;
+	out->initialized = a & BIT(0);
+	/* Optional. An inactive NAFG engine does not invalidate FGADC. */
+	out->nag_error = bl8000_nag_pair(map, out->nag);
+	return 0;
+}
+
+/* Caller owns the provider and its battery mutex. No independent reads
+ * of a half-updated ADC cache, and no new SOC operation on uevents.
+ */
+static int bl8000_fg_capture_locked(struct device *dev,
+				    struct mt6359p_battery *bat,
+				    struct bl8000_fg_raw *out)
+{
+	struct mt6359p_reading *r = &bat->last;
+	struct mt6359p_auxadc_bus *bus = bat->bus;
+	u32 counts[4], raw;
+	int ret;
+
+	lockdep_assert_held(&bat->lock);
+	if (bat->latch_fault)
+		return -EIO;
+	ret = mt6359p_refresh(dev, bat);
+	if (ret)
+		return ret;
+	ret = r->voltage_err ?: r->current_err ?: r->temp_err;
+	if (ret)
+		return ret;
+	if (!mutex_trylock(&bus->lock))
+		return -EBUSY;
+	if (bus->suspended) {
+		mutex_unlock(&bus->lock);
+		return -EBUSY;
+	}
+	pm_stay_awake(dev);
+	ret = mt6359p_fg_latched(bat, &raw, counts);
+	if (!ret)
+		ret = bl8000_fg_hints(dev, bat, out);
+	pm_relax(dev);
+	mutex_unlock(&bus->lock);
+	if (ret)
+		return ret;
+	if (!mt6359p_fresh(bat))
+		return -ESTALE;
+	out->uv = r->voltage_uv;
+	out->ua = mt6359p_current_ua(raw);
+	out->decic = r->temp_decic;
+	out->car = counts[0] | (counts[1] << 16);
+	out->ticks = counts[2] | ((counts[3] & 0x3fff) << 16);
+	out->at_ns = bat->started;
+	return 0;
+}
+
+int bl8000_fg_capture(struct bl8000_fg_raw *out)
+{
+	struct power_supply *psy;
+	struct mt6359p_battery *bat;
+	struct device *dev;
+	int ret = -ENODEV;
+
+	if (!out)
+		return -EINVAL;
+	psy = power_supply_get_by_name(mt6359p_desc.name);
+	if (!psy)
+		return ret;
+	dev = psy->dev.parent;
+	if (!dev || psy->desc != &mt6359p_desc)
+		goto put;
+	ret = -EBUSY;
+	if (!device_trylock(dev))
+		goto put;
+	if (!dev->driver || !device_is_registered(&psy->dev)) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	bat = power_supply_get_drvdata(psy);
+	if (!bat || !mutex_trylock(&bat->lock))
+		goto unlock;
+	ret = bl8000_fg_capture_locked(dev, bat, out);
+	mutex_unlock(&bat->lock);
+unlock:
+	device_unlock(dev);
+put:
+	power_supply_put(psy);
+	return ret;
+}
+#endif
+
+#ifdef CONFIG_BL8000_POWER
+/* Keep the provider alive while it may be servicing an ADC conversion.
+ * Never combine three reads of independently refreshed supply attributes.
+ */
+int bl8000_battery_snapshot(struct bl8000_battery_reading *out)
+{
+	struct power_supply *psy = power_supply_get_by_name(mt6359p_desc.name);
+	struct mt6359p_battery *bat;
+	struct mt6359p_reading *r;
+	struct device *dev;
+	int ret = -ENODEV;
+
+	if (!psy)
+		return ret;
+	dev = psy->dev.parent;
+	if (!dev || psy->desc != &mt6359p_desc)
+		goto put;
+	ret = -EBUSY;
+	if (!device_trylock(dev))
+		goto put;
+	if (!dev->driver || !device_is_registered(&psy->dev)) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	bat = power_supply_get_drvdata(psy);
+	if (!bat || !mutex_trylock(&bat->lock))
+		goto unlock;
+	if (bat->latch_fault) {
+		ret = -EIO;
+		goto end;
+	}
+	ret = mt6359p_refresh(dev, bat);
+	if (ret)
+		goto end;
+	r = &bat->last;
+	ret = r->voltage_err ?: r->current_err ?: r->temp_err;
+	if (!ret) {
+		out->uv = r->voltage_uv;
+		out->ua = r->current_ua;
+		out->decic = r->temp_decic;
+		out->time_ns = bat->started;
+	}
+end:
+	mutex_unlock(&bat->lock);
+unlock:
+	device_unlock(dev);
+put:
+	power_supply_put(psy);
+	return ret;
+}
+#endif
+
+#ifdef CONFIG_BL8000_GPU_POWER
+/*
+ * Explicit read of the GPU budget diagnostic only. Same lifetime and
+ * lock order as bl8000_battery_snapshot(). No AUXADC conversion, latch
+ * operation, PMIC writes, power_supply notifications or value export.
+ */
+int bl8000_gpu_battery_state(struct bl_gpu_battery_state *out)
+{
+	struct power_supply *psy;
+	struct mt6359p_battery *bat;
+	struct device *dev;
+	int ret = -ENODEV;
+
+	if (!out)
+		return -EINVAL;
+	out->cache_error = -ENODATA;
+	psy = power_supply_get_by_name(mt6359p_desc.name);
+	if (!psy)
+		return ret;
+	dev = psy->dev.parent;
+	if (!dev || !dev->parent || psy->desc != &mt6359p_desc ||
+	    !of_device_is_compatible(dev->of_node, "mediatek,mt6359-auxadc"))
+		goto put;
+	ret = -EBUSY;
+	if (!device_trylock(dev))
+		goto put;
+	if (!dev->driver || !device_is_registered(&psy->dev)) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	bat = power_supply_get_drvdata(psy);
+	if (!bat || !mutex_trylock(&bat->lock))
+		goto unlock;
+	if (bat->latch_fault) {
+		ret = -EIO;
+		goto unlock_battery;
+	}
+	if (!mutex_trylock(&bat->bus->lock))
+		goto unlock_battery;
+	ret = mt6359p_gpu_oc_state(dev->parent, bat->bus, out);
+	mutex_unlock(&bat->bus->lock);
+	if (bat->sampled) {
+		if (!mt6359p_fresh(bat))
+			out->cache_error = -ESTALE;
+		else
+			out->cache_error = bat->last.voltage_err ?:
+					   bat->last.current_err ?: bat->last.temp_err;
+	}
+unlock_battery:
+	mutex_unlock(&bat->lock);
+unlock:
+	device_unlock(dev);
+put:
+	power_supply_put(psy);
+	return ret;
+}
+#endif

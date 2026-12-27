@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Host model. No hardware, no device handles. */
+#include <assert.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <errno.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int atomic_t;
+typedef int irqreturn_t;
+struct mutex { int held; };
+struct device_node { struct device_node *parent; };
+struct device { struct device_node *of_node; struct device *parent; void *data; };
+struct platform_device { struct device dev; };
+struct device_attribute {
+	ssize_t (*show)(struct device *, struct device_attribute *, char *);
+	unsigned int mode;
+};
+struct i2c_adapter { int nr; };
+struct i2c_client { struct device dev; unsigned int addr; struct i2c_adapter *adapter; };
+struct of_phandle_args { struct device_node *np; unsigned int args_count, args[1]; };
+struct irq_domain { int owner; };
+
+#define PAGE_SIZE 4096
+#define scnprintf snprintf
+#define BIT(n) (1U << (n))
+#define GENMASK(h,l) (0xffffffffU >> (31-(h)) & (0xffffffffU<<(l)))
+#define ARRAY_SIZE(o) (sizeof(o)/sizeof((o)[0]))
+#define IRQ_HANDLED 1
+#define IRQ_WAKE_THREAD 2
+#define CONFIG_BL8000_SYSTEM_SLEEP 1
+#define IS_ENABLED(n) (n)
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define NSEC_PER_MSEC 1000000LL
+#define div_u64(n,d) ((n)/(d))
+#define atomic_inc(v) (++*(v))
+#define atomic_read(v) (*(v))
+#define dev_get_drvdata(d) ((d)->data)
+#define __maybe_unused
+#define __ATTR_RO_MODE(name, perm) { name ## _show, perm }
+#define OF_POPULATED 3
+#define CAP_SYS_ADMIN 21
+#define dev_warn(...) ((void)0)
+#define dev_warn_ratelimited(d,...) do { (void)(d);assert(0); } while (0)
+#define dev_err_ratelimited(d,...) do { (void)(d);assert(0); } while (0)
+#define dev_err(...) assert(0)
+/* The wake GPIO must stay live through the entire noirq gap. */
+#define disable_irq(i) assert(0)
+#define enable_irq(i) assert(0)
+struct irq_data { int hwirq; bool disabled; };
+static struct irq_data irq4;
+static bool wake_capable, wake_armed, fail_wake;
+static int gpio4, hard_wakes;
+static struct irq_data *irq_get_irq_data(int irq)
+{
+	assert(irq==206);
+	return &irq4;
+}
+#define irqd_to_hwirq(d) ((d)->hwirq)
+#define irqd_irq_disabled(d) ((d)->disabled)
+#define device_may_wakeup(d) (wake_capable)
+#define pm_wakeup_hard_event(d) do { assert((d)==&client.dev);hard_wakes++; } while (0)
+static int enable_irq_wake(int irq)
+{
+	assert(irq==206 && !wake_armed);
+	if(fail_wake)return -EIO;
+	wake_armed=true;
+	return 0;
+}
+static int disable_irq_wake(int irq)
+{
+	assert(irq==206 && wake_armed);
+	wake_armed=false;
+	return 0;
+}
+static int gpio_get_value_cansleep(int gpio)
+{
+	assert(gpio==4);
+	return gpio4;
+}
+static const void *memchr_inv(const void *s,int c,size_t len)
+{
+	const u8 *b=s;
+	for(size_t i=0;i<len;i++)if(b[i]!=(u8)c)return &b[i];
+	return NULL;
+}
+static struct i2c_client client;
+static struct i2c_adapter adapter;
+static struct device_node bus, sub, node, adc, chg;
+static struct platform_device pdev;
+static struct irq_domain irqdom;
+static int refs, runtime, awake, created;
+static u64 now;
+static bool in_irq;
+static int fault;
+enum {
+	NORMAL, DT_BOARD, DT_CHIP, DT_NAME, DT_DISABLED, DT_BUSY, DT_IRQ_NAME, DT_IRQ_SIZE,
+	DT_IRQ_ID, DT_IO_NAMES, DT_IO_SIZE, DT_ARGS, DT_ID, DT_CELLS, DT_PROVIDER, NO_ATTR,
+	NO_CAP, BAD_PM, SHORT_READ, DROP_DONE, EARLY_ONLY, FROZEN, LATE, SLOW, BAD_RESULT, BAD_CHANNEL,
+	UNMASK, CLAIM, STICKY, NEW_OWNER, NEW_SELECT, BAD_CONTROL, CHANGE_LIMIT, CHANGE_LINK,
+	ATTACH_RACE, DETECT_RACE, PARALLEL_WDT, OUTSTANDING, PERSISTENT, BROKEN_ROLLBACK
+};
+static bool capable(int cap) { assert(cap==CAP_SYS_ADMIN);return fault!=NO_CAP; }
+static void mutex_lock(struct mutex *m){assert(m->held++==0);}
+static void mutex_unlock(struct mutex *m){assert(m->held--==1);}
+static int mutex_trylock(struct mutex *m){if(m->held)return 0;mutex_lock(m);return 1;}
+static u64 ktime_get_boot_ns(void){return now;}
+static void pm_stay_awake(struct device *d){assert(d==&client.dev&&!awake++);}
+static void pm_relax(struct device *d){assert(d==&client.dev&&awake--==1);}
+static int pm_runtime_get_sync(struct device *d)
+{
+	assert(d==&client.dev);runtime++;
+	return fault==BAD_PM?-EIO:1;
+}
+static void pm_runtime_put(struct device *d){assert(d==&client.dev&&runtime-->0);}
+static void pm_runtime_put_noidle(struct device *d){assert(fault==BAD_PM);pm_runtime_put(d);}
+static bool of_machine_is_compatible(const char *s)
+{ assert(!strcmp(s,"mediatek,MT6877"));return fault!=DT_BOARD; }
+static bool of_device_is_compatible(struct device_node *n,const char *s)
+{
+	if(n==&sub) {assert(!strcmp(s,"mediatek,subpmic"));return fault!=DT_CHIP;}
+	assert(n==&adc&&!strcmp(s,"mediatek,mt6360_pmu_adc"));return true;
+}
+static bool of_device_is_available(struct device_node *n)
+{assert(n==&adc);return fault!=DT_DISABLED;}
+static bool of_node_check_flag(struct device_node *n,unsigned f)
+{assert(n==&adc&&f==OF_POPULATED);return fault==DT_BUSY;}
+static struct device_node *of_get_child_by_name(struct device_node *n,const char *s)
+{assert(n==&node&&!strcmp(s,"adc"));refs++;return &adc;}
+static int of_property_match_string(struct device_node *n,const char *k,const char *v)
+{
+	static const char * const names[]={"USBID","VBUSDIV5","VSYS","VBAT","IBUS","IBAT","TEMP_JC","TS"};
+	unsigned int i;
+	if(n==&adc) {
+		assert(!strcmp(k,"interrupt-names")&&!strcmp(v,"adc_donei"));
+		return fault==DT_IRQ_NAME?-EINVAL:2;
+	}
+	assert(n==&chg&&!strcmp(k,"io-channel-names"));
+	for(i=0;i<8;i++)if(!strcmp(v,names[i]))return fault==DT_NAME&&i==6?-EINVAL:(int)i;
+	assert(0);return -1;
+}
+static int of_property_count_u32_elems(struct device_node *n,const char *k)
+{assert(n==&adc&&!strcmp(k,"interrupts"));return fault==DT_IRQ_SIZE?5:6;}
+static int of_property_read_u32_index(struct device_node *n,const char *k,int i,u32 *val)
+{assert(n==&adc&&!strcmp(k,"interrupts")&&i==4);*val=fault==DT_IRQ_ID?43:44;return 0;}
+static int of_property_count_strings(struct device_node *n,const char *k)
+{assert(n==&chg&&!strcmp(k,"io-channel-names"));return fault==DT_IO_NAMES?7:8;}
+static int of_count_phandle_with_args(struct device_node *n,const char *k,const char *v)
+{assert(n==&chg&&!strcmp(k,"io-channels")&&!strcmp(v,"#io-channel-cells"));return fault==DT_IO_SIZE?7:8;}
+static int of_parse_phandle_with_args(struct device_node *n,const char *k,const char *v,
+				     unsigned int i,struct of_phandle_args *a)
+{
+	static const u32 ids[]={0,1,3,4,5,6,8,10};
+	assert(n==&chg&&!strcmp(k,"io-channels")&&!strcmp(v,"#io-channel-cells")&&i<8);
+	if(fault==DT_ARGS&&i==7)return -EINVAL;
+	a->np=fault==DT_PROVIDER&&i==6?&sub:&adc;refs++;
+	a->args_count=fault==DT_CELLS&&i==5?0:1;
+	a->args[0]=ids[i]+(fault==DT_ID&&i==4);
+	return 0;
+}
+static void of_node_put(struct device_node *n){assert((n==&adc||n==&sub)&&refs-->0);}
+static int device_create_file(struct device *d,const struct device_attribute *a)
+{
+	assert(!created&&d==&pdev.dev&&a->mode==0400);
+	if(fault==NO_ATTR)return -EIO;
+	created=1;return 0;
+}
+static unsigned int irq_find_mapping(struct irq_domain *d,unsigned int irq)
+{
+	assert(d==&irqdom);
+	if(irq==44)return d->owner?144:0;
+	if(irq==4||irq==35||irq==48||irq==60)return 100+irq;
+	assert(0);return 0;
+}
+static void handle_nested_irq(unsigned int);
+static int i2c_smbus_read_i2c_block_data(struct i2c_client *,u8,u8,u8 *);
+static int i2c_smbus_write_i2c_block_data(struct i2c_client *,u8,u8,const u8 *);
+static void msleep(unsigned int);
+static void usleep_range(unsigned int,unsigned int);
+
+/* PRODUCTION */
+
+static struct mt6360_pmu pmu;
+static char line[PAGE_SIZE];
+static u8 reg[256], idle[3], pref;
+static unsigned int sequence[3], periods, writes, ops, fail_at, dropped, wdt, events;
+static int channel;
+static u16 generated[11];
+static bool lost;
+static bool replay(void)
+{
+	return pmu.sleeping&&pmu.irq_lock.held&&!pmu.meter_lock.held;
+}
+static bool should_fail(void)
+{
+	++ops;
+	return fail_at && (ops==fail_at||(fault==PERSISTENT&&ops>=fail_at));
+}
+static int i2c_smbus_read_i2c_block_data(struct i2c_client *c,u8 addr,u8 size,u8 *dst)
+{
+	bool err=should_fail();
+	assert(c==&client&&pmu.io_lock.held);
+	if(pmu.sleeping && pmu.meter_lock.held) {
+		assert(!runtime&&!awake&&!in_irq&&pmu.irq_lock.held&&pmu.mask_lock.held);
+		assert(size==1 && (addr==0x0c||addr==0xf0||addr==0xf4||addr==0xf6||
+		       addr==0xf7||addr==0xe7||addr==0x22||addr==0xe0||
+		       addr==0xe1||addr==0xe3||addr==0x4a));
+	} else if(in_irq||replay()) {
+		assert(pmu.irq_lock.held&&(runtime>0||replay()));
+		assert((addr==0xd0&&size==16)||(addr==0x0d&&size==1)||
+		       (addr==0x11&&size==1));
+	} else {
+		assert(runtime>0&&pmu.meter_lock.held&&awake);
+		assert(((addr==0x00||addr==0x13||addr==0xe7||addr==0xf5||addr==0xd5)&&size==1)||
+		       (addr==0x56&&(size==2||size==3))||(addr==0x5a&&(size==1||size==3)));
+		if(addr==0xd5||addr==0xf5)assert(pmu.mask_lock.held);
+	}
+	if(err)return fault==SHORT_READ?size-1:-EIO;
+	if(addr==0x5a&&size==3){
+		assert(channel>=0&&periods>=2&&!in_irq&&reg[0xd5]&0x10);
+		/* A stale conversion or one before the wait must never be accepted. */
+		assert(fault!=EARLY_ONLY&&fault!=DROP_DONE&&fault!=FROZEN&&fault!=LATE);
+	}
+	memcpy(dst,reg+addr,size);
+	if(addr==0x56&&channel>=0&&size==2&&fault==BAD_CONTROL)dst[1]^=0x08;
+	if(addr==0x5a&&size==3&&fault==BAD_RESULT)dst[0]^=0x10;
+	return size;
+}
+static int i2c_smbus_write_i2c_block_data(struct i2c_client *c,u8 addr,u8 size,const u8 *data)
+{
+	bool err=should_fail();
+	assert(c==&client&&pmu.io_lock.held&&(runtime>0||replay()));
+	if(err&&!lost)return -EIO;
+	if(in_irq||replay()) {
+		assert(pmu.irq_lock.held);
+		assert((addr==0xd0&&size==16)||(addr==0x0d&&size==1));
+		if(addr==0xd0){
+			assert(!(data[5]&0x10));
+			for(unsigned int i=0;i<size;i++)reg[addr+i]&=~data[i];
+		}
+		return err?-EIO:0;
+	}
+	assert(pmu.meter_lock.held&&awake);
+	writes++;
+	if(addr==0xd5){
+		assert(size==1&&data[0]==0x10&&pmu.mask_lock.held);
+		assert(reg[0xf5]&0x10);
+		if(fault!=STICKY)reg[addr]&=~0x10;
+	}else if(addr==0x5a){
+		assert(size==1&&((data[0]^reg[addr])&15)==0);
+		assert(channel<0);
+		reg[addr]=data[0];
+	}else{
+		assert(addr==0x56&&size==2);
+		if(!memcmp(data,idle,2)){
+			if(fault==BROKEN_ROLLBACK)return -EIO;
+			assert(fault!=NEW_OWNER||channel<0);
+			channel=-1;
+		}else{
+			assert(channel<0&&dropped<3);
+			channel=reg[0x5a]>>4;
+			assert(channel==8||channel==1||channel==5);
+			sequence[dropped++]=channel;periods=0;
+			assert(data[0]==(0x80|(channel==8))&&data[1]==(channel==8?0U:1U<<channel));
+		}
+		memcpy(reg+addr,data,size);
+	}
+	return err?-EIO:0;
+}
+static void handle_nested_irq(unsigned int n)
+{
+	assert((in_irq||replay())&&!pmu.mask_lock.held&&!pmu.io_lock.held);
+	if(n==135){assert(mt6360_pmu_reg_read(&pmu,0x11)==0x3f);wdt++;}
+	else {assert(n==104||n==148||n==160);events++;}
+}
+static void update_adc(unsigned int elapsed)
+{
+	assert(channel>=0&&pmu.meter_lock.held&&!pmu.mask_lock.held&&!pmu.io_lock.held);
+	if(fault!=FROZEN)now+=(u64)(fault==LATE?300:elapsed)*NSEC_PER_MSEC;
+	periods++;
+	if(periods==1) {
+		if(fault==CHANGE_LIMIT)reg[0x13]^=0x40;
+		if(fault==CHANGE_LINK)reg[0xe7]^=0x10;
+		if(fault==NEW_OWNER)reg[0x57]|=0x80;
+		if(fault==NEW_SELECT)reg[0x5a]^=0x10;
+		if(fault==SLOW)now+=1300*NSEC_PER_MSEC;
+		if(fault==UNMASK)reg[0xf5]&=~0x10;
+		if(fault==CLAIM)irqdom.owner=1;
+	}
+	if(fault!=DROP_DONE&&(fault!=EARLY_ONLY||periods==1)){
+		u16 x=periods==1?0x00ad:generated[channel];
+		reg[0xd5]|=0x10;
+		reg[0x5a]=(reg[0x5a]&0xf0)|(fault==BAD_CHANNEL?(channel^1):channel);
+		reg[0x5b]=x>>8;reg[0x5c]=(u8)x;
+	}
+	if(periods==1&&(fault==ATTACH_RACE||fault==DETECT_RACE||fault==PARALLEL_WDT)){
+		if(fault==ATTACH_RACE)reg[0xd6]|=1;
+		if(fault==DETECT_RACE)reg[0xd7]|=0x10;
+		if(fault==PARALLEL_WDT)reg[0xd4]|=8;
+		in_irq=true;
+		assert(mt6360_pmu_irq_handler(206,&pmu)==IRQ_HANDLED);
+		in_irq=false;
+		assert(reg[0xd5]&0x10);
+	}
+	if(fault==OUTSTANDING){
+		char text[512];
+		assert(usb_meter_show(&pdev.dev,NULL,text)==-EBUSY);
+		assert(mt6360_pmu_i2c_suspend(&client.dev)==-EBUSY);
+	}
+}
+static void msleep(unsigned int delay){assert(delay==76);update_adc(delay);}
+static void usleep_range(unsigned int a,unsigned int b){assert(a==4000&&b==5000);update_adc(5);}
+static void setup(int error)
+{
+	fault=error;created=0;
+	memset(&pmu,0,sizeof(pmu));
+	client=(struct i2c_client){.dev={&sub,NULL,&pmu},.addr=0x34,.adapter=&adapter};
+	adapter.nr=5;node.parent=&bus;sub.parent=&bus;adc.parent=&node;chg.parent=&node;
+	pdev.dev=(struct device){&chg,&client.dev,NULL};
+	irqdom.owner=0;
+	pmu.client=&client;pmu.chg=&pdev;pmu.domain=&irqdom;pmu.irq=206;
+	pmu.gpio=4;pmu.wake_wired=true;
+	irq4=(struct irq_data){.hwirq=4};
+	wake_capable=true;wake_armed=fail_wake=false;gpio4=1;hard_wakes=0;
+	memset(pmu.masks,0xff,16);
+	pmu.masks[0]&=~0x10;
+	pmu.masks[4]&=~8;pmu.masks[6]&=~1;pmu.masks[7]&=~0x10;
+	memset(reg,0,sizeof(reg));memcpy(reg+0xf0,pmu.masks,16);
+	reg[0]=0x53;reg[0x11]=0x3f;reg[0x13]=0x20;reg[0xe7]=0x10;
+	reg[0xd5]=0xa5;reg[0x56]=0x80;reg[0x5a]=0xf7;
+	wdt=events=ops=writes=periods=dropped=fail_at=0;
+	lost=false;channel=-1;
+	generated[1]=800; generated[5]=170; generated[8]=105;
+	now=12345000000ULL;
+}
+static int read_meter(void)
+{
+	int n;
+	assert(!refs&&!awake&&!runtime&&!in_irq);
+	memcpy(idle,reg+0x56,3);pref=reg[0x5a]&0xf0;
+	memset(line,0,sizeof(line));n=usb_meter_show(&pdev.dev,NULL,line);
+	assert(!refs&&!runtime&&!awake&&!pmu.io_lock.held&&!pmu.mask_lock.held&&!pmu.meter_lock.held);
+	if(n<0)return n;
+	assert((size_t)n==strlen(line)&&n>=1&&line[n-1]=='\n');
+	if(strstr(line,"stage=ok "))return 0;
+	assert(!strstr(line,"die_c=")&&!strstr(line,"vbus_uv=")&&!strstr(line,"ibus_ua="));
+	assert(!strstr(line,"raw_")&&strstr(line,"error=-"));
+	return 1;
+}
+static void restored(void)
+{
+	assert(!memcmp(idle,reg+0x56,3)&&(reg[0x5a]&0xf0)==pref);
+	assert(reg[0xd5]==0xa5&&channel<0&&!pmu.meter_blocked);
+}
+static void check_board(void)
+{
+	for(int i=NORMAL;i<=NO_ATTR;i++){
+		setup(i);mt6360_meter_register(&pmu,&node,0x53);
+		assert(!refs&&!ops);
+		assert(created==(i==NORMAL)&&pmu.meter_attr==(i==NORMAL));
+	}
+	setup(NORMAL);
+	for(int rev=0;rev<256;rev++)if(rev!=0x53)assert(!mt6360_meter_board(&pmu,&node,rev));
+	client.addr=0x4e;assert(!mt6360_meter_board(&pmu,&node,0x53));
+	client.addr=0x34;adapter.nr=4;assert(!mt6360_meter_board(&pmu,&node,0x53));
+	adapter.nr=5;sub.parent=NULL;assert(!mt6360_meter_board(&pmu,&node,0x53));
+	assert(!ops&&!refs);
+}
+static void check_preflight(void)
+{
+	setup(NO_CAP);assert(read_meter()==-EPERM&&!ops);
+	setup(BAD_PM);assert(read_meter()==1&&!ops);
+	setup(NORMAL);reg[0xe7]=0;
+	assert(!mt6360_pmu_i2c_suspend(&client.dev));
+	unsigned int at_suspend=ops;
+	assert(at_suspend>0&&read_meter()==1&&ops==at_suspend&&!writes);
+	assert(!mt6360_pmu_i2c_resume(&client.dev));
+	assert(!read_meter());restored();
+	setup(NORMAL);reg[0]=0x54;assert(read_meter()==1&&!writes);
+	setup(NORMAL);reg[0x56]|=4;assert(read_meter()==1&&!writes);
+	setup(NORMAL);reg[0x57]|=1;assert(read_meter()==1&&!writes);
+	setup(NORMAL);reg[0x58]|=1;assert(read_meter()==1&&!writes);
+	setup(NORMAL);pmu.masks[5]&=~0x10;assert(read_meter()==1&&!writes);
+	setup(NORMAL);reg[0xf5]&=~0x10;assert(read_meter()==1&&!writes);
+	setup(NORMAL);reg[0xd5]|=0x10;assert(read_meter()==1&&!writes);
+	setup(NORMAL);irqdom.owner=1;assert(read_meter()==1&&!writes);
+}
+static void check_wake(void)
+{
+	static const struct { u8 reg, bit; } refuse[] = {
+		{0xe7,0x10},{0x22,0x80},{0xe0,0x10},{0xe1,0x80},{0xe3,0x08},
+		{0x4a,0xc0},{0x0c,1},{0xf0,0x10},{0xf4,8},{0xf6,1},{0xf7,0x10},
+	};
+	unsigned int i, checks;
+
+	setup(NORMAL);reg[0xe7]=0;
+	assert(!mt6360_pmu_suspend_ready(&pmu)&&!ops);
+	wake_capable=false;
+	assert(mt6360_pmu_i2c_suspend(&client.dev)==-ENODEV&&!ops);
+	wake_capable=true;irq4.disabled=true;
+	assert(mt6360_pmu_i2c_suspend(&client.dev)==-EIO&&!ops);
+	irq4.disabled=false;gpio4=0;
+	assert(mt6360_pmu_i2c_suspend(&client.dev)==-EBUSY&&!ops);
+	gpio4=1;fail_wake=true;
+	assert(mt6360_pmu_i2c_suspend(&client.dev)==-EIO&&!ops);
+	assert(!pmu.meter_suspended&&!pmu.sleeping&&!wake_armed);
+	fail_wake=false;
+	assert(!mt6360_pmu_i2c_suspend(&client.dev));
+	checks=ops;
+	assert(wake_armed&&pmu.meter_suspended&&pmu.sleeping&&checks&&!writes);
+	reg[0xd7]|=0x10;reg[0xd4]|=8;
+	assert(mt6360_pmu_irq_entry(206,&pmu)==IRQ_WAKE_THREAD);
+	assert(mt6360_pmu_irq_handler(206,&pmu)==IRQ_HANDLED);
+	assert(hard_wakes&&pmu.deferred&&ops==checks&&!events&&!wdt);
+	assert(!mt6360_pmu_i2c_resume(&client.dev));
+	assert(!wake_armed&&!pmu.meter_suspended&&!pmu.deferred&&!pmu.sleeping);
+	assert(events==1&&wdt==1&&!reg[0xd7]&&!reg[0xd4]&&reg[0xd5]==0xa5);
+	assert(mt6360_pmu_sleep_state(&pmu,line)>0);
+	assert(strstr(line,"irq=206 hwirq=4 wake=1 armed=0 sleeping=0 "));
+	assert(strstr(line,"entries=1 resumes=1 edges=1 early=1 last_error=0"));
+	/* The line can still be low after noirq even without a second edge. */
+	assert(!mt6360_pmu_i2c_suspend(&client.dev));
+	gpio4=0;reg[0xd0]|=0x10;
+	assert(!mt6360_pmu_i2c_resume(&client.dev));
+	assert(events==2&&!reg[0xd0]&&!wake_armed);
+	for(i=0;i<ARRAY_SIZE(refuse);i++) {
+		setup(NORMAL);reg[0xe7]=0;
+		reg[refuse[i].reg]|=refuse[i].bit;
+		assert(mt6360_pmu_i2c_suspend(&client.dev)<0);
+		assert(!pmu.sleeping&&!pmu.meter_suspended&&!wake_armed&&!writes);
+	}
+	for(i=1;i<=checks;i++) {
+		setup(NORMAL);reg[0xe7]=0;fail_at=i;
+		assert(mt6360_pmu_i2c_suspend(&client.dev)==-EIO);
+		assert(!pmu.sleeping&&!pmu.meter_suspended&&!wake_armed&&!writes);
+		assert(!mt6360_pmu_i2c_suspend(&client.dev));
+		assert(!mt6360_pmu_i2c_resume(&client.dev));
+	}
+	puts("MT6360 PMU wake, deferred GPIO, protection checks and rollback passed.");
+}
+static void check_samples(void)
+{
+	unsigned int raw, aicr, normal_ops, n, writes_before, operations_before;
+	static const int errors[]={DROP_DONE, EARLY_ONLY, FROZEN, LATE, SLOW, BAD_RESULT,
+		BAD_CHANNEL, UNMASK, CLAIM, STICKY, NEW_OWNER, NEW_SELECT, BAD_CONTROL,
+		CHANGE_LIMIT, CHANGE_LINK, ATTACH_RACE, DETECT_RACE};
+	for(raw=0;raw<=65535;raw++){
+		assert(mt6360_meter_temp(raw)==((int)raw*105-8000)/100);
+		for(aicr=0;aicr<=255;aicr++)assert(mt6360_meter_ibus(raw,aicr)==(int)raw*(aicr<24?1900:2500));
+	}
+	for(aicr=0;aicr<256;aicr++){
+		setup(NORMAL);reg[0x13]=(u8)aicr;
+		reg[0x5a]=((aicr%16)<<4)|0x0f;reg[0x56]=(aicr%2)?0x80:0;
+		assert(!read_meter());restored();
+		assert(dropped==3&&sequence[0]==8&&sequence[1]==1&&sequence[2]==5);
+		assert(strstr(line,"stage=ok error=0 blocked=0 die_c=30 vbus_uv=5000000 "));
+		assert(strstr(line,(aicr<24?"ibus_ua=323000 ":"ibus_ua=425000 ")));
+		assert(strstr(line,"raw_die=105 raw_vbus=800 raw_ibus=170 elapsed_ms=243 online=1"));
+	}
+	normal_ops=ops;
+	for(n=0;n<ARRAY_SIZE(errors);n++){
+		setup(errors[n]);assert(read_meter()==1);
+		if(fault==DETECT_RACE||fault==ATTACH_RACE)assert(events==1);
+		if(fault==DROP_DONE||fault==EARLY_ONLY){
+			int error;
+			assert(sscanf(line,"stage=conversion error=%d",&error)==1&&error==-ETIMEDOUT);
+		}
+		if(fault==UNMASK||fault==CLAIM||fault==STICKY||fault==NEW_OWNER||fault==NEW_SELECT)
+			assert(pmu.meter_blocked&&strstr(line,"blocked=1"));
+		else restored();
+	}
+	setup(NORMAL);reg[0xe7]=0;generated[1]=generated[5]=0;assert(!read_meter());restored();
+	assert(strstr(line,"vbus_uv=0 ibus_ua=0 ")&&strstr(line,"online=0"));
+	setup(NORMAL);generated[8]=191;assert(read_meter()==1&&strstr(line,"stage=die-range"));restored();
+	setup(NORMAL);generated[8]=0;assert(read_meter()==1);restored();
+	setup(NORMAL);generated[1]=0;assert(read_meter()==1);restored();
+	setup(NORMAL);generated[5]=65535;assert(read_meter()==1);restored();
+	setup(PARALLEL_WDT);assert(!read_meter()&&wdt==3);restored();
+	setup(OUTSTANDING);assert(!read_meter());restored();
+	for(n=1;n<=normal_ops;n++){
+		for(int t=0;t<3;t++){
+			setup(t==2?SHORT_READ:NORMAL);
+			fail_at=n;lost=t==1;
+			assert(read_meter()==1);
+			restored();
+		}
+	}
+	setup(BROKEN_ROLLBACK);assert(read_meter()==1&&pmu.meter_blocked);
+	assert(strstr(line,"stage=restore error=-5 blocked=1"));
+	writes_before=writes;operations_before=ops;
+	assert(read_meter()==1&&strstr(line,"stage=blocked"));
+	assert(writes_before==writes&&operations_before==ops);
+	printf("MT6360: DT, masks, 3 channels, 256 AICRs, 65536 raw codes, %u fault sites, stale events, suspend, unplug, WDT and cleanup passed.\n",normal_ops);
+}
+int main(void){check_board();check_preflight();check_wake();check_samples();return 0;}

@@ -119,6 +119,18 @@ config SCSI_UFS_MEDIATEK
 	  Support the MT6877 boot UFS host described by the
 	  mediatek,mt8183-ufshci binding. The LK boot tag selects the host.
 
+config BL8000_NVDATA_RO
+	bool "BL8000 private read-only calibration access"
+	depends on MACH_MT6877 && ARM64_4K_PAGES && SCSI_UFS_MEDIATEK=y
+	depends on SCSI_UFSHCD=y && EXT4_FS=y && BL8000_MD1 && PM && CRC32=y
+	depends on BLK_DEV_SD=n && CHR_DEV_SG=n && BLK_DEV_BSG=n && BLK_DEV_BSGLIB=n
+	depends on !DEVTMPFS
+	help
+	  Restrict an explicit calibration request to the internal user LUN,
+	  a consistent pair of partition tables and selected files of nvdata.
+	  No partition scan or calibration read at boot. No raw access,
+	  filesystem repair, journal replay or userspace block export.
+
 config SCSI_UFS_CRYPTO
 	bool "UFS Crypto Engine Support"
 	depends on SCSI_UFSHCD && BLK_INLINE_ENCRYPTION

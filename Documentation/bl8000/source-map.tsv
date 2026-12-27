@@ -1,7 +1,8 @@
 Файл в ветке	Раздел в Documentation/bl8000	Опорные смещения от начала заводского Image и ближайшие имена
 drivers/base/dd.c	boot-log.rst	0x008064fc really_probe+0x57c
 drivers/base/platform.c	boot-log.rst	0x008090a8 platform_device_register+0x44
-drivers/clk/mediatek/clk-mt6877-gate.c	clocks.rst	0x0003e90c clk_mt6877_i2c_probe · 0x0003f158 clk_mt6877_scp_par_probe
+drivers/clk/clk.c	clocks.rst	условие сборки справочной таблицы debugfs в Android Common · 0x00633c48 clk_register
+drivers/clk/mediatek/clk-mt6877-gate.c	clocks.rst	0x0003e90c clk_mt6877_i2c_probe · 0x0003f158 clk_mt6877_scp_par_probe · 0x00641cb8 clk_mt6877_ifrao_probe
 drivers/clk/mediatek/clk-mt6877-pll.c	clocks.rst	0x00641bd4 clk_mt6877_apmixed_probe · 0x0063f708 mtk_pll_recalc_rate · 0x0063f8e4 mtk_pll_set_rate
 drivers/clk/mediatek/clk-mt6877-scpsys.c	clocks.rst	0x0064a5f0 clk_mt6877_scpsys_probe
 drivers/clk/mediatek/clk-mt6877.c	clocks.rst	0x00641b34 clk_mt6877_probe · 0x00641d58 clk_mt6877_top_probe · 0x00641cb8 clk_mt6877_ifrao_probe
@@ -15,9 +16,90 @@ drivers/dma/mediatek/mtk-uart-apdma.c	uart.rst	0x00040de8 mtk_uart_apdma_probe
 drivers/extcon/extcon-mtk-usb.c	usb-routing.rst	0x00b27354 mtk_usb_extcon_probe · 0x00b2722c mtk_usb_extcon_update_role · 0x00b27dd8 mtk_usb_extcon_psy_notifier · 0x00b27f84 mtk_extcon_tcpc_notifier
 drivers/firmware/psci.c	mrdump.rst	0x009cd8c4 mrdump_common_die+0x1b0
 drivers/gpu/drm/bl8000-kms.c	kms.rst	новая реализация KMS над выводом LK · параметры режимов Image +0x47950 и +0x4e598
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_cache_policy_backend.c	gpu-jm.rst	0x007d781c kbase_cache_set_coherency_mode · Volla 14 e542ccf32659 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_clk_rate_trace_mgr.c	gpu-jm.rst	0x007dd758 kbase_clk_rate_trace_manager_init, 0x007dd774 kbase_clk_rate_trace_manager_term · Volla 14 6ad0f58b47cb · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_gpuprops_backend.c	gpu-jm.rst	0x007d7844 kbase_backend_gpuprops_get, 0x007d7c8c kbase_backend_gpuprops_get_curr_config · Volla 14 11088db568c0 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_instr_backend.c	gpu-jm.rst	0x007ddb5c kbase_instr_hwcnt_enable_internal, 0x007ddd18 kbase_instr_hwcnt_disable_internal · Volla 14 7bac4fa30094 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_irq_linux.c	gpu-jm.rst	0x007d7e48 kbase_install_interrupts, 0x007d7f90 kbase_release_interrupts · Volla 14 a29f7ef2bd93 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_jm_as.c	gpu-jm.rst	0x007de380 kbase_backend_use_ctx_sched, 0x007de3d4 kbase_backend_release_ctx_irq · Volla 14 888aa59421a7 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_jm_hw.c	gpu-jm.rst	0x007de794 kbase_job_hw_submit, 0x007deda4 kbase_job_done · Volla 14 8bf5a349421d · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_jm_rb.c	gpu-jm.rst	0x007e07f0 kbase_gpu_inspect, 0x007e0830 kbase_backend_inspect_tail · Volla 14 33eb4a7ccfb6 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_js_backend.c	gpu-jm.rst	0x007d82ac kbase_backend_ctx_count_changed, 0x007d83b0 kbase_backend_timer_init · Volla 14 91e1b3c323ed · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_l2_mmu_config.c	gpu-jm.rst	0x007dd5e4 kbase_set_mmu_quirks · Volla 14 713154688de1 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_pm_always_on.c	gpu-jm.rst	Volla 14 077c234d8802 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_pm_backend.c	gpu-jm.rst	0x007d86e8 kbase_pm_runtime_init, 0x007d8798 kbase_pm_runtime_term · Volla 14 cc791df5801d · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_pm_ca.c	gpu-jm.rst	0x007dcd00 kbase_pm_ca_init, 0x007dcd08 kbase_pm_ca_term · Volla 14 efc620f136cc · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_pm_coarse_demand.c	gpu-jm.rst	Volla 14 f40b753850df · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_pm_driver.c	gpu-jm.rst	0x007d92c4 kbase_pm_is_l2_desired, 0x007d9304 kbase_pm_protected_override_enable · Volla 14 e05fb80d25c2 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_pm_metrics.c	gpu-jm.rst	0x007dc720 kbasep_pm_metrics_init, 0x007dc80c kbase_pm_metrics_start · Volla 14 c8e72779fbea · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_pm_policy.c	gpu-jm.rst	0x007dcd64 kbase_pm_policy_init, 0x007dce50 kbase_pm_policy_term · Volla 14 3e3f9b18f154 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_time.c	gpu-jm.rst	0x007dd3d0 kbase_backend_get_gpu_time_norequest, 0x007dd4a0 kbase_backend_get_cycle_cnt · Volla 14 a0828ab0803f · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/bl-jm.c	gpu-jm.rst	0x007bc15c..0x007bc294 IRQ · привязка JM к сеансу Linux · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/context/backend/mali_kbase_context_jm.c	gpu-jm.rst	0x007d5da4 kbase_context_debugfs_init, 0x007d5da4 kbase_context_debugfs_init · Volla 14 8ce81e78a9e6 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/context/mali_kbase_context.c	gpu-jm.rst	0x007d5418 kbase_context_common_init, 0x007d57f0 kbase_context_add_to_dev_list · Volla 14 1175d80a2d64 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/device/backend/mali_kbase_device_hw_jm.c	gpu-jm.rst	0x007d7720 kbase_gpu_interrupt · Volla 14 c4e6eb8a680c · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/device/backend/mali_kbase_device_jm.c	gpu-jm.rst	0x007d730c kbase_device_term, 0x007d73b0 kbase_device_init · Volla 14 be87fdfe9809 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/device/mali_kbase_device.c	gpu-jm.rst	0x007d62d4 kbase_device_alloc, 0x007d62f8 kbase_device_pcm_dev_init · Volla 14 81d7eb5d9a05 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/device/mali_kbase_device_hw.c	gpu-jm.rst	0x007d6d24 kbase_reg_write, 0x007d6d38 kbase_reg_read · Volla 14 468579f9f1a1 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/gpu/backend/mali_kbase_gpu_fault_jm.c	gpu-jm.rst	0x007ec9f8 kbase_gpu_exception_name · Volla 14 37015ccacd7c · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/gpu/mali_kbase_gpu.c	gpu-jm.rst	0x007ec9e4 kbase_gpu_access_type_name · Volla 14 8a84ef54100a · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_cache_policy.c	gpu-jm.rst	0x007a5378 kbase_cache_enabled, 0x007a5394 kbase_sync_single_for_device · Volla 14 af51ed8c2dec · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_ccswe.c	gpu-jm.rst	0x007a54bc kbase_ccswe_init, 0x007a54c8 kbase_ccswe_cycle_at · Volla 14 6a1e7e4c5ff5 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_config.c	gpu-jm.rst	0x007adda4 kbasep_platform_device_init, 0x007addac kbasep_platform_device_term · Volla 14 37dbca129f86 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_core_linux.c	gpu-jm.rst	0x007bc0cc mali_kbase_supports_cap, 0x007bc368 kbase_find_device · Volla 14 c85693ab5d3a · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_ctx_sched.c	gpu-jm.rst	0x007ac298 kbase_ctx_sched_init, 0x007ac304 kbase_ctx_sched_term · Volla 14 185f50d7f135 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_debug.c	gpu-jm.rst	0x007b7c8c kbase_debug_assert_register_hook, 0x007b7ca0 kbasep_debug_assert_call_hook · Volla 14 6d3b1093b442 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_disjoint_events.c	gpu-jm.rst	0x007c4390 kbase_disjoint_init, 0x007c439c kbase_disjoint_event · Volla 14 7d6e475585ae · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_dummy_job_wa.c	gpu-jm.rst	0x007ca0f4 kbase_dummy_job_wa_load · 0x01b1a200 __start_builtin_fw · Volla 14 1e91ba0b2681 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_event.c	gpu-jm.rst	0x007ca548 kbase_event_dequeue, 0x007ca6b0 kbase_event_process · Volla 14 910c51170ae8 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_fence.c	gpu-jm.rst	0x007d5208 kbase_fence_free_callbacks · Volla 14 01557cd3ba47 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_fence_ops.c	gpu-jm.rst	Volla 14 14ddf0308317 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_gpuprops.c	gpu-jm.rst	0x007acdf8 kbase_gpuprops_get_curr_config_props, 0x007acf1c kbase_gpuprops_req_curr_config_update · Volla 14 c19b5cd91431 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_hw.c	gpu-jm.rst	0x007b7628 kbase_hw_set_features_mask, 0x007b77f0 kbase_hw_set_issues_mask · Volla 14 7ad583cdba37 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_hwcnt.c	gpu-jm.rst	0x007afad0 kbase_hwcnt_context_init, 0x007afb8c kbase_hwcnt_context_term · Volla 14 ea4893ddcf58 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_hwcnt_backend_jm.c	gpu-jm.rst	0x007c9024 kbase_hwcnt_backend_jm_create, 0x007c9190 kbasep_hwcnt_backend_jm_metadata · Volla 14 64001b157abb · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_hwcnt_gpu.c	gpu-jm.rst	0x007b0e60 kbase_hwcnt_jm_metadata_create, 0x007b0f48 kbasep_hwcnt_backend_gpu_metadata_create · Volla 14 2975269b6ee4 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_hwcnt_legacy.c	gpu-jm.rst	0x007b26b8 kbase_hwcnt_legacy_client_create, 0x007b2814 kbase_hwcnt_legacy_client_destroy · Volla 14 0687253c0c74 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_hwcnt_types.c	gpu-jm.rst	0x007b29cc kbase_hwcnt_metadata_create, 0x007b2c78 kbase_hwcnt_metadata_destroy · Volla 14 492f57249291 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_hwcnt_virtualizer.c	gpu-jm.rst	0x007b3f54 kbase_hwcnt_virtualizer_metadata, 0x007b3f60 kbase_hwcnt_virtualizer_client_set_counters · Volla 14 52ecb7bed03f · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_jd.c	gpu-jm.rst	0x007cad1c kbase_jd_dep_clear_locked, 0x007cbb6c kbase_jd_free_external_resources · Volla 14 2b871bd04970 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_jm.c	gpu-jm.rst	0x007c8c7c kbase_jm_kick, 0x007c8e04 kbase_jm_try_kick · Volla 14 69950508b121 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_js.c	gpu-jm.rst	0x007cd710 kbasep_js_devdata_init, 0x007cdb98 kbasep_js_devdata_halt · Volla 14 2e296fae2487 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_js_ctx_attr.c	gpu-jm.rst	0x007d41fc kbasep_js_ctx_attr_runpool_retain_ctx, 0x007d4244 kbasep_js_ctx_attr_runpool_release_ctx · Volla 14 777564858b27 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_kinstr_jm.c	gpu-jm.rst	0x007d4444 kbase_kinstr_jm_get_fd, 0x007d4974 kbase_kinstr_jm_init · Volla 14 1b23b4179267 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_mem.c	gpu-jm.rst	0x007a565c kbase_find_region_enclosing_address, 0x007a56a4 kbase_region_tracker_find_region_enclosing_address · Volla 14 b29281be7838 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_mem_linux.c	gpu-jm.rst	0x007b7d10 kbase_phy_alloc_mapping_term, 0x007b7e08 kbase_phy_alloc_mapping_get · Volla 14 1754abaea8ae · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_mem_pool.c	gpu-jm.rst	0x007c497c kbase_mem_alloc_page, 0x007c4bc4 kbase_mem_pool_grow · Volla 14 629a151709f3 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_mem_pool_group.c	gpu-jm.rst	0x007abe18 kbase_mem_pool_group_config_set_max_size, 0x007abea0 kbase_mem_pool_group_init · Volla 14 8d7bb4d68854 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_native_mgm.c	gpu-jm.rst	0x007ac1d8 kbase_native_mgm_alloc, 0x007ac234 kbase_native_mgm_free · Volla 14 ba72d17abcf4 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_pm.c	gpu-jm.rst	0x007ad920 kbase_pm_powerup, 0x007ad934 kbase_pm_halt · Volla 14 de100ddd8767 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_smc.c	gpu-jm.rst	0x007c4920 kbase_invoke_smc_fid, 0x007c4940 kbase_invoke_smc · Volla 14 abbe8d56d082 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_softjobs.c	gpu-jm.rst	0x007b4d64 kbasep_remove_waiting_soft_job, 0x007b4dd8 kbase_soft_event_wait_callback · Volla 14 1201621991c6 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_strings.c	gpu-jm.rst	Volla 14 84784be6f244 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_sync_common.c	gpu-jm.rst	0x007c8c40 kbase_sync_fence_wait_worker, 0x007c8c54 kbase_sync_status_string · Volla 14 5ee7fc3ce72b · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_sync_file.c	gpu-jm.rst	0x007c8420 kbase_sync_fence_stream_create, 0x007c8464 kbase_sync_fence_out_create · Volla 14 25670c4500c5 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_trace_gpu_mem.c	gpu-jm.rst	0x007c7fac kbase_remove_dma_buf_usage, 0x007c81c0 kbase_add_dma_buf_usage · Volla 14 3088c41eb464 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_kbase_vinstr.c	gpu-jm.rst	0x007addd0 kbase_vinstr_init, 0x007adec8 kbasep_vinstr_dump_timer · Volla 14 79b156c9b4e1 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mali_power_gpu_frequency_trace.c	gpu-jm.rst	Volla 14 1db3abe2f9f6 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mmu/backend/mali_kbase_mmu_jm.c	gpu-jm.rst	0x007e7004 kbase_mmu_get_as_setup, 0x007e702c kbase_gpu_report_bus_fault_and_kill · Volla 14 65bd2d4a3205 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mmu/mali_kbase_mmu.c	gpu-jm.rst	0x007e2eec kbase_mmu_page_fault_worker, 0x007e3b18 kbase_mmu_insert_pages_no_flush · Volla 14 134ff4af02d2 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mmu/mali_kbase_mmu_hw_direct.c	gpu-jm.rst	0x007e6810 kbase_mmu_hw_configure, 0x007e6968 kbase_mmu_hw_do_operation · Volla 14 b52440449064 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/mmu/mali_kbase_mmu_mode_aarch64.c	gpu-jm.rst	0x007e6db8 kbase_mmu_mode_get_aarch64 · Volla 14 aeacc67c78c7 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/thirdparty/mali_kbase_mmap.c	gpu-jm.rst	0x007ecb98 kbase_context_get_unmapped_area, 0x007ece88 kbase_unmapped_area_topdown · Volla 14 de1199a76b19 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/tl/backend/mali_kbase_timeline_jm.c	gpu-jm.rst	0x007ec814 kbase_create_timeline_objects · Volla 14 9ba89f59f03b · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/tl/mali_kbase_timeline.c	gpu-jm.rst	0x007e7a20 kbase_timeline_init, 0x007e7b64 kbasep_timeline_autoflush_timer_callback · Volla 14 3406783c0cdc · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/tl/mali_kbase_timeline_io.c	gpu-jm.rst	0x007e80d8 kbasep_timeline_io_read, 0x007e8638 kbasep_timeline_io_poll · Volla 14 23e42adc1264 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/tl/mali_kbase_tlstream.c	gpu-jm.rst	0x007e8830 kbase_tlstream_reset, 0x007e8878 kbase_tlstream_init · Volla 14 47059deb4da2 · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/jm/tl/mali_kbase_tracepoints.c	gpu-jm.rst	Volla 14 48041dbe4fab · gpu/jm-symbols.tsv
+drivers/gpu/mediatek/bl8000/owner.c	gpu.rst	0x007c38e8 проверка gpufreq · явное управление сеансом BL8000
+drivers/gpu/mediatek/bl8000/policy.c	gpu.rst	0x00792420 выбор таблицы · 0x0079bb10 GED · 0x00791188 ограничения
+drivers/gpu/mediatek/bl8000/supply.c	gpu.rst	0x00791e18 привязки · 0x0078f020 питание · 0x0078e8c8 переключение PLL
 drivers/i2c/busses/i2c-mt6877.c	i2c.rst	0x00cd7610 mt_i2c_probe · 0x01bfc698 mt_i2c_init
+drivers/i2c/i2c-core-of.c	power-rails.rst	0x00ccf000 of_i2c_register_devices · 0x00ccee88 of_i2c_get_board_info · 0x00869048 mt6360_pmu_i2c_probe
 drivers/iio/adc/mt6359p-auxadc.c	pmic-sensors.rst	0x00e337f0 mt635x_auxadc_probe · 0x00859200 pmic_auxadc_suspend · 0x008592d8 pmic_auxadc_resume
+drivers/iio/adc/mt6577_auxadc.c	modem-auxadc.rst	0x000d4e20 mt6577_auxadc_probe · 0x000d5378 mt6577_auxadc_read_raw · 0x000d5474 mt6577_auxadc_read
 drivers/input/keyboard/mt6877-kpd.c	keypad.rst	0x00c87cf4 kpd_pdrv_probe · 0x00c88314 kpd_irq_handler · 0x00c88370 kpd_keymap_handler
+drivers/input/touchscreen/bl8000-ili-legacy.c	ilitek.rst	0x00c8d2e0 ili_tp_avd_pwr · 0x00c8d39c ili_input_register · 0x00c8b300 ili_report_handler · 0.4.2 (172e51f40)
 drivers/input/touchscreen/bl8000-ili.c	ilitek.rst	0x00c8c74c ilitek_spi_probe · 0x00c8cb88 ili_spi_wrapper · 0x00c8d39c ili_input_register · 0x00c8b300 ili_report_handler · 0x00caa6e4 ili_fw_upgrade
 drivers/input/touchscreen/bl8000-spi1.c	ilitek.rst	0x007f38f0 mtk_spi_probe · 0x007f4450 mtk_spi_transfer_one · 0x007f4afc mtk_spi_interrupt
 drivers/irqchip/irq-gic-v3.c	cpu.rst	0x01ba350c gic_dist_init+0xa0 · 0x0003b144 gic_set_affinity+0x1b0
@@ -29,22 +111,122 @@ drivers/mfd/mt6359p-core.c	pmic.rst	0x00b84ffc mt6358_probe · 0x00b85268 mt6358
 drivers/mfd/mt6359p-init.c	pmic.rst	0x0084b594 pmic_mt_probe · 0x01be0998 pmic_mt_init
 drivers/mfd/mt6359p-lbat.c	pmic-sensors.rst	0x0084d634 lbat_service_init · 0x008675e8 pmic_throttling_dlpt_init+0x138
 drivers/mfd/mt6359p-protect.c	pmic.rst	0x00b85acc mt635x_ot_debug_probe · 0x00b85be4 ot_int_handler · 0x00b86e30 mt6358_misc_probe · 0x00b873c8 mtk_rtc_enable_k_eosc_revised
+drivers/misc/mediatek/ccci_util/bl8000-lk.c	md1.rst	0x008bc26c find_ccci_tag_inf · 0x01be6e6c ccci_util_fo_init · 0x008bd6d8 ccci_get_md_check_hdr_inf
+drivers/misc/mediatek/ccci_util/ccci_util_md_rat.c	md1.rst	0x008c30e4 get_md_bin_capability · 0x01a3edc0 md_img_capability_map · 0x01a3edfc md_rat_map
+drivers/misc/mediatek/ccmni/ccmni.c	md-ccmni.rst	0x008c3a38 ccmni_init · 0x008c4888 ccmni_rx_callback · 0x008c5a08 ccmni_start_xmit · 0x0090d370 ccmni_send_pkt
+drivers/misc/mediatek/connectivity/connfem/connfem.c	wifi-fem.rst	connfem.ko .text+0x1434 · антенны, описание LAA и точный выбор FEM
+drivers/misc/mediatek/connectivity/conninfra/conninfra.c	wifi-infra.rst	conninfra.ko · регистрация и порядок сброса CONNSYS
+drivers/misc/mediatek/connectivity/conninfra/mt6877-emi-fw.c	wifi-infra.rst	wlan_drv_gen4m.ko · проверенные окна WMMCU, N9 и команд SW_WFDMA
+drivers/misc/mediatek/connectivity/conninfra/mt6877-pmic.c	wifi-infra.rst	conninfra.ko +0x11608 · VCN18/13, VCN33 Wi-Fi, VFE28 и снятие питания
+drivers/misc/mediatek/connectivity/conninfra/mt6877-pos.c	wifi-infra.rst	conninfra.ko +0x13094, +0x137c4 · питание, аналоговая часть и опорная частота
+drivers/misc/mediatek/connectivity/wmt/wifi_pwr_on.c	wifi-wmt.rst	wmt_chrdev_wifi.ko +0x41fc, +0x3e6c, +0x433c · управление AXI и возврат после сна
+drivers/misc/mediatek/eccci/ccci_auxadc.c	md1.rst	0x008d1cf8 get_auxadc_probe · 0x008d1ce0 ccci_get_adc_num
+drivers/misc/mediatek/eccci/ccci_bm.c	md1.rst	0x008c7608 ccci_alloc_skb · 0x008c79f8 ccci_free_skb
+drivers/misc/mediatek/eccci/ccci_modem.c	md1.rst	0x008c8b64 ccci_md_config · 0x01dd3828 md1_6297_noncacheable_fat · 0x01dd3b20 md1_6297_cacheable
+drivers/misc/mediatek/eccci/ccci_rtc.c	md1.rst	0x008cd27c ccci_rtc_probe · 0x008cd218 mtk_crystal_exist_status
+drivers/misc/mediatek/eccci/ccci_runtime.c	md1.rst	0x008cad4c ccci_md_prepare_runtime_data · 0x008cf340 md_cd_send_runtime_data_v2
+drivers/misc/mediatek/eccci/fsm/ccci_fsm.c	md1.rst	0x008d2a78 fsm_main_thread · 0x008d4008 ccci_fsm_recv_control_packet · 0x008d8b80 fsm_poll_main
+drivers/misc/mediatek/eccci/fsm/ccci_fsm_scp.c	md-power.rst	0x008d91e8 fsm_ccism_init_ack_handler · 0x009214cc ccci_notify_set_scpmem
+drivers/misc/mediatek/eccci/hif/ccci_debug_info.c	md-hif.rst	0x008fb920 ccif_debug_save_irq · 0x008fbd30 ccif_debug_info_init
+drivers/misc/mediatek/eccci/hif/ccci_hif.c	md-hif.rst	0x008e46a0 ccci_hif_state_notification · 0x008e3830 ccci_hif_fill_rt_header
+drivers/misc/mediatek/eccci/hif/ccci_hif_ccif.c	md-hif.rst	0x008ff35c md_ccif_ring_buf_init · 0x00904b9c md_ccif_op_send_skb
+drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif.c	md-hif.rst	0x008f0858 dpmaif_start · 0x008f2814 dpmaif_stop
+drivers/misc/mediatek/eccci/hif/ccci_ringbuf.c	md-hif.rst	0x008fca5c ccci_create_ringbuf · 0x008fd7f8 ccci_ringbuf_readable
+drivers/misc/mediatek/eccci/hif/dpmaif_drv.c	md-hif.rst	0x008fa154 drv_dpmaif_common_hw_init · 0x008fab9c drv_dpmaif_ul_idle_check
+drivers/misc/mediatek/eccci/hif/net_speed_monitor.c	md-hif.rst	0x008fbd60 mtk_ccci_add_dl_pkt_size · 0x008fbe28 mtk_ccci_speed_monitor_init
+drivers/misc/mediatek/eccci/modem_sys1.c	md1.rst	0x008cdb2c ccci_modem_probe · 0x008ce18c md_cd_start · 0x008d0ed0 md_cd_wdt_isr
+drivers/misc/mediatek/eccci/mt6853/ccci_platform.c	md-power.rst	0x0091b8c0 ccci_reset_ccif_hw · 0x009214cc ccci_notify_set_scpmem
+drivers/misc/mediatek/eccci/mt6853/md_dbm.c	md-power.rst	0x0089bf58 init_md_section_level
+drivers/misc/mediatek/eccci/mt6853/md_sys1_platform.c	md-power.rst	0x0091f870 md_cd_get_modem_hw_info · 0x00922130 md_cd_power_on · 0x00922a98 md_cd_let_md_go
+drivers/misc/mediatek/eccci/port/bl8000-speech.c	md-voice.rst	0x1dd71c0 · CCCI PCM RX4 TX5 и защищённые области RAW_AUDIO/USIP
+drivers/misc/mediatek/eccci/port/port_proxy.c	md1.rst	0x01dd5a20 md1_ccci_ports · 0x009102e0 port_dev_write · 0x00912e00 ccci_port_recv_skb
+drivers/misc/mediatek/eccci/port/port_rpc.c	md1.rst	0x00914640 rpc_msg_handler · 0x009140b0 get_eint_attr_DTSVal · 0x009161bc get_md_gpio_info
+drivers/misc/mediatek/eccci/port/port_sysmsg.c	md1.rst	0x00919c98 sys_msg_handler · 0x008d9ebc fsm_sim_type_handler
+drivers/net/wireless/mediatek/gen4m/chips/common/cmm_asic_connac.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x14ae38 asicCapInit, 0x14b018 asicFillInitCmdTxd, 0x14b138 asicFillCmdTxd · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/chips/common/cmm_asic_connac2x.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x15a1a4 asicConnac2xCapInit, 0x15a418 asicConnac2xFillInitCmdTxd, 0x15a500 asicConnac2xFillCmdTxd · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/chips/common/fw_dl.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x15fb8c wlanGetDataMode, 0x15fc50 wlanGetConnacFwInfo, 0x15fce0 wlanImageSectionGetPatchInfo · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/chips/common/pre_cal.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x15ed08 wlanPhyAction · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/chips/soc5_0/hal_dmashdl_soc5_0.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x168984 soc5_0DmashdlInit · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/chips/soc5_0/soc5_0.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x1636a0 soc5_0asicConnac2xWpdmaConfig, 0x1638f4 soc5_0asicConnac2xProcessTxInterrupt, 0x163a58 soc5_0asicConnac2xProcessRxInterrupt · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/common/wlan_lib.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x19580 wlanIsDriverReady, 0x195a8 wlanAdapterCreate, 0x19628 wlanAdapterDestroy · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/common/wlan_oid.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x2b81c wlanoidQueryBssid, 0x2bf00 wlanoidSetBssidListScanAdv, 0x2c600 wlanoidSetConnect · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/ais_fsm.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xdcf18 aisResetBssTranstionMgtParam, 0xdd004 aisGetBTMParam, 0xdd070 aisGetAisFsmInfo · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/ap_selection.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x1271ec scanNetworkReplaceHandler2G4, 0x12720c scanNetworkReplaceHandler5G, 0x127248 scanGetNeighborAPEntry · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/assoc.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xea854 assocCalculateConnIELen, 0xea8fc assocGenerateConnIE, 0xeaa80 assocGenerateMDIE · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/auth.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xec7bc authAddIEChallengeText, 0xec838 authCalculateRSNIELen, 0xec8a0 authAddRSNIE · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/bss.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xedeb0 bssDetermineStaRecPhyTypeSet, 0xee1cc bssCreateStaRecFromBssDesc, 0xee34c bssComposeNullFrame · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/cnm.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xf07b8 cnmInit, 0xf08f8 cnmWmmQuotaCallback, 0xf0ab4 cnmUninit · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/cnm_mem.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xf6e08 cnmPktAllocWrapper, 0xf6fb4 cnmPktFreeWrapper, 0xf70ac cnmPktFree · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/cnm_timer.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xf634c cnmTimerInitialize, 0xf6478 cnmTimerDestroy, 0xf6528 cnmTimerInitTimerOption · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/he_rlm.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x146498 heRlmMaxBwToHeBw, 0x1464c8 heGetBssBandBw, 0x1465c8 heRlmCalculateHeCapIELen · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/hem_mbox.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xf91d0 mboxInitMsgMap, 0xf9280 mboxSetup, 0xf9318 mboxSendMsg · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/hs20.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x124338 hs20FillExtCapIE, 0x1243e4 hs20FillProreqExtCapIE, 0x124480 hs20FillHS20IE · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/ie_sort.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x130e18 sortAssocReqIE · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/mib.c	wifi-sta.rst	wlan_drv_gen4m.ko .rodata · 0x7465e rNonHTPhyAttributes · 0x74670 rNonHTAdHocModeAttributes
+drivers/net/wireless/mediatek/gen4m/mgmt/privacy.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xf99a0 secInit, 0xf9bb8 secCheckClassError, 0xf9e90 secGetEapolKeyType · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/qosmap.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x126d4c handleQosMapConf, 0x126df4 qosHandleQosMapConfigure, 0x126edc qosParseQosMapSet · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/rate.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xfb694 rateGetRateSetFromIEs, 0xfb944 rateGetDataRatesFromRateSet, 0xfb9a0 rateGetHighestRateIndexFromRateSet · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/reg_rule.c	wifi-sta.rst	wlan_drv_gen4m.ko .rodata · 0x74988..0x75830 · wifi/factory-regions.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/rlm.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xfbb14 rlmMaxBwToVhtBw, 0xfbb34 rlmFsmEventInit, 0xfbb5c rlmFsmEventUninit · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/rlm_domain.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x103f30 rlmDomainGetActiveChannelCount, 0x103f6c rlmIsValidChnl, 0x103ff0 rlmDomainGetChnlList · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/rlm_obss.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x10dc8c rlmObssInit, 0x10dcf0 rlmObssScanTimeout, 0x10ddfc rlmObssUpdateChnlLists · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/roaming_fsm.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x122828 roamingFsmInit, 0x1228c8 roamingFsmUninit, 0x122944 roamingFsmSendCmd · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/rrm.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x10e1c4 rrmParamInit, 0x10e230 rrmParamUninit, 0x10e244 rrmFreeMeasurementResources · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/rsn.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x1106e8 rsnParseRsnxIE, 0x110790 rsnParseRsnIE, 0x110ca8 rsnParseWpaIE · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/saa_fsm.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x116474 saaFsmSteps, 0x1167f8 saaFsmSendEventJoinComplete, 0x1169d4 saaFsmRunEventTxReqTimeOut · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/scan.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x117e6c scnInit, 0x117f98 scanInsertBssDescToList, 0x118014 scnFreeAllPendingScanRquests · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/scan_fsm.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x11de0c scnFsmSteps, 0x11e0f8 scnFsmHandleScanMsg, 0x11e260 scnFsmHandleScanMsgV2 · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/tkip_mic.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x123a1c tkipMicB, 0x123a98 tkipMicGen, 0x123d04 tkipMicEncapsulate · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/twt.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x148874 twtSendSetupFrame, 0x148a1c twtSendTeardownFrame, 0x148b50 twtSendInfoFrame · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/twt_planner.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x149058 twtPlannerDrvAgrtAdd, 0x1491a4 twtPlannerDrvAgrtModify, 0x1492a8 twtPlannerDrvAgrtGet · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/twt_req_fsm.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x147ffc twtReqFsmSteps, 0x1482dc twtReqFsmRunEventTxDone, 0x148440 twtReqFsmRunEventStart · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/wmm.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x129614 wmmInit, 0x12991c wmmSetupTspecTimeOut, 0x129a68 wmmUnInit · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/wnm.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x1261c0 wnmWNMAction, 0x126288 wnmSendBTMResponseFrame, 0x126494 wnmBTMResponseTxDone · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/nic/cmd_buf.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x52bc4 cmdBufInitialize, 0x530bc cmdBufFreeCmdInfo · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/nic/nic.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x3cc94 nicAllocateAdapterMemory, 0x3ced4 nicReleaseAdapterMemory, 0x3d2a0 nicDisableInterrupt · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/nic/nic_cmd_event.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x5c98c nicCmdEventQueryNicCoexFeature, 0x5c9d8 nicCmdEventQueryNicCsumOffload, 0x5ca1c nicCfgChipCapHwVersion · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/nic/nic_pwr_mgt.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x513a4 nicpmWakeUpWiFi, 0x51400 nicpmSetFWOwn, 0x51414 nicpmSetDriverOwn · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/nic/nic_rate.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x51438 nicGetPhyRateByMcsRate, 0x514d0 nicGetHwRateByPhyRate, 0x514e4 nicSwIndex2RateIndex · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/nic/nic_rx.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x4d22c nicRxInitialize, 0x4d3c4 nicRxSetupRFB, 0x4d4b0 nicRxReturnRFB · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/nic/nic_rxd_v1.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x4c728 nic_rxd_v1_get_rx_byte_count, 0x4c730 nic_rxd_v1_get_packet_type, 0x4c73c nic_rxd_v1_get_wlan_idx · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/nic/nic_rxd_v2.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x64640 nic_rxd_v2_get_rx_byte_count, 0x64648 nic_rxd_v2_get_packet_type, 0x64654 nic_rxd_v2_get_wlan_idx · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/nic/nic_tx.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x431f8 nicTxMsduDoneCb, 0x433a4 nicTxInitialize, 0x435a4 nicTxResetResource · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/nic/nic_txd_v1.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x4bb60 nic_txd_v1_long_format_op, 0x4bb7c nic_txd_v1_tid_op, 0x4bb98 nic_txd_v1_queue_idx_op · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/nic/nic_txd_v2.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x63b4c nic_txd_v2_long_format_op, 0x63b68 nic_txd_v2_tid_op, 0x63b84 nic_txd_v2_queue_idx_op · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/nic/que_mgt.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x531d8 qmInit, 0x532e4 qmHandleReorderBubbleTimeout, 0x533a8 qmUpdateStaRec · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/os/linux/bl8000_fw.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x6c468 kalFirmwareImageMapping, 0x6c6f4 kalFirmwareImageUnmapping · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/os/linux/gl_cfg80211.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xb27dc mtk_cfg80211_add_key, 0xb2a3c mtk_cfg80211_del_key, 0xb2cc0 mtk_cfg80211_set_default_key · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/os/linux/gl_init.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x65524 wlanSelectQueue, 0x65720 wlanGetGlueInfo, 0x6585c wlanHardStartXmit · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/os/linux/gl_kal.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x6c3f0 _kalSnprintf, 0x6c71c kalAcquireSpinLock, 0x6c750 kalReleaseSpinLock · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/os/linux/gl_rst.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xb10a4 glSetRstReason, 0xb10e0 kalIsResetting, 0xb10ec glGetRstReason · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/os/linux/hif/axi/axi.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xdb2c4 get_platform_driver_data, 0xdb2e0 hifAxiRemove, 0xdb4cc glRegisterBus · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/os/linux/hif/common/hal_pdma.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xcf0d8 halTxRingDataSelect, 0xcf13c halVerifyChipID, 0xcf260 halRxWaitResponse · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/os/linux/hif/common/kal_pdma.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xd6030 kalDevRegRead, 0xd62dc kalDevRegWrite, 0xd648c kalDevPortRead · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/os/linux/hif/common/sw_wfdma.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xda59c halSwWfdmaInit, 0xda878 halSwWfdmaReset, 0xda8fc halSwWfdmaUninit · wifi/symbols.tsv
 drivers/nvmem/mt6877-devinfo.c	handoff.rst	0x00872598 devinfo_of_init · 0x0087234c init_devinfo_exclusive+0x100 · 0x008721e4 get_devinfo_with_index · 0x000d66f8 mtk_devinfo_probe · 0x000d68a4 mtk_reg_read
 drivers/of/of_reserved_mem.c	emi.rst	0x01c03c5c fdt_reserved_mem_save_node · 0x01c03cac fdt_init_reserved_mem
+drivers/of/property.c	power-rails.rst	0x00df52e8 parse_interconnects · 0x00df5500 parse_io_channels · 0x00a53990 mtktspmic_get_from_dts
 drivers/phy/mediatek/phy-mtk-tphy.c	usb.rst	0x00605780 mtk_tphy_probe · 0x00606a1c mtk_phy_power_on · 0x00607410 mtk_phy_set_mode · 0x00607d58 phy_efuse_set
 drivers/phy/mediatek/phy-mtk-ufs.c	ufs.rst	0x0003c00c ufs_mtk_phy_probe
 drivers/pinctrl/mediatek/mtk-eint.c	pins.rst	0x0060de48 mtk_eint_do_init · 0x0060dc3c mtk_eint_mask · 0x0060dc9c mtk_eint_unmask · 0x0060de24 mtk_eint_find_irq
 drivers/pinctrl/mediatek/pinctrl-mt6877.c	pins.rst	0x0003c6e0 mt6877_pinctrl_probe · 0x006106dc mtk_paris_pinctrl_probe
+drivers/power/supply/bl8000-gauge.c	gauge-06.rst	0x00850a44 fgauge_get_coulomb · 0x0084f8a8 fgauge_get_time · 0x00d486ec OCV_to_SOC_c · 0x00a258a8 battery_get_soc · 0x00d542c8 fg_daemon_comm_INT_data · 0x01be0a1c pmic_throttling_dlpt_rac_init
+drivers/power/supply/bl8000-power.c	charging-06.rst	0x00b27b7c mtk_usb_extcon_set_vbus · 0x0086f588 mt6360_enable_otg · 0x00d6aad0 mtk_switch_charging_run · 0x000b2a18 __dv2_algo_threadfn · 0x00d72b80 sc8541_init_device
 drivers/power/supply/bl8000-sc8541.c	charger-state.rst	0x00d722cc sc8541_charger_probe · 0x00d736c8 mtk_sc8541_is_chg_enabled · 0x00d73ca8 mtk_sc8541_is_vbuslowerr · 0x01aa4990 sc8541_reg_fields
 drivers/power/supply/mt6359p-battery.c	battery.rst	0x00851ce4 fgauge_read_current · 0x00d38834 force_get_tbat_internal · 0x00d38750 BattVoltToTemp · 0x01e77394 Fg_Temperature_Table
 drivers/power/supply/mt6360_bc12.c	mt6360.rst	0x0086ccc4 mt6360_pmu_chg_probe · 0x0086c99c is_usb_rdy · 0x0086e114 __mt6360_enable_usbchgen+0x1a8 · 0x008700a8 mt6360_dump_registers · 0x0087138c mt6360_pmu_chg_treg_evt_handler
-drivers/power/supply/mt6360_pmu.c	mt6360.rst	0x00869048 mt6360_pmu_i2c_probe · 0x0005a9fc mt6360_pmu_core_probe
+drivers/power/supply/mt6360_pmu.c	mt6360.rst	0x00869048 mt6360_pmu_i2c_probe · 0x0005a9fc mt6360_pmu_core_probe · 0x0005af04 mt6360_pmu_adc_probe · 0x0005b954 mt6360_adc_read_raw
 drivers/power/supply/mtk-charger-detect.c	usb-routing.rst	0x00d65a44 mt_charger_probe · 0x00d65f04 mt_charger_set_property · 0x00d6632c chgdet_task_threadfn · 0x00d66624 pd_tcp_notifier_call
-drivers/regulator/mt6315-regulator.c	pmic.rst	0x000426ac mt6315_regulator_probe
-drivers/regulator/mt6359p-regulator.c	pmic.rst	0x0004353c mt6359_regulator_probe
+drivers/regulator/core.c	power-rails.rst	0x01bdb9f8 regulator_init_complete · 0x00677168 regulator_late_cleanup
+drivers/regulator/mt6315-regulator.c	pmic.rst	0x000426ac mt6315_regulator_probe · 0x00042c48 mt6315_regulator_disable
+drivers/regulator/mt6359p-regulator.c	pmic.rst	0x0004353c mt6359_regulator_probe · 0x00043924 mt6359_regulator_disable
+drivers/reset/reset-ti-syscon.c	ufs.rst	0x00044768 ti_syscon_reset_probe · 0x00044960 ti_syscon_reset_assert · 0x000449d8 ti_syscon_reset_deassert
 drivers/rtc/rtc-mt6359p.c	rtc.rst	0x00cc6c44 mtk_rtc_pdrv_probe · 0x00cc7230 mtk_rtc_irq_handler · 0x00cc79e8 rtc_ops_read_alarm
-drivers/scsi/ufs/ufs-mediatek.c	ufs.rst	0x00bd258c ufs_mtk_probe · 0x00bd262c ufs_mtk_init · 0x00bd22b8 ufs_mtk_get_boot_type
-drivers/scsi/ufs/ufshcd.c	ufs.rst	0x00babcac ufshcd_init+0x984
+drivers/scsi/ufs/bl8000-nv-disk.c	nv-disk.rst	новый внутренний блочный адаптер 4.19 с одноразовым открытием только для чтения
+drivers/scsi/ufs/bl8000-nv-lun.c	nv-lun.rst	выбор заводского LUN и проверка основной и резервной GPT для nvdata
+drivers/scsi/ufs/ufs-mediatek.c	ufs.rst	0x00bd258c ufs_mtk_probe · 0x00bd262c ufs_mtk_init · 0x00bd22b8 ufs_mtk_get_boot_type · 0x00bd2e30 ufs_mtk_hce_enable_notify
+drivers/scsi/ufs/ufshcd-pltfrm.c	ufs.rst	0x00bd0c08 ufshcd_populate_vreg
+drivers/scsi/ufs/ufshcd.c	ufs.rst	0x00babcac ufshcd_init+0x984 · 0x00ba7e6c ufshcd_hba_enable · 0x00bafc98 ufshcd_probe_hba+0x10ac
 drivers/soc/mediatek/mt6877-aee/bootprof.c	boot-log.rst	0x009be128 bootprof_log_boot · 0x009be314 bootprof_initcall · 0x009be3b8 bootprof_probe · 0x009be50c bootprof_pdev_register · 0x01bead60 init_bootprof_buf
 drivers/soc/mediatek/mt6877-aee/dfd.c	mrdump.rst	0x01bf69d8 dfd_init · 0x00b66d04 dfd_setup · 0x01bf3738 plat_dbg_info_init · 0x00a54bd8 set_sram_flag_dfd_valid
 drivers/soc/mediatek/mt6877-aee/log-store.c	boot-log.rst	0x01bf5290 log_store_early_init · 0x01bf548c log_store_late_init · 0x00b284b8 set_boot_phase
@@ -62,6 +244,7 @@ drivers/soc/mediatek/mt6877-dvfsrc/sspm-qos.c	dvfsrc.rst	0x00060e9c mtk_qos_prob
 drivers/soc/mediatek/mt6877-emi.c	emi.rst	0x007fb408 emimpu_probe · 0x007faee8 mtk_emimpu_set_protection · 0x01bdf33c emimpu_ap_region_init · 0x01be13ec post_mcupm_set_emi_mpu · 0x01beaf50 post_sspm_set_emi_mpu
 drivers/soc/mediatek/mt6877-lpm/core.c	cpuidle.rst	0x01beef64 mt6877_early_init · 0x01beef48 mt6877_init · 0x009ec508 __mtk_lp_plat_wait_depd_condition
 drivers/soc/mediatek/mt6877-lpm/firmware.c	cpuidle.rst	0x01bedfb0 mtk_lpm_irqremain_parsing · 0x01bee448 mtk_lpm_resource_ctrl_parsing · 0x009ec4d0 mtk_lp_plat_wait_depd_condition
+drivers/soc/mediatek/mt6877-lpm/sleep.c	sleep-07.rst	0x009ecff8 mt6877_suspend_s2idle_prompt · 0x009ed134 mt6877_suspend_s2idle_prepare_enter · 0x009ed144 mt6877_suspend_s2idle_reflect · 0x009ed21c mt6877_spm_suspend_pm_event
 drivers/soc/mediatek/mt6877-mcupm.c	mcupm.rst	0x008734a8 mcupm_device_probe · 0x01be1264 mcupm_init · 0x01be0ff0 mcupm_plt_init · 0x009ec9c0 mtk_mcupm_is_ready · 0x009eca28 mtk_wait_mbox_init_done
 drivers/soc/mediatek/mt6877-protect/devapc.c	protection.rst	0x00662a20 mtk_devapc_probe · 0x00665578 mt6877_devapc_probe
 drivers/soc/mediatek/mt6877-protect/devmpu.c	protection.rst	0x006665b4 devmpu_probe · 0x00666834 devmpu_irq_handler
@@ -71,13 +254,16 @@ drivers/soc/mediatek/mt6877-scp/core.c	scp.rst	0x008a9fcc scp_device_probe · 0x
 drivers/soc/mediatek/mt6877-scp/dvfs.c	scp.rst	0x01be54e0 scp_dvfs_init · 0x008b0690 scp_request_freq_vcore · 0x008b051c scp_vcore_request+0x198
 drivers/soc/mediatek/mt6877-scp/ipi.c	scp.rst	0x008ad9e4 scp_ipi_send · 0x008adb50 scp_legacy_ipi_init
 drivers/soc/mediatek/mt6877-scp/memory.c	scp.rst	0x008a8bc8 scp_reserve_mem_of_init · 0x008a997c scp_region_info_init
-drivers/soc/mediatek/mt6877-scp/sensors.c	nanohub.rst	0x008b616c mtk_nanohub_get_data_from_hub · 0x008b6360 mtk_nanohub_set_cmd_to_hub · 0x008b7eec mtk_nanohub_probe · 0x008b915c mtk_nanohub_ipi_handler · 0x008b95e4 mtk_nanohub_ready_event
+drivers/soc/mediatek/mt6877-scp/sensors.c	nanohub.rst	0x008b616c mtk_nanohub_get_data_from_hub · 0x008b6360 mtk_nanohub_set_cmd_to_hub · 0x008b7eec mtk_nanohub_probe · 0x008b915c mtk_nanohub_ipi_handler · 0x008b95e4 mtk_nanohub_ready_event · 0x008b8be4 mtk_nanohub_config
+drivers/soc/mediatek/mt6877-sim.c	sim-slots.rst	0x00913ce4 get_dtsi_eint_node · 0x009140b0 get_eint_attr_DTSVal · DTBO 34, 41
 drivers/soc/mediatek/mt6877-sspm/sspm.c	pmic.rst	0x01beafe4 sspm_init · 0x01beb0e0 sspm_module_init · 0x006675c4 mtk_mbox_polling · 0x0066796c mtk_mbox_isr
 drivers/soc/mediatek/mt6877-timesync.c	mcupm.rst	0x00873a48 timesync_sync_base · 0x00873bd8 timesync_sync_base · 0x01be1480 mcupm_timesync_init · 0x01beb5c0 sspm_timesync_init
 drivers/soc/mediatek/mtk-pmic-wrap-mt6877.c	pmic.rst	0x01bdb778 pwrap_soc_init · 0x00657ed0 pwrap_probe
+drivers/spi/spi-mt65xx.c	ilitek.rst	0x007f38f0 mtk_spi_probe · 0x007f4450 mtk_spi_transfer_one · 0x007f4998 mtk_spi_can_dma · 0x007f4afc mtk_spi_interrupt
 drivers/spmi/spmi-mt6877.c	pmic.rst	0x00bd9a24 pmif_probe · 0x01bf8f04 mtk_pmif_init
 drivers/thermal/gov_backward_compatible.c	thermal.rst	0x00d7dce0 backward_compatible_throttle
 drivers/thermal/mt6877-cooling.c	cpu-cooling.rst	0x01bf302c mtk_cooler_atm_init · 0x01bf33b0 mtk_cooler_dtm_init · 0x00a4b250 dtm_cpu_set_cur_state
+drivers/thermal/mt6877-gpu-cooling.c	gpu-thermal.rst	0x00a4f9cc LVTS · 0x01dc8708 GPU · 0x00875698 расчёт мощности
 drivers/thermal/mt6877-lvts.c	thermal.rst	0x00a2fb48 tscpu_thermal_probe · 0x00a50d70 lvts_config_all_tc_hw_protect · 0x00a52b74 thermal_to_mcupm · 0x00a4c524 mtk_thermal_cpu_pm_notifier
 drivers/thermal/mt6877-pmic-thermal.c	pmic-sensors.rst	0x01ba527c mtktspmic_init · 0x00065880 mtktspmic_get_temp · 0x00a53adc mtktspmic_get_hw_temp
 drivers/thermal/thermal_core.c	thermal.rst	0x00d7dca8 thermal_gov_backward_compatible_register · 0x01bfdcc0 thermal_init
@@ -86,36 +272,90 @@ drivers/usb/gadget/composite.c	usb.rst	0x00c516fc composite_setup
 drivers/usb/gadget/configfs.c	usb.rst	0x00c55d7c gadget_dev_desc_UDC_store · 0x00c563b4 config_usb_cfg_link · 0x00c572bc configfs_composite_bind
 drivers/usb/gadget/function/f_acm.c	usb.rst	0x000a1c04 acm_bind · 0x000a1ec0 acm_set_alt · 0x000a2018 acm_setup
 drivers/usb/gadget/function/u_serial.c	usb.rst	0x00c5eb50 gserial_connect · 0x00c5f700 gs_start_rx · 0x00c5f99c gs_start_tx · 0x00c5fbf8 gs_open
+drivers/usb/host/xhci-mtk.c	otg-06.rst	0x000976e0 xhci_mtk_probe · 0x00098950 xhci_mtk_setup · 0x00097e04 xhci_mtk_remove · 0x00c3079c xhci_gen_setup
 drivers/usb/mtu3/mtu3_core.c	usb.rst	0x00c25a14 mtu3_start · 0x00c270b8 mtu3_irq
-drivers/usb/mtu3/mtu3_dr.c	usb.rst	0x00c2cb84 ssusb_set_mailbox · 0x00c2d190 ssusb_otg_switch_init
+drivers/usb/mtu3/mtu3_dr.c	otg-06.rst	0x00c2cb84 ssusb_set_mailbox · 0x00c2d190 ssusb_otg_switch_init · 0x00c2257c ssusb_check_clocks
 drivers/usb/mtu3/mtu3_gadget.c	usb.rst	0x00c2986c mtu3_gadget_setup · 0x00c29e9c mtu3_gadget_pullup · 0x00c2a3d4 mtu3_gadget_ep_enable
 drivers/usb/mtu3/mtu3_gadget_ep0.c	usb.rst	0x00c2790c mtu3_ep0_isr
-drivers/usb/mtu3/mtu3_host.c	usb.rst	0x00c2533c ssusb_host_init
-drivers/usb/mtu3/mtu3_mt6877.c	usb.rst	0x00c2d678 ssusb_role_sw_set · 0x00c2da3c ssusb_ip_sleep
+drivers/usb/mtu3/mtu3_host.c	otg-06.rst	0x00c2533c ssusb_host_init · 0x00c25084 ssusb_host_enable · 0x00c25138 ssusb_host_enable+0xb4 · 0x00c25178 ssusb_host_enable+0xf4
+drivers/usb/mtu3/mtu3_mt6877.c	otg-06.rst	0x00c2d678 ssusb_role_sw_set · 0x00c2da3c ssusb_ip_sleep · 0x00c2cb84 ssusb_set_mailbox
 drivers/usb/mtu3/mtu3_plat.c	usb.rst	0x00c22b8c mtu3_probe · 0x00c22880 ssusb_clks_enable
 drivers/usb/mtu3/mtu3_qmu.c	usb.rst	0x00c2b310 mtu3_insert_gpd · 0x00c2bbc8 mtu3_qmu_isr
 drivers/usb/typec/mt6877_fusb340.c	typec.rst	0x0007cd38 fusb304_probe · 0x0007cfc8 fusb304_switch_set
-drivers/usb/typec/mt6877_tcpc_class.c	typec.rst	0x01bf600c tcpc_class_init · 0x00b32ff0 tcpc_device_register
+drivers/usb/typec/mt6877_tcpc_class.c	port-06.rst	0x01bf600c tcpc_class_init · 0x00b32ff0 tcpc_device_register · 0x0007c7a0 pd_tcp_notifier_call · 0x00b361b8 tcpc_typec_handle_vsafe0v
 drivers/usb/typec/mt6877_typec.c	typec.rst	0x00b37058 tcpc_typec_init · 0x00b35adc tcpc_typec_handle_timeout+0x914 · 0x00b36ed4 typec_unattached_entry+0x190
 drivers/usb/typec/mt6877_u3_mux.c	typec.rst	0x00b34634 tcpc_typec_handle_cc_change+0xc4 · 0x00b28144 mtk_extcon_tcpc_notifier+0x1c0
-drivers/usb/typec/tcpc_mt6360.c	typec.rst	0x00b2dc7c mt6360_i2c_probe
+drivers/usb/typec/tcpc_mt6360.c	port-06.rst	0x00b2dc7c mt6360_i2c_probe · 0x00b3074c mt6360_set_cc+0x150 · 0x00b317f8 mt6360_set_rx_enable · 0x00b3193c mt6360_get_message · 0x00b31c50 mt6360_transmit · 0x000af650 pca_pps_authenticate_ta · 0x00b3b11c tcpm_dpm_pd_get_pps_status
 drivers/video/backlight/bl8000.c	backlight.rst	0x0003c6fc mtk_disp_pwm_probe · 0x00a561ac led_level_pwm_set · LK +0x190e0
-drivers/video/fbdev/bl8000-bandwidth.c	scanout.rst	0x0075c7a0 mtk_dsi_get_frame_hrt_bw_base_by_datarate · 0x00721108…0x007213ec, 0x00a1c450…0x00a1c474
-drivers/video/fbdev/bl8000-dsi.c	scanout.rst	0x00759df8 mtk_dsi_vm_cmdq · 0x007657c8…0x00765898 · 0x00725440 mtk_rdma_analysis · LK +0x11856
+drivers/video/fbdev/bl8000-bandwidth.c	display-06.rst	0x0075c7a0 mtk_dsi_get_frame_hrt_bw_base_by_datarate · 0x00721108…0x007213ec, 0x00a1c450…0x00a1c474 · 0x00e27b18 dvfsrc_opp_level_mapping · 0x00e28aa4 commit_data
+drivers/video/fbdev/bl8000-dsi.c	display-06.rst	0x00759df8 mtk_dsi_vm_cmdq · 0x007657c8…0x00765898 · 0x00725440 mtk_rdma_analysis+0x1f8 · LK +0x11856 · 0x00758ae0 mtk_dsi_fps_change_index · 0x00761cb4 mtk_dsi_io_cmd · 0x0075289c mtk_ddp_write_relaxed · 0x00766088 mtk_dsi_irq_status
 drivers/video/fbdev/bl8000-lk.c	release-0.4.1.rst	0x0078afb0 _parse_tag_videolfb · 0x0078b598 mtk_fbdev_probe · LK +0x1c40, +0x1fc8
-drivers/video/fbdev/bl8000-ovl.c	scanout.rst	LK +0x94a4…0x95c8, +0x9a32…0x9af0, +0xb282…0xb294 и +0x17c06 · Image +0x71e4a0 mtk_ovl_analysis, +0x725248 mtk_rdma_analysis
-drivers/video/fbdev/bl8000-panel.c	panel.rst	0x00047a6c и 0x0004e6b4 lcm_panel_init · 0x0004752c и 0x0004e174 lcm_unprepare
+drivers/video/fbdev/bl8000-ovl.c	display-06.rst	LK +0x94a4…0x95c8, +0x9a32…0x9af0, +0xb282…0xb294 и +0x17c06 · Image +0x71e4a0 mtk_ovl_analysis, +0x725248 mtk_rdma_analysis · 0x007259d8 mtk_disp_rdma_irq_handler · 0x00723400 mtk_rdma_cal_golden_setting · 0x007268fc mtk_rdma_set_ultra_l · 0x00753988 mt6877_mtk_sodi_config
+drivers/video/fbdev/bl8000-panel.c	panel.rst	0x00047a6c lcm_panel_init · 0x0004e6b4 lcm_panel_init.1416 · 0x0004752c lcm_unprepare · 0x0004e174 lcm_unprepare.1404
 drivers/video/fbdev/bl8000-touch-state.c	release-0.4.2.rst	Image +0xc8e3d8…+0xc8e430, описание SPI1 и GPIO ILITEK
 drivers/watchdog/mtk_wdt.c	watchdog.rst	0x000bfbf4 mtk_wdt_probe · 0x000bfc84 mtk_wdt_probe+0x90 · 0x000c00a0 mtk_wdt_start+0x58 · 0x000c0164 mtk_wdt_set_timeout
+fs/ext4/bl8000-nv.c	nvdata.rst	новый закрытый читатель ext4 · ccci_mdinit 0x1a5ec · MD1 0x1f3fb38 · wlan_assistant
+fs/ext4/super.c	nvdata.rst	Изолированное чтение штатного раздела ext4 без записи и публикации вспомогательного устройства
+fs/ext4/sysfs.c	nvdata.rst	Изолированное чтение штатного раздела ext4 без записи и публикации вспомогательного устройства
 init/main.c	boot-log.rst	0x00180628 do_one_initcall+0x194
+kernel/cpu_pm.c	sleep-07.rst	0x00daf7a8 mtk_idle_state_enter+0x54 · разграничение уровней CPU и кластера
 kernel/dma/direct.c	dma.rst	0x002452a8 dma_direct_alloc+0x98
+kernel/power/suspend.c	sleep-07.rst	передача ошибки noirq в Android Common при восстановлении s2idle
+kernel/time/sched_clock.c	sleep-07.rst	0x0025ffb4 tick_freeze · 0x00260144 tick_unfreeze · адаптация пары часов
+kernel/time/timekeeping.c	sleep-07.rst	0x00253128 timekeeping_suspend · 0x01bb9804 timekeeping_init_ops
+scripts/bl8000/gm30/evaluate.c	gauge-06.rst	автономная утилита GM30 · расчёт по элементам профилей платы и кэшу LK, без публикации SOC
+scripts/bl8000/gm30/gm30_initial.c	gauge-06.rst	Thumb VA в libfgauge_gm30.so 0x23986…0x244a8, 0x24848, 0x1dab4 · восстановление D0 и начального UI
+scripts/bl8000/gm30/test_initial.c	gauge-06.rst	программные проверки GM30, выбора исходной точки, UI и сохранённых битов RTC
+scripts/bl8000/gm30/test_profile.c	gauge-06.rst	программные проверки GM30, Vboot, Quse и обновления C по пяти кривым
+scripts/bl8000/gm30/test_v.c	gauge-06.rst	программные проверки GM30, событий NAFG, ветви V и выбора C/V
+sound/soc/codecs/aw88394-acf.c	aw88394.rst	0xed7084, 0xedd3d8 и 0xee3950 · профиль Music и индивидуальная калибровка
+sound/soc/codecs/aw88394-pa.c	aw88394.rst	0xee0128 · 0xee0c3c · 0xee14a8 · управление DSP и контроль состояния AW88394
+sound/soc/codecs/aw88394.c	aw88394.rst	0xed486c · 0xed5874 · 0xed5a64 · I²C6, GPIO107 и IRQ19, ALSA
+sound/soc/codecs/mt6359.c	mt6359-bl8000.rst	0xecacb4 · MT6359P, PWRAP, VAUD18 0x1ac4690, MTKAIF, вход DCC и выходы RCV/LOL
+sound/soc/mediatek/mt6877/mt6877-afe-clk.c	afe.rst	0xef2e18 · PG_AUDIO, APLL, MCK и разрешение DRAM
+sound/soc/mediatek/mt6877/mt6877-afe-control.c	afe.rst	0xef5b84 · преобразование частот и управление ADDA
+sound/soc/mediatek/mt6877/mt6877-afe-gpio.c	afe.rst	0xef4068 · pinctrl MISO, MOSI и I²S на плате
+sound/soc/mediatek/mt6877/mt6877-afe-pcm.c	afe.rst	0xef0df4 · 0xef1704 · таблицы MEMIF 0x1ad1f88 и IRQ 0x1ad2bac
+sound/soc/mediatek/mt6877/mt6877-dai-adda.c	afe.rst	0x1ad8d40 · ADDA, MTKAIF, sidetone
+sound/soc/mediatek/mt6877/mt6877-dai-hostless.c	afe.rst	0x1aee1b0 · речевые соединения без DMA приложения
+sound/soc/mediatek/mt6877/mt6877-dai-i2s.c	afe.rst	0x1ade798 · передача I2S3 и обратное направление I2S0
+sound/soc/mediatek/mt6877/mt6877-dai-pcm.c	afe.rst	0x1aec088 · граница PCM 2 между AFE и MD1
+sound/soc/mediatek/mt6877/mt6877-misc-control.c	afe.rst	0x1ad38c0 · DAPM, аппаратное состояние PCM 2
+sound/soc/mediatek/mt6877/mt6877-mt6359.c	microphone.rst	0xd7824 · калибровка MTKAIF 0xd7b34–0xd8088, динамические связи карты 0x1d28360
+tools/usb/bl8000/alpine/audio/audio.c	microphone.rst	локальная политика управления звуком и маршрут основного входа
+tools/usb/bl8000/alpine/audio/card.c	microphone.rst	закрытая сессия ALSA и восстановление микшера
+tools/usb/bl8000/alpine/audio/clip.c	microphone.rst	локальный WAV в приватном tmpfs
+tools/usb/bl8000/alpine/audio/pcm.c	microphone.rst	клиент Linux ALSA UAPI для PCM по идентификатору
 tools/usb/bl8000/alpine/devices.c	release-0.4.2.rst	снимок sysfs контроллеров UFS и сенсора
-tools/usb/bl8000/alpine/display.c	release-0.4.1.rst	команды Alpine для диагностики, временного рисунка и управления экраном
+tools/usb/bl8000/alpine/display.c	release-0.6.rst	экран Alpine, блокировки рисунка, измерение и выбор параметров развёртки
+tools/usb/bl8000/alpine/gpu-info.c	gpu-client.rst	Клиент Alpine · 0x007be114 kbase_ioctl · штатный монитор JM без отправки заданий
+tools/usb/bl8000/alpine/gpu.c	gpu.rst	Команды Alpine для управления сеансом GPU и чтения ограничений
 tools/usb/bl8000/alpine/keys.c	release-0.4.rst	обработка событий evdev, короткого нажатия и удержания Power
 tools/usb/bl8000/alpine/kms.c	kms.rst	новая проверка интерфейса DRM через UAPI 4.19
-tools/usb/bl8000/alpine/monitor.c	release-0.5.rst	ограничение PM QoS при работе дисплея и переходе USB, журнал в RAM
-tools/usb/bl8000/alpine/peripherals.c	release-0.5.rst	локальные команды для чтения батареи, состояния зарядки, сенсора, evdev и SCP
-tools/usb/bl8000/alpine/phone.c	release-0.2.rst	новые служебные команды для Alpine
+tools/usb/bl8000/alpine/mobile/bl_fs.c	nvdata.rst	файловый сервис CCCI v6 с выдачей калибровок по запросу MD1 и временными файлами в RAM
+tools/usb/bl8000/alpine/mobile/bl_link.c	mobile-data.rst	Сеансы PDN, EPDN и EIF через CCMNI в Alpine
+tools/usb/bl8000/alpine/mobile/bl_mux.c	radio.rst	Локальная служба CMUX и протокол управления радиомодемом
+tools/usb/bl8000/alpine/mobile/bl_pdn.c	mobile-data.rst	Сеансы PDN, EPDN и EIF через CCMNI в Alpine
+tools/usb/bl8000/alpine/mobile/bl_radio.c	radio.rst	Локальная служба CMUX и протокол управления радиомодемом
+tools/usb/bl8000/alpine/mobile/bl_sms.c	sms.rst	Служба SMS и стандартные форматы сообщений в Alpine
+tools/usb/bl8000/alpine/mobile/bl_voice.c	md-voice.rst	HAL +0x1104b4 · сообщения SpeechOn/Off, mute, Alive, EPOF и подтверждения
+tools/usb/bl8000/alpine/mobile/client.c	radio.rst	Локальная служба CMUX и протокол управления радиомодемом
+tools/usb/bl8000/alpine/mobile/data.c	mobile-data.rst	Сеансы PDN, EPDN и EIF через CCMNI в Alpine
+tools/usb/bl8000/alpine/mobile/handset.c	md-voice.rst	сеанс обычного вызова, контроль ALSA и актуального индекса
+tools/usb/bl8000/alpine/mobile/messages.c	sms.rst	Служба SMS и стандартные форматы сообщений в Alpine
+tools/usb/bl8000/alpine/mobile/modem.c	md1.rst	Управление этапами MD1 в Alpine
+tools/usb/bl8000/alpine/mobile/radio.c	radio.rst	Локальная служба CMUX и протокол управления радиомодемом
+tools/usb/bl8000/alpine/mobile/resolver.c	mobile-data.rst	Временное владение DNS в Alpine для CCMNI и Wi-Fi
+tools/usb/bl8000/alpine/mobile/session.c	radio.rst	Локальная служба CMUX и протокол управления радиомодемом
+tools/usb/bl8000/alpine/monitor.c	release-0.6.rst	единая заявка PM QoS при подтверждённой развёртке, журнал питания, частоты и сенсора
+tools/usb/bl8000/alpine/peripherals.c	release-0.5.1.rst	команды для батареи, зарядки, MT6360, сенсора, evdev и SCP
+tools/usb/bl8000/alpine/phone.c	release-0.6.rst	локальные команды Alpine и выбор одноразовой пробы
+tools/usb/bl8000/alpine/sleep.c	sleep-07.rst	политика Alpine, учёт пробуждений и защиты от повторного входа
 tools/usb/bl8000/alpine/supervise.c	release-0.4.rst	управление Alpine, службами USB, питанием и экраном
 tools/usb/bl8000/alpine/test_press.c	release-0.4.rst	программные проверки Power, границы 3 с, переподключения и потери событий
+tools/usb/bl8000/alpine/trial.c	release-0.6.rst	одноразовая проверка кабеля и регистрация признаков питания, развёртки, OTG и HID в RAM
+tools/usb/bl8000/alpine/wireless.c	wifi-wmt.rst	команды локальной службы Alpine по управлению станцией
+tools/usb/bl8000/alpine/wlan/ipv4.c	wifi-alpine.rst	Клиент Alpine, стандартный интерфейс nl80211 и DHCP
+tools/usb/bl8000/alpine/wlan/lease.c	wifi-alpine.rst	Клиент Alpine, стандартный интерфейс nl80211 и DHCP
+tools/usb/bl8000/alpine/wlan/station.c	wifi-alpine.rst	Клиент Alpine, стандартный интерфейс nl80211 и DHCP
 tools/usb/bl8000/init.c	acm-console.rst	новая программа Linux для изолированной консоли

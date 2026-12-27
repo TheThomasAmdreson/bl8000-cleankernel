@@ -47,14 +47,21 @@ static inline bool no_source(const struct source_state *s)
 		!s->attach && !s->online && !s->detected && !s->source;
 }
 
-static inline bool wants_guard(enum trace_phase phase)
+/* The DMA reader runs even with the backlight blanked. Neither CHRDET,
+ * a PD contract, a configured UDC nor a stream of input IRQs guarantees
+ * that the next frame can survive MCUSYSoff. Keep one latency request
+ * for a verified video path, independent of the cable classification.
+ * Unknown CC/USB state cannot withdraw an otherwise valid display vote.
+ */
+static inline bool wants_guard(enum idle_mode mode, enum trace_phase phase,
+			       bool video)
 {
-	return phase == GUARD || phase == FIRST || phase == LAST || phase == SETTLE;
+	return video && mode != OBSERVE && phase != OPEN;
 }
 
-/* Preserve an existing disconnected vote across the gap between CHRDET
- * and a configured data link. Never open a new fd for a plugged phone.
- * MT6360 types 1 and 2 are SDP/CDP. Types 3 and 4 are power-only.
+/* Track the handoff for history and temporarily sample UDC state faster.
+ * The end of this window no longer releases the latency request.
+ * MT6360 types 1 and 2 are SDP/CDP. 3 and 4 do not confirm a data link.
  * A brief cable bounce must not start another eight-second interval.
  * All timestamps here are CLOCK_BOOTTIME in ms, unlike idle_decide().
  */

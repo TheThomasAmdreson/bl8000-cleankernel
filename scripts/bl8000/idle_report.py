@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Краткая сводка BL8000 0.4.2 и 0.5 по сохранённому выводу phone history."""
+"""Краткая сводка BL8000 0.4.2–0.12 по сохранённому выводу phone history."""
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +38,16 @@ class Sample:
     handoff: str
     remain: int
     udc: str
+    policy: str
+    layout: bool
+    eligible: bool
+    charger_type: int | None
+    hz: int | None
+    display_epoch: int | None
+    latched: tuple
+    touch_frames: int | None
+    touch_rejected: int | None
+    touch_epoch: int | None
 
 
 def integer(raw, base=10):
@@ -64,10 +74,16 @@ def sample(line):
         def number(key):
             return integer(d[key])
         def choice(key, allowed):
-            return d[key] if d[key] in allowed else "-"
+            return d[key] if d.get(key) in allowed else "-"
         def counter(key):
-            n = integer(d.get(key, "-1"))
+            n = integer(d[key]) if d.get(key) not in (None, "-") else -1
             return n if n >= 0 else None
+        policy = choice("policy", {"auto", "observe", "compare"})
+        if "policy" in d and policy == "-":
+            return None
+        rate = counter("hz")
+        if rate not in (60, 90, 120):
+            rate = None
         return Sample(number("t_ms"), number("trial"), d["phase"], d["role"], number("changes"),
                       integer(d["cpus"], 16), integer(d["uses"].split(",")[3]), number("time3_us"),
                       number("held_us"), number("effective_us"), number("edge"), number("abort"),
@@ -78,7 +94,12 @@ def sample(line):
                       choice("infra", {"match", "different", "unavailable"}),
                       counter("irq_usb"), counter("rx"), counter("tx"),
                       d.get("handoff", "none"), integer(d.get("remain_ms", "0")),
-                      d.get("udc", "-"))
+                      d.get("udc", "-"), policy, d.get("layout") == "1",
+                      d.get("eligible") == "1", counter("type"), rate,
+                      counter("rate_changes"),
+                      tuple(choice(k, {"0", "1"}) for k in
+                            ("rdma_uf", "rdma_abnormal", "dsi_uf", "dsi_relay")),
+                      counter("touch_frames"), counter("touch_rejected"), counter("touch_epoch"))
     except (ValueError, KeyError, IndexError):
         return None
 
@@ -89,8 +110,10 @@ def stable(a, b):
             not a.cpus or a.usage > b.usage or a.time > b.time or
             not 0 < b.ms - a.ms <= 21000):
         return False
-    return (a.phase, a.role, a.changes, a.trial, a.cpus, a.held, a.detected) == (
-            b.phase, b.role, b.changes, b.trial, b.cpus, b.held, b.detected)
+    return (a.phase, a.role, a.changes, a.trial, a.cpus, a.held, a.detected,
+            a.hz, a.display_epoch, a.policy, a.charger_type, a.udc) == (
+            b.phase, b.role, b.changes, b.trial, b.cpus, b.held, b.detected,
+            b.hz, b.display_epoch, b.policy, b.charger_type, b.udc)
 
 
 def handoffs(rows):
@@ -144,10 +167,34 @@ def describe(rows):
     if any(s.guard_error or s.abort for s in rows):
         lines.append("Есть ошибки запроса или прерванные сравнения. Такие интервалы исключены.")
     lines.extend(handoffs(rows))
-    if any(s.held and (s.role != "none" or s.detected != 0)
+    if any(s.policy == "-" and s.held and (s.role != "none" or s.detected != 0)
            and not (s.phase == "settle" and s.held == 350 and s.role in ("device", "none")
                     and s.handoff in ("wait", "stable") and 0 < s.remain <= 8000) for s in rows):
         lines.append("Обнаружен неожиданный запрос при подключении. Проверьте смену роли USB.")
+    current = [r for r in rows if r.policy != "-"]
+    if current:
+        active = [r for r in current if r.policy == "auto" and r.eligible and r.layout]
+        lost = [r for r in active if r.held != 350 or r.guard_error or not 0 <= r.effective <= 350]
+        lines.append(f"Автоматическая защита вывода — подходящих снимков {len(active)}, "
+                     f"неподтверждённых ограничений 350 мкс {len(lost)}.")
+        if lost:
+            lines.append(f"Первый пропуск ограничения на {lost[0].ms/1000:.3f} с.")
+        if any(r.policy == "observe" and r.held for r in current):
+            lines.append("Собственный запрос сохранился в режиме наблюдения.")
+        for code, label in ((1,"SDP"), (2,"CDP"), (3,"нестандартный"), (4,"DCP")):
+            group = [r for r in current if r.charger_type == code and r.detected == 1]
+            if group:
+                protected = sum(r.held == 350 and 0 <= r.effective <= 350 and not r.guard_error
+                                for r in group)
+                lines.append(f"BC1.2 {label} — снимков {len(group)}, с ограничением {protected}.")
+        hz = sorted({r.hz for r in current if r.hz is not None})
+        if hz:
+            lines.append("Режимы по таймингам DSI — " + ", ".join(map(str, hz)) + " Гц.")
+        for i, name in enumerate(("RDMA underflow", "RDMA abnormal", "DSI underflow", "DSI relay")):
+            first = next((r for r in current if r.latched[i] == "1"), None)
+            if first:
+                lines.append(f"{name} — флаг замечен на {first.ms/1000:.3f} с. "
+                             "Момент появления и число событий по флагу неизвестны.")
     for title, key in [("Пороги RDMA", "golden"), ("MMSYS", "sodi"), ("INFRA", "infra")]:
         values = sorted({getattr(s, key) for s in rows} - {"-"})
         if values:
@@ -160,6 +207,20 @@ def describe(rows):
     # Report individual experiments. Never combine observations from two
     # different commands, CPU masks, transitions or boot sessions.
     pairs = [(a, b) for a, b in zip(rows, rows[1:]) if stable(a, b)]
+    if current:
+        mismatch = [(a,b) for a,b in pairs if a.policy == b.policy == 'auto' and a.held == 350
+                    and 0 <= a.effective <= 350 and 0 <= b.effective <= 350 and a.usage < b.usage]
+        if mismatch:
+            lines.append(f"При ограничении вырос счётчик state3 в {len(mismatch)} интервалах. "
+                         "Проверьте governor и сохранение ограничения.")
+        observed = [(a,b) for a,b in pairs if a.touch_epoch is not None and a.touch_epoch == b.touch_epoch
+                    and all(x is not None and y is not None and x <= y for x,y in
+                            ((a.touch_frames,b.touch_frames),(a.touch_rejected,b.touch_rejected)))]
+        if observed:
+            frames = sum(b.touch_frames - a.touch_frames for a,b in observed)
+            rejected = sum(b.touch_rejected - a.touch_rejected for a,b in observed)
+            lines.append(f"Сенсор за сопоставимые интервалы — {frames} корректных кадров, "
+                         f"{rejected} отклонено. Кадры не равны числу касаний.")
     wired = [(a, b) for a, b in pairs if a.role == "device" and
              all(x is not None and y is not None and y >= x for x, y in (
                  (a.usb_irq, b.usb_irq), (a.rx, b.rx), (a.tx, b.tx)))]

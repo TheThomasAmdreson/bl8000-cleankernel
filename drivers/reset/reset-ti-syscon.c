@@ -21,6 +21,7 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/reset-controller.h>
+#include <linux/soc/mediatek/mt6877-ufs-reset.h>
 
 #include <dt-bindings/reset/ti-syscon.h>
 
@@ -50,12 +51,14 @@ struct ti_syscon_reset_control {
  * @regmap: regmap handle containing the memory-mapped reset registers
  * @controls: array of reset controls
  * @nr_controls: number of controls in control array
+ * @force_strobe: verified MT6877 command registers need a write on each call
  */
 struct ti_syscon_reset_data {
 	struct reset_controller_dev rcdev;
 	struct regmap *regmap;
 	struct ti_syscon_reset_control *controls;
 	unsigned int nr_controls;
+	bool force_strobe;
 };
 
 #define to_ti_syscon_reset_data(rcdev)	\
@@ -89,6 +92,10 @@ static int ti_syscon_reset_assert(struct reset_controller_dev *rcdev,
 	mask = BIT(control->assert_bit);
 	value = (control->flags & ASSERT_SET) ? mask : 0x0;
 
+	/* Image +449a8..449b4 uses force=true for SET/CLR. */
+	if (data->force_strobe)
+		return regmap_write_bits(data->regmap, control->assert_offset,
+					 mask, value);
 	return regmap_update_bits(data->regmap, control->assert_offset, mask, value);
 }
 
@@ -120,6 +127,9 @@ static int ti_syscon_reset_deassert(struct reset_controller_dev *rcdev,
 	mask = BIT(control->deassert_bit);
 	value = (control->flags & DEASSERT_SET) ? mask : 0x0;
 
+	if (data->force_strobe)
+		return regmap_write_bits(data->regmap, control->deassert_offset,
+					 mask, value);
 	return regmap_update_bits(data->regmap, control->deassert_offset, mask, value);
 }
 
@@ -211,6 +221,7 @@ static int ti_syscon_reset_probe(struct platform_device *pdev)
 	data->regmap = regmap;
 	data->controls = controls;
 	data->nr_controls = nr_controls;
+	data->force_strobe = mt6877_ufs_reset_bank(np);
 
 	platform_set_drvdata(pdev, data);
 

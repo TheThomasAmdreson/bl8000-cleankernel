@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <stdint.h>
+#include <assert.h>
+#include <stdio.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <limits.h>
+
+typedef int64_t s64;
+typedef uint64_t u64;
+typedef uint32_t u32;
+typedef uint16_t u16;
+typedef u32 __be32;
+#define BIT(x) (1U<<(x))
+#define NSEC_PER_SEC 1000000000ULL
+#define DEFINE_MUTEX(x) int x
+#define mutex_lock(m) assert(++*(m)==1)
+#define mutex_unlock(m) assert(--*(m)==0)
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define div_u64(a,b) ((a)/(b))
+#define div_s64(a,b) ((a)/(b))
+#define be32_to_cpu(a) (a)
+static u64 current_time=120*NSEC_PER_SEC;
+#define ktime_get_boot_ns() (current_time)
+struct regmap {int active,cleared;};
+struct bus {struct regmap *map;int lock;};
+struct mt6359p_battery {struct bus *bus;bool latch_fault;};
+#define MT6359P_FG_CTRL 0xd0a
+#define MT6359P_FG_BUSY 0x8f09
+#define MT6359P_FG_REQ 1
+#define MT6359P_FG_CLEAR 8
+#define MT6359P_FG_OUT 0xd8a
+#define lockdep_assert_held(x) assert(*(x)==1)
+static int fail_read,reads,writes;
+static int nag_off, nag_drift;
+static int regmap_read(struct regmap *map, int addr, unsigned *value)
+{
+    if (++reads==fail_read)return -EIO;
+    if(addr>=0x11be){
+        assert(!(addr&1)&&addr!=0x11d0&&addr<=0x11d2);
+        *value = addr==0x11be ? (nag_off?0:0x411) :
+            addr==0x11d2 ? 0xd012 : addr;
+        if(nag_drift==reads)*value^=0x20;
+        return 0;
+    }
+    if(addr==MT6359P_FG_CTRL){*value=0;return 0;}
+    assert(map->active && !map->cleared);
+    assert(addr==0xd8a||addr==0xd16||addr==0xd18||addr==0xd38||addr==0xd3a);
+    *value=addr;return 0;
+}
+static int regmap_update_bits(struct regmap *m,int addr,unsigned mask,unsigned value)
+{
+    assert(addr==MT6359P_FG_CTRL && (mask==1 || mask==8));
+    assert(!(value&~mask));
+    if(mask==1)m->active=!!value;
+    if(mask==8)m->cleared=!!value;
+    writes++; return 0;
+}
+static int mt6359p_fg_wait(struct regmap *m,bool ready){assert(m->active==ready);return 0;}
+/* HEADER */
+/* LATCH */
+/* LOGIC */
+static const u32 row[5][300]={/* TABLES */};
+int main(void)
+{
+    struct fg_curve table[5];
+    struct fg_stats s;
+    struct fg_history track={0};
+    struct bl8000_fg_raw r={.chip=0x5920,.rtc0=0x20,.rtc_ui=0x80|40,.con0=41<<9,
+        .ticks=180,.at_ns=90*NSEC_PER_SEC,.decic=250,.pon=0x8000|20523,.zcv=0x8000|20522};
+    int soc;
+    u64 at;
+    int v = 0;
+    assert(fg_decimal("40210",5,1,63000,&v)&&v==40210);
+    assert(fg_decimal("-993",5,-200000,200000,&v)&&v==-993);
+    assert(fg_decimal("0",1,0,INT_MAX,&v)&&v==0);
+    assert(fg_decimal("2147483647",10,0,INT_MAX,&v)&&v==INT_MAX);
+    assert(!fg_decimal("2147483648",10,0,INT_MAX,&v)&&v==INT_MAX);
+    assert(!fg_decimal("99999999999",11,0,INT_MAX,&v));
+    assert(!fg_decimal("1\0001",3,0,INT_MAX,&v));
+    assert(!fg_decimal("63001",5,1,63000,&v));
+    assert(!fg_decimal("-",1,-200000,200000,&v));
+    assert(!fg_decimal("",0,0,1,&v)&&!fg_decimal(NULL,1,0,1,&v));
+    assert(!fg_decimal(" 500",4,0,500,&v)&&!fg_decimal("005",3,0,500,&v));
+    unsigned char small_le[]={0x7b,0,0,0},wrong[]={0,0,0,0x7b};
+    assert(fg_rac(small_le,4,&v)&&v==123&&!fg_rac(small_le,3,&v));
+    assert(!fg_rac(wrong,4,&v)&&!fg_rac(NULL,4,&v));
+    {
+        struct regmap map={0};
+        u16 nag[10];
+        for(int i=0;i<=20;i++){
+            reads=writes=0;fail_read=i;
+            assert(bl8000_nag_pair(&map,nag)==(i?-EIO:0));
+            assert(!writes&&reads==(i?i:20));
+        }
+        fail_read=0;
+        for(int i=11;i<=20;i++){
+            reads=0;nag_drift=i;
+            assert(bl8000_nag_pair(&map,nag)==-EAGAIN&&!writes);
+        }
+        reads=0;nag_off=1;nag_drift=0;
+        assert(bl8000_nag_pair(&map,nag)==-ENODATA&&reads==1&&!writes);
+        puts("LK counted properties and paired NAFG reads, all 20 read failures and 10 torn pairs passed.");
+    }
+    assert(last_error==-ENODATA && !history.valid && !last.coherent && !latest.ticks);
+    for(int i=0;i<5;i++){
+        assert(dt_crc[i]);table[i]=(struct fg_curve){temp_decic[i],row[i]};
+    }
+    for(int k=0;k<=9;k++){
+        struct regmap map={0};struct bus bus={&map,1};
+        struct mt6359p_battery b={&bus,false};
+        u32 value=0, counts[4]={0};
+        fail_read=k;reads=writes=0;
+        int ret=mt6359p_fg_latched(&b,&value,counts);
+        if(k>=1 && k<=7)assert(ret==-EIO);
+        else assert(ret==0 && value==0xd8a && counts[0]==0xd16 && counts[1]==0xd18 &&
+                    counts[2]==0xd38 && counts[3]==0xd3a);
+        assert(writes==(k==1?0:4) && !map.active && !map.cleared);
+        assert(b.latch_fault==(k==7));
+    }
+    assert(!fg_car(0)&&!fg_car(0xffffffffU)&&!fg_car(0x80000000U));
+    for(u64 x=1;x<0x7fffffffU;x+=44237){
+        int expected=(int)(((x*85/1000/10+5)/10)*980/1000);
+        assert(fg_car(x)==expected && fg_car((u32)~x)==-expected);
+    }
+    for(int t=-100;t<=500;t+=10){
+        int last_v=-1;
+        for(int v=34000;v<=44500;v+=5){
+            int p=fg_profile_pct(table,t,v);
+            if(p>=0) {assert(p<=100 && p>=last_v);last_v=p;}
+        }
+        assert(last_v>=99);
+    }
+    assert(fg_profile_pct(table,-101,39000)==-1 && fg_profile_pct(table,501,39000)==-1);
+    assert(fg_profile_pct(table,-100,37258)==-1);
+    fg_account(&track,table,&r,&s);
+    assert(track.valid&&!s.coherent&&s.track_pct==-1 && s.con==41 && s.ui==40);
+    assert(s.boot_mv>3900 && s.zcv_mv>3900 && s.boot_pct>0);
+    r.ticks+=60;r.at_ns+=30*NSEC_PER_SEC;r.car=120000;
+    fg_account(&track,table,&r,&s);
+    assert(s.coherent && s.delta==fg_car(r.car) && s.track_pct==41);
+    r.ticks=1;r.at_ns+=NSEC_PER_SEC;
+    fg_account(&track,table,&r,&s);assert(!s.coherent);
+    r.rtc0=0;fg_account(&track,table,&r,&s);assert(!track.valid&&s.removed);
+    r.rtc0=0x20;r.rtc_ui=12;fg_account(&track,table,&r,&s);assert(!track.valid);
+    r.rtc_ui=0x80|40;r.con0=110<<9;fg_account(&track,table,&r,&s);assert(!track.valid);
+    assert(bl8000_gauge_soc(&soc,&at)==-ENODATA&&soc==-1&&at==0);
+    /* Synthetic in-kernel publication only; the operator has no such input. */
+    assert(bl8000_gauge_publish(-1,current_time)<0);
+    assert(bl8000_gauge_publish(10001,current_time)<0);
+    assert(bl8000_gauge_publish(2000,current_time+1)<0);
+    assert(bl8000_gauge_publish(2000,current_time-FG_INTERVAL-1)<0);
+    assert(!bl8000_gauge_publish(4250,current_time));
+    assert(!bl8000_gauge_soc(&soc,&at)&&soc==43&&at==current_time);
+    assert(bl8000_gauge_publish(5000,current_time)<0);
+    assert(bl8000_gauge_soc(&soc,&at)==-ENODATA);
+    current_time++;assert(!bl8000_gauge_publish(10000,current_time));
+    current_time+=FG_INTERVAL+1;assert(bl8000_gauge_soc(&soc,&at)==-ENODATA);
+    puts("Gauge: 5 factory curves, CAR/time latch errors, old/invalid SOC, separate fresh publication and expiry passed.");
+    return 0;
+}

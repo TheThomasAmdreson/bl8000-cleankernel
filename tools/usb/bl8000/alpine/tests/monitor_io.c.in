@@ -22,6 +22,7 @@ static long tick = 2;
 static int frac;
 static int vote_fd = -1;
 static int vote_count;
+static int row_timeout;
 static bool char_dev, fail_qos;
 static struct stat qos;
 static int fake_time(clockid_t clockid, struct timespec *t)
@@ -68,7 +69,16 @@ static ssize_t fake_read(int fd, void *buf, size_t n)
 		*(int32_t *)buf = tick < 61 ? 2 : vote_fd >= 0 ? 350 : 2000000000;
 		return 4;
 	}
-	return read(fd, buf, n);
+	ssize_t result = read(fd, buf, n);
+	if (tick == 44 && result > 11 && !memcmp(buf, "eligible=1 ", 11) &&
+	    !row_timeout++) {
+		const char *msg = "eligible=0 sample=none err=-110\n";
+
+		assert(n >= strlen(msg));
+		memcpy(buf, msg, strlen(msg));
+		return strlen(msg);
+	}
+	return result;
 }
 
 static int fake_close(int fd)
@@ -162,8 +172,11 @@ static int mock_poll(struct pollfd *p, nfds_t n, int ms)
 		assert(vote_fd >= 0 && effective_latency() == 2);
 		check_record(tick, "guard", 0, true);
 	}
-	if (tick == 37 || tick == 138 || tick == 157 ||
-	    (tick >= 212 && tick < 238) || (tick >= 250 && tick < 260) || tick >= 271)
+	if (tick == 2 || tick == 37 || tick == 138 || tick == 157 ||
+	    (tick >= 38 && tick <= 68) || (tick >= 212 && tick < 238) ||
+	    (tick >= 255 && tick < 260))
+		assert(vote_fd >= 0);
+	if ((tick >= 250 && tick < 255) || tick >= 271)
 		assert(vote_fd == -1);
 	if ((tick >= 238 && tick < 250) || (tick >= 260 && tick <= 270))
 		assert(vote_fd >= 0);
@@ -173,8 +186,12 @@ static int mock_poll(struct pollfd *p, nfds_t n, int ms)
 		check_record(tick, "cabled", 0, true);
 	if ((tick >= 30 && tick < 37) || (tick >= 130 && tick < 138))
 		assert(vote_fd >= 0 && ms == ATTACH_POLL_MS);
-	if (tick >= 20 && tick <= 37)
+	if (tick >= 2 && tick <= 68)
 		assert(vote_count == 1);
+	if (tick == 39 || tick == 42 || tick == 46 || tick == 48)
+		check_record(tick, "cabled", 0, true);
+	if (tick == 44)
+		check_record(tick, "unavailable", 0, true);
 	if (tick == 75 || tick == 110 || tick == 125)
 		assert(vote_fd >= 0 && effective_latency() == 350);
 	if (tick == 75)
@@ -201,6 +218,8 @@ static int mock_poll(struct pollfd *p, nfds_t n, int ms)
 		assert(vote_fd < 0);
 		check_record(tick, "unavailable", 0, true);
 	}
+	if (tick == 44)
+		assert(row_timeout == 2 && vote_fd >= 0);
 	if (++tick > 2050) {
 		errno = EIO;
 		return -1;
@@ -221,7 +240,29 @@ static int mock_poll(struct pollfd *p, nfds_t n, int ms)
 		fail_qos = true;
 	if (tick == 175)
 		fail_qos = false;
-	if (tick == 20 || tick == 75 || tick == 140 || tick == 170 || tick == 238 || tick == 260) {
+	if (tick == 169) {
+		put(DISPLAY "stream", "status=saved low=7cf,111 added=0,0\n");
+		put(DISPLAY "planes", "status=saved retired=1 added=0,0\n");
+		put(DISPLAY "bandwidth", "dram=1600 hw=-5 level=0 srt100=0 hrt30=0\n");
+		put(DISPLAY "idle", "eligible=0 sample=none err=-67\n");
+		connect_source(true);
+	}
+	if (tick == 170)
+		put(DISPLAY "idle", "eligible=1 sample=ok hz=120 rdma_uf=0 rdma_abnormal=0\n");
+	if (tick == 39 || tick == 42 || tick == 46) {
+		connect_source(false);
+		put(BC12 "cable_state", tick == 42 ?
+		    "attach=1 online=1 detected=1 type=3\n" :
+		    "attach=1 online=1 detected=1 type=4\n");
+		put(PSY "charger/online", "1\n");
+	} else if (tick == 44) {
+		/* A transient read failure must not open a deep-idle gap. */
+		put(BC12 "cable_state", "attach=1 online=1 detected=-5 type=4\n");
+	} else if (tick == 48) {
+		put(UDC "device/link_state", "role=host phys=1 clocks=1 transitions=17 error=0\n");
+	} else if (tick == 50) {
+		connect_source(true);
+	} else if (tick == 20 || tick == 75 || tick == 140 || tick == 170 || tick == 238 || tick == 260) {
 		connect_source(false);
 	} else if (tick == 30) {
 		put(BC12 "cable_state", "attach=0 online=0 detected=1 type=0\n");
@@ -290,6 +331,12 @@ int main(void)
 	struct reading r;
 
 	assert(!stat(DMA_LAT, &qos));
+	for (int phase = UNAVAILABLE; phase <= SETTLE; ++phase) {
+		assert(!wants_guard(AUTO, phase, false));
+		assert(!wants_guard(OBSERVE, phase, true));
+		assert(wants_guard(AUTO, phase, true) == (phase != OPEN));
+		assert(wants_guard(COMPARE, phase, true) == (phase != OPEN));
+	}
 	check_handoff();
 	assert(set_constraint(&o, true) == -ENODEV && vote_fd < 0);
 	char_dev = true;

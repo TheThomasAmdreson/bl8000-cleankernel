@@ -1,0 +1,10 @@
+table	image_offset	image_rows	ruby_literal_triples	rows_with_match	same_index
+mt6877_mt6359_routes	0x197dc98	3	3	3	3
+mt6359_dapm_routes	0x1ac26a8	185	185	182	182
+mt6877_memif_routes	0x1ad38c0	117	117	117	117
+mtk_dai_pcm_routes	0x1aec088	34	34	34	34
+mtk_dai_hostless_routes	0x1aee1b0	110	110	110	110
+mtk_dai_adda_routes	0x1ad8d40	92	92	92	92
+mtk_dai_i2s_routes	0x1ade798	376	376	376	376
+mtk_dai_src_routes	0x1aea5d0	36	36	36	36
+mtk_dai_hw_gain_routes	0x1ae9190	11	11	11	11

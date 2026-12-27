@@ -13,9 +13,73 @@
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
+#include <linux/usb/bl8000-host.h>
+#include <dt-bindings/phy/phy.h>
 
 #include "mtu3.h"
 #include "mtu3_dr.h"
+
+/* Boot-time comparison profile. A live UDC is never reconfigured. */
+static bool bl8000_usb2_only __ro_after_init;
+
+static int __init bl8000_usb2_setup(char *value)
+{
+	bl8000_usb2_only = value && !strcmp(value, "1");
+	return 1;
+}
+__setup("bl8000.usb2_only=", bl8000_usb2_setup);
+
+static bool ssusb_bl8000_phys(struct device_node *np)
+{
+	struct of_phandle_args spec;
+	struct resource res;
+	unsigned int i;
+	bool ok;
+
+	if (!np || strcmp(kbasename(np->full_name), "usb0@11201000") ||
+	    !of_device_is_compatible(np, "mediatek,mtu3") ||
+	    of_address_to_resource(np, 0, &res) || res.start != 0x11201000 ||
+	    resource_size(&res) != 0x2e00 ||
+	    of_address_to_resource(np, 1, &res) || res.start != 0x11203e00 ||
+	    resource_size(&res) != 0x100 ||
+	    of_count_phandle_with_args(np, "phys", "#phy-cells") != 2)
+		return false;
+	for (i = 0; i < 2; i++) {
+		if (of_parse_phandle_with_args(np, "phys", "#phy-cells",
+					       i, &spec))
+			return false;
+		ok = spec.args_count == 1 &&
+		     spec.args[0] == (i ? PHY_TYPE_USB3 : PHY_TYPE_USB2) &&
+		     spec.np->parent && of_device_is_available(spec.np) &&
+		     of_device_is_compatible(spec.np->parent,
+					     "mediatek,generic-tphy-v2") &&
+		     !of_address_to_resource(spec.np, 0, &res) &&
+		     res.start == (i ? 0x11e40700 : 0x11e40000) &&
+		     resource_size(&res) == (i ? 0x900 : 0x700);
+		of_node_put(spec.np);
+		if (!ok)
+			return false;
+	}
+	return true;
+}
+
+/* A missing supply reference on this board means firmware ownership.
+ * Preserve real providers, deferred probes and malformed DT errors.
+ */
+static struct regulator *ssusb_supply(struct ssusb_mtk *ssusb,
+				      const char *name, const char *property)
+{
+	struct device *dev = ssusb->dev;
+	struct regulator *supply;
+
+	if (!ssusb->bl8000)
+		return devm_regulator_get(dev, name);
+	supply = devm_regulator_get_optional(dev, name);
+	if (IS_ERR(supply) && PTR_ERR(supply) == -ENODEV &&
+	    !of_find_property(dev->of_node, property, NULL))
+		return NULL;
+	return supply;
+}
 
 /* u2-port0 should be powered on and enabled; */
 int ssusb_check_clocks(struct ssusb_mtk *ssusb, u32 ex_clks)
@@ -28,6 +92,8 @@ int ssusb_check_clocks(struct ssusb_mtk *ssusb, u32 ex_clks)
 			SSUSB_REF_RST_B_STS;
 
 	if (!ssusb->mt6877 || !ssusb->u3d ||
+	    (IS_ENABLED(CONFIG_BL8000_PORT_LAB) &&
+	     (ex_clks & SSUSB_XHCI_RST_B_STS)) ||
 	    ssusb->u3d->max_speed > USB_SPEED_HIGH) {
 		ret = readl_poll_timeout(ibase + U3D_SSUSB_IP_PW_STS1, value,
 				(check_val == (value & check_val)), 100, 20000);
@@ -101,7 +167,7 @@ power_off_phy:
 
 void ssusb_phy_power_off(struct ssusb_mtk *ssusb)
 {
-	unsigned int i;
+	int i;
 
 	if (!ssusb->phys_on)
 		return;
@@ -177,10 +243,12 @@ static int ssusb_rscs_init(struct ssusb_mtk *ssusb)
 {
 	int ret = 0;
 
-	ret = regulator_enable(ssusb->vusb33);
-	if (ret) {
-		dev_err(ssusb->dev, "failed to enable vusb33\n");
-		goto vusb33_err;
+	if (ssusb->vusb33) {
+		ret = regulator_enable(ssusb->vusb33);
+		if (ret) {
+			dev_err(ssusb->dev, "failed to enable vusb33\n");
+			goto vusb33_err;
+		}
 	}
 
 	ret = ssusb_clks_enable(ssusb);
@@ -206,17 +274,19 @@ phy_err:
 phy_init_err:
 	ssusb_clks_disable(ssusb);
 clks_err:
-	regulator_disable(ssusb->vusb33);
+	if (ssusb->vusb33)
+		regulator_disable(ssusb->vusb33);
 vusb33_err:
 	return ret;
 }
 
 static void ssusb_rscs_exit(struct ssusb_mtk *ssusb)
 {
-	ssusb_clks_disable(ssusb);
-	regulator_disable(ssusb->vusb33);
 	ssusb_phy_power_off(ssusb);
 	ssusb_phy_exit(ssusb);
+	ssusb_clks_disable(ssusb);
+	if (ssusb->vusb33)
+		regulator_disable(ssusb->vusb33);
 }
 
 void ssusb_ip_sw_reset(struct ssusb_mtk *ssusb)
@@ -228,6 +298,12 @@ void ssusb_ip_sw_reset(struct ssusb_mtk *ssusb)
 	if (ssusb->mt6877)
 		mtu3_setbits(ssusb->ippc_base, U3D_SSUSB_IP_PW_CTRL2,
 			     SSUSB_IP_DEV_PDN);
+	if (ssusb->usb2_only) {
+		mtu3_setbits(ssusb->ippc_base, SSUSB_U3_CTRL(0),
+			     SSUSB_U3_PORT_PDN | SSUSB_U3_PORT_DIS);
+		mtu3_clrbits(ssusb->ippc_base, SSUSB_U3_CTRL(0),
+			     SSUSB_U3_PORT_DUAL_MODE);
+	}
 }
 
 static struct clk *get_optional_clk(struct ssusb_mtk *ssusb, const char *id)
@@ -252,7 +328,11 @@ static int get_ssusb_rscs(struct platform_device *pdev, struct ssusb_mtk *ssusb)
 	int i;
 	int ret;
 
-	ssusb->vusb33 = devm_regulator_get(&pdev->dev, "vusb33");
+	ssusb->bl8000 = ssusb->mt6877 && ssusb_bl8000_phys(node);
+	ssusb->usb2_only = ssusb->bl8000 && bl8000_usb2_only;
+	if (bl8000_usb2_only && !ssusb->usb2_only)
+		dev_warn(dev, "unmatched USB layout, keeping DT speed\n");
+	ssusb->vusb33 = ssusb_supply(ssusb, "vusb33", "vusb33-supply");
 	if (IS_ERR(ssusb->vusb33)) {
 		dev_err(dev, "failed to get vusb33\n");
 		return PTR_ERR(ssusb->vusb33);
@@ -284,6 +364,11 @@ static int get_ssusb_rscs(struct platform_device *pdev, struct ssusb_mtk *ssusb)
 
 	ssusb->num_phys = of_count_phandle_with_args(node,
 			"phys", "#phy-cells");
+	/* With the exact two-entry DT contract, index 0 is USB2. All init,
+	 * mode, power and unwind loops share this count.
+	 */
+	if (ssusb->usb2_only)
+		ssusb->num_phys = 1;
 	if (ssusb->mt6877 && ssusb->num_phys < 1)
 		return -EINVAL;
 	if (ssusb->num_phys > 0) {
@@ -326,7 +411,9 @@ static int get_ssusb_rscs(struct platform_device *pdev, struct ssusb_mtk *ssusb)
 	of_property_read_u32(node, "mediatek,u3p-dis-msk",
 			     &ssusb->u3p_dis_msk);
 
-	vbus = devm_regulator_get(&pdev->dev, "vbus");
+	if (ssusb->usb2_only)
+		ssusb->u3p_dis_msk |= BIT(0);
+	vbus = ssusb_supply(ssusb, "vbus", "vbus-supply");
 	if (IS_ERR(vbus)) {
 		dev_err(dev, "failed to get vbus\n");
 		return PTR_ERR(vbus);
@@ -337,7 +424,8 @@ static int get_ssusb_rscs(struct platform_device *pdev, struct ssusb_mtk *ssusb)
 		return 0;
 
 	/* if dual-role mode is supported */
-	otg_sx->is_u3_drd = of_property_read_bool(node, "mediatek,usb3-drd");
+	otg_sx->is_u3_drd = !ssusb->usb2_only &&
+		of_property_read_bool(node, "mediatek,usb3-drd");
 	otg_sx->manual_drd_enabled =
 		of_property_read_bool(node, "enable-manual-drd");
 
@@ -481,16 +569,60 @@ static int mtu3_remove(struct platform_device *pdev)
 	return 0;
 }
 
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
 /*
- * when support dual-role mode, we reject suspend when
- * it works as device mode;
+ * The UI may blank the display on a cable. System sleep on BL8000 is
+ * only for an idle connector. Preserve the ConfigFS binding and pullup
+ * request for the next DEVICE entry. No MMIO on an already gated IP.
  */
+static int bl8000_mtu3_sleep(struct ssusb_mtk *s, bool entering)
+{
+	struct mtu3 *mtu = s->u3d;
+	unsigned long flags;
+	int ret;
+
+	spin_lock(&s->snapshot_lock);
+	if (!entering) {
+		s->sleep_held = false;
+		spin_unlock(&s->snapshot_lock);
+		return 0;
+	}
+	if (s->role_changing || s->sleep_held || s->is_host ||
+	    s->role != USB_ROLE_NONE || s->phys_on || s->clks_on) {
+		spin_unlock(&s->snapshot_lock);
+		return -EBUSY;
+	}
+	s->sleep_held = true;
+	spin_unlock(&s->snapshot_lock);
+
+	ret = bl8000_ssusb_state(s->dev, false);
+	if (!ret) {
+		spin_lock_irqsave(&mtu->lock, flags);
+		if (!mtu->gadget_driver || !mtu->softconnect)
+			ret = -ENODEV;
+		else if (mtu->g.state != USB_STATE_NOTATTACHED)
+			ret = -EBUSY;
+		spin_unlock_irqrestore(&mtu->lock, flags);
+	}
+	if (ret) {
+		spin_lock(&s->snapshot_lock);
+		s->sleep_held = false;
+		spin_unlock(&s->snapshot_lock);
+	}
+	return ret;
+}
+#endif
+
 static int __maybe_unused mtu3_suspend(struct device *dev)
 {
 	struct ssusb_mtk *ssusb = dev_get_drvdata(dev);
 
 	dev_dbg(dev, "%s\n", __func__);
 
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	if (ssusb->bl8000 && ssusb->dr_mode == USB_DR_MODE_OTG)
+		return bl8000_mtu3_sleep(ssusb, true);
+#endif
 	/* REVISIT: disconnect it for only device mode? */
 	if (!ssusb->is_host)
 		return 0;
@@ -511,6 +643,10 @@ static int __maybe_unused mtu3_resume(struct device *dev)
 
 	dev_dbg(dev, "%s\n", __func__);
 
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	if (ssusb->bl8000 && ssusb->dr_mode == USB_DR_MODE_OTG)
+		return bl8000_mtu3_sleep(ssusb, false);
+#endif
 	if (!ssusb->is_host)
 		return 0;
 

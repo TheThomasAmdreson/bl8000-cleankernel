@@ -36,12 +36,20 @@ static int event(struct tap *t, int type, int code, int v)
 int main(int argc, char **argv)
 {
     struct tap t={0};
+    struct touch_sample a,b;
     long val;
     if(argc>1) {
         untrusted=getenv("NOT_ROOT")!=NULL;
         return peripheral_cmd(argc,argv);
     }
     assert(value("a=1 current_ua=-500\n","current_ua=",&val) && val==-500);
+    assert(touch_sample_ok("running=1 step=running error=0 lit=1 epoch=1 blocked=0 contacts=0 frames=22 rejected=0\n",&a));
+    b=a;assert(!touch_sample_pair(&a,&b));
+    b.frames+=2;assert(touch_sample_pair(&a,&b));
+    b.rejected++;assert(!touch_sample_pair(&a,&b));
+    b.rejected--;b.epoch+=2;assert(!touch_sample_pair(&a,&b));
+    assert(!touch_sample_ok("running=1 step=running error=0 lit=0 epoch=1 blocked=0 contacts=0 frames=25 rejected=0\n",&b));
+    assert(!touch_sample_ok("running=1 step=running error=0 lit=1 epoch=1 blocked=1 contacts=0 frames=25 rejected=0\n",&b));
     assert(!value("a=1 current_ua=na\n","current_ua=",&val));
     assert(!value("current_ua=500x\n","current_ua=",&val));
     assert(!value("current_ua=5000000000\n","current_ua=",&val));
@@ -106,6 +114,18 @@ with tempfile.TemporaryDirectory() as tmp:
     assert 'progress' in run('charger', rc=1)
     put("kernel/bl8000_divider", "device=sc8541 id=41 enabled=0 vbus_low=0 status=00\n")
     assert 'programmed limits' in run('charger')
+    run('usb-meter', rc=1)
+    meter = put("class/power_supply/primary_chg/device/usb_meter",
+                "stage=ok error=0 blocked=0 die_c=44 vbus_uv=5000000 ibus_ua=450000 elapsed_ms=353 online=1\n")
+    for args in (('usb-meter','now'), ('usb-meter','last','again')):
+        run(*args,rc=2)
+    run('usb-meter', rc=2, root_user=False)
+    result=run('usb-meter')
+    assert '44 C' in result and '5.000 V 450.0 mA' in result and '2.250 W' in result
+    for msg in ('stage=restore error=-5 blocked=1', 'stage=conversion error=-110 blocked=0',
+                'stage=ok error=0 blocked=0 die_c=4 vbus_uv=na ibus_ua=555 online=1'):
+        meter.write_text(msg+'\n')
+        assert 'Controller input' not in run('usb-meter', rc=1)
     t = put('kernel/bl8000_touch/command')
     put('kernel/bl8000_touch/state', 'running=0 step=off error=0\n')
     put('kernel/bl8000_sensors/status', 'scp=online\n')
@@ -125,6 +145,18 @@ with tempfile.TemporaryDirectory() as tmp:
             assert not path.read_text()
             run(target, op)
             assert path.read_text() == op
+    for name in ('accel','gyro','mag','light','proximity'):
+        s.write_text('')
+        run('sensors','sample',name,rc=2,root_user=False)
+        assert not s.read_bytes()
+        run('sensors','sample',name)
+        assert s.read_text()=='sample '+name
+    s.write_text('')
+    for name in ('pressure','identify','arbitrary','stop','mag\n','light cmd'):
+        run('sensors','sample',name,rc=2)
+    assert not s.read_bytes()
+    run('sensors','stop')
+    assert s.read_text()=='stop'
     run('touch', 'test', rc=1)
     for pid in ('ffffffff', '00000000', 'ffff', '01234xyz', '12345678\n', '123456789'):
         run('touch', 'load', pid, rc=2)

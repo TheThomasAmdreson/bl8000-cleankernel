@@ -12,6 +12,7 @@
 #include <linux/fb.h>
 #include <linux/io.h>
 #include <linux/mfd/syscon.h>
+#include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
@@ -39,6 +40,13 @@ struct bl8000_pwm {
 	unsigned long rate;
 	u32 divider;
 	bool blanked;
+	bool lit;
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	bool sleeping, pm_failed;
+	u32 pm_con0, pm_con1, pm_en;
+	u32 dark_con1, dark_en;
+	int pm_level;
+#endif
 };
 
 /* The DT also describes other LED interfaces with the same label. */
@@ -137,7 +145,8 @@ static int bl8000_read_pwm(struct bl8000_pwm *bl, u32 *en, u32 *con1)
 	con0 = readl(bl->base + DISP_PWM_CON0);
 	*con1 = readl(bl->base + DISP_PWM_CON1);
 	*en = readl(bl->base + DISP_PWM_EN);
-	if (FIELD_GET(DISP_PWM_CLKDIV, con0) != bl->divider ||
+	if (con0 == U32_MAX || *con1 == U32_MAX || *en == U32_MAX ||
+	    FIELD_GET(DISP_PWM_CLKDIV, con0) != bl->divider ||
 	    FIELD_GET(DISP_PWM_PERIOD, *con1) != LK_PERIOD ||
 	    FIELD_GET(DISP_PWM_HIGH, *con1) > LK_PERIOD ||
 	    (readl(bl->base + DISP_PWM_COMMIT) & BIT(0)))
@@ -173,23 +182,32 @@ static int bl8000_get_brightness(struct backlight_device *bd)
 	int level;
 
 	mutex_lock(&bd->update_lock);
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	{
+		struct bl8000_pwm *bl = bl_get_data(bd);
+
+		level = READ_ONCE(bl->sleeping) || READ_ONCE(bl->pm_failed) ?
+			-EHOSTDOWN : bl8000_level(bl);
+	}
+#else
 	level = bl8000_level(bl_get_data(bd));
+#endif
 	mutex_unlock(&bd->update_lock);
 	return level;
 }
 
-static int bl8000_pwm_set(struct bl8000_pwm *bl, unsigned int level)
+static int bl8000_program_width(struct bl8000_pwm *bl, u32 width)
 {
-	u32 en, con1, commit, width;
+	u32 en, con1, commit;
+	bool enable = !!width;
 	int ret;
 
-	if (level > BL_MAX)
+	if (width > LK_PERIOD)
 		return -EINVAL;
 	ret = bl8000_read_pwm(bl, &en, &con1);
 	if (ret)
 		return ret;
-	width = bl8000_width(level);
-	if (!!(en & BIT(0)) == !!level &&
+	if (!!(en & BIT(0)) == enable &&
 	    FIELD_GET(DISP_PWM_HIGH, con1) == width)
 		return 0;
 
@@ -198,18 +216,25 @@ static int bl8000_pwm_set(struct bl8000_pwm *bl, unsigned int level)
 	writel(commit, bl->base + DISP_PWM_COMMIT);
 	con1 = (con1 & ~DISP_PWM_HIGH) | FIELD_PREP(DISP_PWM_HIGH, width);
 	writel(con1, bl->base + DISP_PWM_CON1);
-	if (!!(en & BIT(0)) != !!level)
-		writel(level ? en | BIT(0) : en & ~BIT(0),
+	if (!!(en & BIT(0)) != enable)
+		writel(enable ? en | BIT(0) : en & ~BIT(0),
 		       bl->base + DISP_PWM_EN);
 	writel(commit | BIT(0), bl->base + DISP_PWM_COMMIT);
 	writel(commit, bl->base + DISP_PWM_COMMIT);
 	ret = bl8000_read_pwm(bl, &en, &con1);
 	if (ret)
 		return ret;
-	if (!!(en & BIT(0)) != !!level ||
+	if (!!(en & BIT(0)) != enable ||
 	    FIELD_GET(DISP_PWM_HIGH, con1) != width)
 		return -EIO;
 	return 0;
+}
+
+static int bl8000_pwm_set(struct bl8000_pwm *bl, unsigned int level)
+{
+	if (level > BL_MAX)
+		return -EINVAL;
+	return bl8000_program_width(bl, bl8000_width(level));
 }
 
 static int bl8000_fade(struct bl8000_pwm *bl, int from, int to)
@@ -267,19 +292,61 @@ static int bl8000_apply_level(struct backlight_device *bd)
 	return bl8000_pwm_set(bl, level);
 }
 
+/* Backlight callbacks hold update_lock before this lock. Refresh never
+ * takes update_lock or the backlight core's ops_lock. Both orders reach
+ * link_lock only after the entire fade has been excluded.
+ */
+static DEFINE_MUTEX(light_lock);
+static struct bl8000_pwm *main_pwm;
+
+int bl8000_light_begin(void)
+{
+	int ret = -ENODEV;
+
+	if (!mutex_trylock(&light_lock))
+		return -EBUSY;
+	if (main_pwm) {
+		ret = !main_pwm->lit || main_pwm->blanked ? 0 :
+			bl8000_level(main_pwm);
+		if (ret > 0)
+			return 0;
+		if (!ret)
+			ret = -EAGAIN;
+	}
+	mutex_unlock(&light_lock);
+	return ret;
+}
+
+void bl8000_light_end(void)
+{
+	mutex_unlock(&light_lock);
+}
+
 static int bl8000_update_status(struct backlight_device *bd)
 {
+	struct bl8000_pwm *bl = bl_get_data(bd);
 	int ret;
 
-#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI
+	mutex_lock(&light_lock);
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	if (bl->sleeping || bl->pm_failed) {
+		mutex_unlock(&light_lock);
+		return -EHOSTDOWN;
+	}
+#endif
+#if defined(CONFIG_TOUCHSCREEN_BL8000_ILI) || \
+	defined(CONFIG_TOUCHSCREEN_BL8000_ILI_LEGACY)
 	if (bd->props.power != FB_BLANK_UNBLANK || !bd->props.brightness)
 		bl8000_touch_screen(false);
 #endif
 	ret = bl8000_apply_level(bd);
-#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI
-	bl8000_touch_screen(!ret && bd->props.power == FB_BLANK_UNBLANK &&
-			    bd->props.brightness > 0);
+	bl->lit = !ret && bd->props.power == FB_BLANK_UNBLANK &&
+		  bd->props.brightness > 0;
+#if defined(CONFIG_TOUCHSCREEN_BL8000_ILI) || \
+	defined(CONFIG_TOUCHSCREEN_BL8000_ILI_LEGACY)
+	bl8000_touch_screen(bl->lit);
 #endif
+	mutex_unlock(&light_lock);
 	return ret;
 }
 
@@ -299,6 +366,10 @@ static void bl8000_put_clocks(void *data)
 {
 	struct bl8000_pwm *bl = data;
 
+	mutex_lock(&light_lock);
+	if (main_pwm == bl)
+		main_pwm = NULL;
+	mutex_unlock(&light_lock);
 	clk_disable_unprepare(bl->mm);
 	clk_disable_unprepare(bl->main);
 }
@@ -374,13 +445,18 @@ static int bl8000_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	bl->lit = props.brightness > 0;
 	bd = devm_backlight_device_register(dev, "bl8000", dev, bl,
 					    &bl8000_ops, &props);
 	if (IS_ERR(bd))
 		return PTR_ERR(bd);
-#ifdef CONFIG_TOUCHSCREEN_BL8000_ILI
-	bl8000_touch_screen(props.brightness > 0);
+	mutex_lock(&light_lock);
+	main_pwm = bl;
+#if defined(CONFIG_TOUCHSCREEN_BL8000_ILI) || \
+	defined(CONFIG_TOUCHSCREEN_BL8000_ILI_LEGACY)
+	bl8000_touch_screen(bl->lit);
 #endif
+	mutex_unlock(&light_lock);
 	dev_info(dev, "LK PWM %s %lu Hz, divisor %u, level %d/255\n",
 		 __clk_get_name(bl->parent), bl->rate, bl->divider + 1,
 		 props.brightness);
@@ -408,3 +484,137 @@ int __init bl8000_backlight_register(void)
 {
 	return platform_driver_register(&bl8000_driver);
 }
+
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+/* A system blank is temporary. Keep the user's brightness, bl_power and
+ * DCS state unchanged. LK's actual 10-bit duty may not be a canonical
+ * value in our 8-bit brightness conversion.
+ */
+static int bl8000_restore_pwm(struct bl8000_pwm *bl)
+{
+	u32 en, con1, width = FIELD_GET(DISP_PWM_HIGH, bl->pm_con1);
+	int ret;
+
+	lockdep_assert_held(&light_lock);
+	ret = bl8000_read_pwm(bl, &en, &con1);
+	if (ret)
+		return ret;
+	if (readl(bl->base + DISP_PWM_CON0) != bl->pm_con0 ||
+	    (en & ~BIT(0)) != (bl->pm_en & ~BIT(0)) ||
+	    (con1 & ~DISP_PWM_HIGH) != (bl->pm_con1 & ~DISP_PWM_HIGH))
+		return -ESTALE;
+	if (bl->pm_level) {
+		ret = bl8000_level(bl);
+		if (ret < 0)
+			return ret;
+		ret = bl8000_fade(bl, ret, bl->pm_level);
+		if (!ret && width != bl8000_width(bl->pm_level))
+			ret = bl8000_program_width(bl, width);
+		if (ret) {
+			/* A partially completed fade-in must not leave PWM
+			 * driving a duty which userspace cannot turn off.
+			 */
+			int blank = bl8000_pwm_set(bl, 0);
+
+			if (blank)
+				pr_err("BL8000: PWM restore %d, blank %d\n",
+				       ret, blank);
+			return ret;
+		}
+		ret = bl8000_read_pwm(bl, &en, &con1);
+		if (ret)
+			return ret;
+	}
+	return en == bl->pm_en && con1 == bl->pm_con1 ? 0 : -EIO;
+}
+
+int bl8000_light_suspend(unsigned int *level)
+{
+	struct bl8000_pwm *bl;
+	int ret = -ENODEV;
+
+	mutex_lock(&light_lock);
+	bl = main_pwm;
+	if (!bl)
+		goto out;
+	if (bl->sleeping || bl->pm_failed) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = bl8000_read_pwm(bl, &bl->pm_en, &bl->pm_con1);
+	if (ret)
+		goto out;
+	bl->pm_con0 = readl(bl->base + DISP_PWM_CON0);
+	ret = bl8000_level(bl);
+	if (ret < 0)
+		goto out;
+	if (!!ret != bl->lit || (bl->blanked && ret)) {
+		ret = -ESTALE;
+		goto out;
+	}
+	bl->pm_level = ret;
+	*level = ret;
+	WRITE_ONCE(bl->sleeping, true);
+	bl->lit = false;
+	ret = bl->pm_level ? bl8000_fade(bl, bl->pm_level, 0) : 0;
+	if (!ret)
+		ret = bl8000_read_pwm(bl, &bl->dark_en, &bl->dark_con1);
+	if (!ret && (bl->dark_en & BIT(0)) &&
+	    FIELD_GET(DISP_PWM_HIGH, bl->dark_con1))
+		ret = -EIO;
+	if (ret) {
+		/* No system sleep has taken place. Undo a partial fade only
+		 * if the channel and its clock have kept their configuration.
+		 */
+		int undo = bl8000_restore_pwm(bl);
+
+		bl->lit = !undo && bl->pm_level > 0;
+		WRITE_ONCE(bl->pm_failed, !!undo);
+		WRITE_ONCE(bl->sleeping, false);
+		if (undo) {
+#if defined(CONFIG_TOUCHSCREEN_BL8000_ILI) || \
+	defined(CONFIG_TOUCHSCREEN_BL8000_ILI_LEGACY)
+			bl8000_touch_screen(false);
+#endif
+			pr_err("BL8000: PWM blank failed %d, rollback %d\n",
+			       ret, undo);
+			ret = undo;
+		}
+	}
+out:
+	mutex_unlock(&light_lock);
+	return ret;
+}
+
+int bl8000_light_resume(bool retained)
+{
+	struct bl8000_pwm *bl;
+	u32 en, con1;
+	int ret = -ENODEV;
+
+	mutex_lock(&light_lock);
+	bl = main_pwm;
+	if (!bl)
+		goto out;
+	if (!bl->sleeping) {
+		ret = -EINVAL;
+		goto out;
+	}
+	/* Never write a remembered duty into a reset or reparented PWM. */
+	ret = retained ? bl8000_read_pwm(bl, &en, &con1) : -ENOLINK;
+	if (!ret && (en != bl->dark_en || con1 != bl->dark_con1))
+		ret = -ESTALE;
+	if (!ret)
+		ret = bl8000_restore_pwm(bl);
+	bl->lit = !ret && bl->pm_level > 0;
+	WRITE_ONCE(bl->pm_failed, !!ret);
+	WRITE_ONCE(bl->sleeping, false);
+#if defined(CONFIG_TOUCHSCREEN_BL8000_ILI) || \
+	defined(CONFIG_TOUCHSCREEN_BL8000_ILI_LEGACY)
+	bl8000_touch_screen(bl->lit);
+#endif
+out:
+	mutex_unlock(&light_lock);
+	return ret;
+}
+#endif

@@ -69,7 +69,7 @@ else
         mode=acm
     fi
     put "$g/strings/0x409/manufacturer" Blackview || exit 1
-    put "$g/strings/0x409/product" "BL8000 Alpine 0.5" || exit 1
+    put "$g/strings/0x409/product" "BL8000 Alpine $(/sbin/phone release)" || exit 1
     link "$g/functions/acm.gs0" "$c/acm.gs0" || exit 1
 
     if [ "$mode" != acm ] && ! bind_net; then
@@ -94,6 +94,13 @@ if [ "$mode" = acm ]; then exit 0; fi
 # Do not detach a working ACM console if interface configuration fails.
 for attempt in 1 2 3 4 5; do
     nic=$(cat "$f/ifname")
+    # Only the isolated IPv4 /30 belongs on the lab link. Enabling
+    # cellular IPv6 must not accept a default route from the cable.
+    case "$nic" in ''|*[!a-zA-Z0-9_-]*) sleep 1; continue ;; esac
+    v6=/proc/sys/net/ipv6/conf/$nic/disable_ipv6
+    if [ -e "$v6" ]; then
+        echo 1 > "$v6" && [ "$(cat "$v6")" = 1 ] || { sleep 1; continue; }
+    fi
     if [ -n "$nic" ] && [ -e "/sys/class/net/$nic" ] &&
         ip addr replace 192.168.77.2/30 dev "$nic" &&
         ip link set "$nic" up; then

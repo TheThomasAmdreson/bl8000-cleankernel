@@ -25,6 +25,7 @@
 #include "../pinconf.h"
 #include "../pinctrl-utils.h"
 #include "mtk-eint.h"
+#include <linux/irq.h>
 
 enum mt6877_field {
 	MT6877_MODE = 0, MT6877_DIR, MT6877_DI, MT6877_DO, MT6877_SR,
@@ -724,8 +725,44 @@ static int mtk_paris_pinctrl_probe(struct platform_device *pdev)
 static int mt6877_eint_suspend(struct device *dev)
 {
 	struct mt6877_ctrl *ctl = dev_get_drvdata(dev);
+	struct mtk_eint *eint = &ctl->eint;
+	struct irq_data *parent;
+	unsigned long flags;
+	u32 usb = 0;
+	bool ok;
+	int ret;
 
-	return mtk_eint_do_suspend(&ctl->eint);
+	if (!IS_ENABLED(CONFIG_BL8000_SYSTEM_SLEEP))
+		return mtk_eint_do_suspend(eint);
+
+	/* factory.dts: GIC SPI 256, EINT 122 for both Power and RTC,
+	 * EINT 4 for the PMU and 5 for TCPC. Verify the actual bank
+	 * masks after .noirq writes. Reading MASK does not clear status.
+	 */
+	parent = irq_get_irq_data(eint->irq);
+	if (!parent || irqd_to_hwirq(parent) != 256 + 32 ||
+	    irqd_irq_disabled(parent) || eint->hw->ports < 4 ||
+	    eint->hw->ap_num <= 122)
+		return -ENODEV;
+	if (IS_ENABLED(CONFIG_MFD_MT6360_PMU))
+		usb |= BIT(4);
+	if (IS_ENABLED(CONFIG_TCPC_MT6360))
+		usb |= BIT(5);
+	ret = mtk_eint_do_suspend(eint);
+	if (ret)
+		return ret;
+	raw_spin_lock_irqsave(&eint->mask_lock, flags);
+	ok = (eint->wake_mask[0] & usb) == usb &&
+	     (eint->wake_mask[3] & BIT(26)) &&
+	     !(readl(eint->base + eint->regs->mask) & usb) &&
+	     !(readl(eint->base + eint->regs->mask + 12) & BIT(26));
+	raw_spin_unlock_irqrestore(&eint->mask_lock, flags);
+	if (!ok) {
+		/* A failed .suspend_noirq has no paired .resume_noirq. */
+		mtk_eint_do_resume(eint);
+		return -EBUSY;
+	}
+	return 0;
 }
 
 static int mt6877_eint_resume(struct device *dev)

@@ -56,14 +56,19 @@ def test_profile():
     for bad in (evidence(0), evidence(0xffffffff), evidence(0x98820001), evidence(0x1234aaaa),
                 report[:-20], report + report, b"", b"\xff"):
         reject(ili_profile.panel_id, bad)
-    config = "".join(f"CONFIG_{n}=y\n" for n in check_image.REQUIRED).encode()
-    full = config + (b'CONFIG_LOCALVERSION="-bl8000-0.5-iram"\nCONFIG_CRC32=y\n'
+    common = "".join(f"CONFIG_{n}=y\n" for n in check_image.REQUIRED).encode()
+    common += b"CONFIG_MTK_MD1_SUPPORT=25\n"
+    config = common + "".join(f"CONFIG_{n}=y\n" for n in check_image.SPI_TOUCH).encode()
+    config += f'CONFIG_LOCALVERSION="-bl8000-{check_image.RELEASE}"\n'.encode()
+    full = common + f'CONFIG_LOCALVERSION="-bl8000-{check_image.RELEASE}-iram"\n'.encode() + (b'CONFIG_TOUCHSCREEN_BL8000_ILI=y\n'
                      b'CONFIG_TOUCHSCREEN_BL8000_ILI_IRAM=y\n')
     check_image.check_profile(config)
     check_image.check_profile(full, True)
     reject(check_image.check_profile, full)
     reject(check_image.check_profile, config, True)
     reject(check_image.check_profile, full.replace(b'CONFIG_CRC32=y', b''), True)
+    reject(check_image.check_profile, full + b'CONFIG_SPI_MT65XX=y\n', True)
+    reject(check_image.check_profile, full + b'CONFIG_TOUCHSCREEN_BL8000_ILI_LEGACY=y\n', True)
     reject(check_image.check_iram, b"kernel" + ili_profile.MAGIC, None)
     print("IRAM profile: clean builds, wrong PID families, partial/duplicate reports passed.")
 

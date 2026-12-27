@@ -5,6 +5,7 @@
  * This driver does not configure charge limits, boost or fast charging.
  */
 #include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -12,14 +13,18 @@
 #include <linux/phy/phy.h>
 #include <linux/phy/phy-mtk-tphy.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/power/mt6360-bc12.h>
 #include <linux/power_supply.h>
 #include <linux/slab.h>
 #include <linux/sysfs.h>
+#include <linux/timekeeping.h>
 #include <linux/workqueue.h>
 #include <asm/unaligned.h>
 
 #include "mt6360_pmu.h"
+#include "mt6360-bc12-internal.h"
+#include "bl8000-power-internal.h"
 
 #define MT6360_CHG_CTRL1		0x11
 #define MT6360_USB_CTRL1		0x22
@@ -32,25 +37,6 @@
 #define MT6360_CHRDET_EXT		BIT(4)
 #define MT6360_CDP_CHECKS		200
 #define MT6360_CDP_INTERVAL_MS		100
-
-struct mt6360_bc12 {
-	struct device *dev;
-	struct mt6360_pmu *pmu;
-	struct phy *usb2;
-	struct power_supply *psy;
-	struct power_supply_desc desc;
-	struct mutex lock;
-	struct delayed_work ready_work;
-	unsigned int checks;
-	bool attach;
-	bool online;
-	bool usbchgen;
-	bool reset_failed;
-	bool chrdet_ext;
-	int detected;
-	bool removing;
-	enum mt6360_charger_type type;
-};
 
 /*
  * Explicit diagnostic only. Image +86fff8 and +87018c read 0x4a,
@@ -106,9 +92,21 @@ static ssize_t cable_state_show(struct device *dev,
 static struct device_attribute dev_attr_cable_state =
 	__ATTR_RO_MODE(cable_state, 0400);
 
+static ssize_t sleep_state_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct mt6360_bc12 *bc = dev_get_drvdata(dev);
+
+	return bc ? mt6360_pmu_sleep_state(bc->pmu, buf) : -ENODEV;
+}
+
+static struct device_attribute dev_attr_sleep_state =
+	__ATTR_RO_MODE(sleep_state, 0400);
+
 static struct attribute *mt6360_diag_attrs[] = {
 	&dev_attr_chg_state.attr,
 	&dev_attr_cable_state.attr,
+	&dev_attr_sleep_state.attr,
 	NULL,
 };
 
@@ -161,6 +159,9 @@ static ssize_t power_state_show(struct device *dev,
 	unsigned int i, code;
 	char ichg[12], mivr[12], cv[12];
 	int before, ret;
+#ifdef CONFIG_BL8000_POWER
+	int epoch;
+#endif
 
 	if (!bc)
 		return -ENODEV;
@@ -170,6 +171,12 @@ static ssize_t power_state_show(struct device *dev,
 		ret = -ENODEV;
 		goto out;
 	}
+#ifdef CONFIG_BL8000_POWER
+	/* The PMU increments this before dispatching a nested IRQ, even
+	 * while the presence update is waiting to acquire bc->lock.
+	 */
+	epoch = bl8000_input_epoch(bc->pmu);
+#endif
 	before = READ_ONCE(bc->detected);
 	for (i = 0; i < ARRAY_SIZE(mt6360_power_regs); i++) {
 		ret = mt6360_pmu_reg_read(bc->pmu, mt6360_power_regs[i]);
@@ -180,6 +187,12 @@ static ssize_t power_state_show(struct device *dev,
 			ret = -EAGAIN;
 			goto out;
 		}
+#ifdef CONFIG_BL8000_POWER
+		if (bl8000_input_epoch(bc->pmu) != epoch) {
+			ret = -EAGAIN;
+			goto out;
+		}
+#endif
 	}
 	mutex_unlock(&bc->lock);
 
@@ -306,6 +319,9 @@ static int mt6360_report(struct mt6360_bc12 *bc, bool online,
 
 	bc->online = online;
 	WRITE_ONCE(bc->type, type);
+#ifdef CONFIG_BL8000_POWER
+	bl8000_power_cable_changed(bc);
+#endif
 	WRITE_ONCE(bc->desc.type, mt6360_supply_type(type));
 	charger = power_supply_get_by_name("charger");
 	if (charger) {
@@ -477,6 +493,8 @@ static int mt6360_chgdet_post_process(struct mt6360_bc12 *bc)
 	return mt6360_report(bc, true, type);
 }
 
+static int mt6360_refresh_chrdet(struct mt6360_bc12 *bc, bool edge);
+
 int mt6360_enable_chg_type_det(struct device *dev, bool enable)
 {
 	struct mt6360_bc12 *bc;
@@ -501,10 +519,26 @@ int mt6360_enable_chg_type_det(struct device *dev, bool enable)
 	mutex_lock(&bc->lock);
 	if (bc->removing) {
 		ret = -ENODEV;
+#ifdef CONFIG_BL8000_POWER
+	} else if (bc->sleeping) {
+		/* A stale detector thread must not reconnect the T-PHY after
+		 * the child DPM callback. A disabled detector needs no reset.
+		 */
+		if (enable) {
+			pm_wakeup_hard_event(dev);
+			ret = -EBUSY;
+		}
+	} else if (enable && bc->claimed) {
+		/* A source must not classify its own VBUS as a charger. */
+		ret = -EBUSY;
+#endif
 	} else if (enable && bc->reset_failed) {
 		ret = -EIO;
 	} else if (bc->attach != enable || bc->reset_failed) {
 		bc->attach = enable;
+#ifdef CONFIG_BL8000_POWER
+		bl8000_power_cable_changed(bc);
+#endif
 		if (enable) {
 			ret = mt6360_chgdet_pre_process(bc);
 			if (ret && !bc->online) {
@@ -527,6 +561,9 @@ int mt6360_enable_chg_type_det(struct device *dev, bool enable)
 			mutex_lock(&bc->lock);
 			bc->reset_failed = true;
 			mutex_unlock(&bc->lock);
+		} else if (IS_ENABLED(CONFIG_BL8000_SYSTEM_SLEEP)) {
+			/* The PMU edge can precede the final USB role teardown. */
+			mt6360_refresh_chrdet(bc, false);
 		}
 	}
 out:
@@ -549,28 +586,89 @@ static irqreturn_t mt6360_pmu_attachi_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/* Serialize the live level with an IRQ that may have been replayed
+ * between PMU resume and charger resume. Reading CHRDET alone must
+ * never initiate detection or overwrite a newer edge.
+ */
+static int mt6360_refresh_chrdet(struct mt6360_bc12 *bc, bool edge)
+{
+	bool changed;
+	int status, detected;
+
+	mutex_lock(&bc->lock);
+	status = mt6360_pmu_reg_read(bc->pmu, MT6360_CHRDET_STATUS);
+	if (status == 0xff)
+		status = -EIO;
+	detected = status < 0 ? status : !!(status & MT6360_CHRDET_EXT);
+	changed = bc->detected != detected;
+	WRITE_ONCE(bc->detected, detected);
+	if (status >= 0)
+		bc->chrdet_ext = detected;
+#ifdef CONFIG_BL8000_POWER
+	if (changed || edge)
+		bl8000_power_cable_changed(bc);
+	if (edge && bc->sleeping)
+		pm_wakeup_hard_event(bc->dev);
+#endif
+	mutex_unlock(&bc->lock);
+	if (changed || edge)
+		sysfs_notify(&bc->dev->kobj, NULL, "cable_state");
+	return status < 0 ? status : 0;
+}
+
 static irqreturn_t mt6360_pmu_chrdet_ext_evt_handler(int irq, void *data)
 {
 	struct mt6360_bc12 *bc = data;
-	bool present;
-	int status;
+	int ret = mt6360_refresh_chrdet(bc, true);
 
-	status = mt6360_pmu_reg_read(bc->pmu, MT6360_CHRDET_STATUS);
-	WRITE_ONCE(bc->detected, status < 0 ? status :
-		   !!(status & MT6360_CHRDET_EXT));
-	sysfs_notify(&bc->dev->kobj, NULL, "cable_state");
-	if (status < 0) {
-		dev_err_ratelimited(bc->dev, "CHRDET read failed: %d\n", status);
-		return IRQ_HANDLED;
-	}
-	present = !!(status & MT6360_CHRDET_EXT);
-	if (present != bc->chrdet_ext) {
-		bc->chrdet_ext = present;
-		dev_dbg(bc->dev, "CHRDET_EXT = %d\n", present);
-	}
-	/* This event does not replace a Type-C attachment notification. */
+	if (ret)
+		dev_err_ratelimited(bc->dev, "CHRDET read failed: %d\n", ret);
 	return IRQ_HANDLED;
 }
+
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+/*
+ * Image +0x87138c..0x8713ec. Read only the regulation flag. The PMU
+ * owns its thermal protection. An IRQ is not a temperature measurement.
+ */
+static irqreturn_t mt6360_pmu_chg_treg_evt_handler(int irq, void *data)
+{
+	struct mt6360_bc12 *bc = data;
+	int state;
+
+	mutex_lock(&bc->lock);
+	state = mt6360_pmu_reg_read(bc->pmu, mt6360_power_regs[PWR_STAT1]);
+	bc->last_treg_ns = state < 0 || (state & BIT(4)) ? ktime_get_boot_ns() : 0;
+	if (bc->sleeping)
+		pm_wakeup_hard_event(bc->dev);
+	mutex_unlock(&bc->lock);
+	if (state < 0 || (state & BIT(4)))
+		dev_warn_ratelimited(bc->dev, "charger thermal status: %d\n", state);
+	sysfs_notify(&bc->dev->kobj, NULL, "power_state");
+	return IRQ_HANDLED;
+}
+
+/* The additional sleep prerequisite must never remove a working
+ * BC1.2 and ACM path when its DT resource or handler is unavailable.
+ */
+static void mt6360_treg_register(struct platform_device *pdev,
+				 struct mt6360_bc12 *bc)
+{
+	int irq = platform_get_irq_byname(pdev, "chg_treg_evt");
+	struct irq_data *line = irq > 0 ? irq_get_irq_data(irq) : NULL;
+	int ret;
+
+	if (!line || irqd_to_hwirq(line) != 4) {
+		dev_warn(bc->dev, "missing charger TREG IRQ, sleep disabled\n");
+		return;
+	}
+	ret = devm_request_threaded_irq(bc->dev, irq, NULL,
+				       mt6360_pmu_chg_treg_evt_handler,
+				       IRQF_TRIGGER_FALLING, "chg_treg_evt", bc);
+	if (ret)
+		dev_warn(bc->dev, "charger TREG IRQ failed: %d\n", ret);
+}
+#endif
 
 static irqreturn_t mt6360_pmu_wdtmri_handler(int irq, void *data)
 {
@@ -578,7 +676,11 @@ static irqreturn_t mt6360_pmu_wdtmri_handler(int irq, void *data)
 	int ret;
 
 	/* Reading CHG_CTRL1 services the PMU watchdog. Do not change its mode. */
+#ifdef CONFIG_BL8000_POWER_LAB
+	ret = bl8000_power_service_wdt(bc);
+#else
 	ret = mt6360_pmu_reg_read(bc->pmu, MT6360_CHG_CTRL1);
+#endif
 	if (ret < 0)
 		dev_err_ratelimited(bc->dev, "charger watchdog read failed: %d\n",
 				    ret);
@@ -652,10 +754,16 @@ static int mt6360_pmu_chg_probe(struct platform_device *pdev)
 			return ret;
 	}
 
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	mt6360_treg_register(pdev, bc);
+#endif
 	bc->psy = devm_power_supply_register(dev, &bc->desc, &cfg);
 	if (IS_ERR(bc->psy))
 		return PTR_ERR(bc->psy);
 	device_init_wakeup(dev, true);
+#ifdef CONFIG_BL8000_POWER
+	bl8000_power_register(bc);
+#endif
 	ret = devm_device_add_group(dev, &mt6360_diag_group);
 	if (ret)
 		dev_warn(dev, "charger diagnostics unavailable (%d)\n", ret);
@@ -670,6 +778,9 @@ static int mt6360_pmu_chg_remove(struct platform_device *pdev)
 {
 	struct mt6360_bc12 *bc = platform_get_drvdata(pdev);
 
+#ifdef CONFIG_BL8000_POWER
+	bl8000_power_unregister(bc);
+#endif
 	mutex_lock(&bc->lock);
 	bc->removing = true;
 	bc->attach = false;
@@ -681,6 +792,61 @@ static int mt6360_pmu_chg_remove(struct platform_device *pdev)
 	return 0;
 }
 
+int mt6360_bc12_suspend_ready(struct device *dev)
+{
+	struct mt6360_bc12 *bc;
+	int ret = -ENODEV;
+
+	if (!dev || !of_device_is_compatible(dev->of_node,
+					     "mediatek,mt6360_pmu_chg"))
+		return -ENODEV;
+	if (!device_trylock(dev))
+		return -EBUSY;
+	bc = dev_get_drvdata(dev);
+	if (bc && device_is_bound(dev)) {
+		ret = mt6360_pmu_suspend_ready(bc->pmu);
+#ifdef CONFIG_BL8000_POWER
+		if (!ret)
+			ret = bl8000_power_suspend_ready(bc);
+#else
+		ret = -ENODEV;
+#endif
+	}
+	device_unlock(dev);
+	return ret;
+}
+
+#ifdef CONFIG_BL8000_POWER
+static int __maybe_unused mt6360_bc12_suspend(struct device *dev)
+{
+	struct mt6360_bc12 *bc = dev_get_drvdata(dev);
+	int ret = 0;
+
+	if (IS_ENABLED(CONFIG_BL8000_SYSTEM_SLEEP))
+		ret = mt6360_pmu_suspend_ready(bc->pmu);
+	return ret ?: bl8000_power_suspend_event(bc);
+}
+
+static int __maybe_unused mt6360_bc12_resume(struct device *dev)
+{
+	struct mt6360_bc12 *bc = dev_get_drvdata(dev);
+	int ret = 0;
+
+	if (IS_ENABLED(CONFIG_BL8000_SYSTEM_SLEEP))
+		ret = mt6360_refresh_chrdet(bc, false);
+	bl8000_power_resume_event(bc);
+	return ret;
+}
+
+static SIMPLE_DEV_PM_OPS(mt6360_bc12_pm, mt6360_bc12_suspend,
+			 mt6360_bc12_resume);
+
+static void mt6360_bc12_shutdown(struct platform_device *pdev)
+{
+	bl8000_power_unregister(platform_get_drvdata(pdev));
+}
+#endif
+
 static const struct of_device_id mt6360_pmu_chg_of_id[] = {
 	{ .compatible = "mediatek,mt6360_pmu_chg" },
 	{}
@@ -690,9 +856,15 @@ MODULE_DEVICE_TABLE(of, mt6360_pmu_chg_of_id);
 static struct platform_driver mt6360_pmu_chg_driver = {
 	.probe = mt6360_pmu_chg_probe,
 	.remove = mt6360_pmu_chg_remove,
+#ifdef CONFIG_BL8000_POWER
+	.shutdown = mt6360_bc12_shutdown,
+#endif
 	.driver = {
 		.name = "mt6360_pmu_chg",
 		.of_match_table = mt6360_pmu_chg_of_id,
+#ifdef CONFIG_BL8000_POWER
+		.pm = &mt6360_bc12_pm,
+#endif
 	},
 };
 module_platform_driver(mt6360_pmu_chg_driver);

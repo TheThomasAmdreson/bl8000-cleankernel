@@ -295,27 +295,67 @@ int mt6877_dvfsrc_check_scp(unsigned int gear)
 	return ret;
 }
 
-/* PM QoS success means that a request was queued. Report the aggregate
- * hardware fields separately, without initiating a level transition.
+static unsigned int isp_hrt_level(struct mt6877_dvfsrc *rc, u32 bw)
+{
+	bool variant = rc->rsv & GENMASK(21, 20);
+
+	if (bw < 1920)
+		return 7;
+	if (bw < 2880)
+		return 6;
+	if (bw < 3840)
+		return 5;
+	if (bw < 4478)
+		return 4;
+	if (bw < 6400)
+		return 3;
+	if (bw < (variant ? 9407 : 10452))
+		return 2;
+	return bw < (variant ? 11432 : 12627);
+}
+
+/* A PM QoS request can outlive a failed or pending transition. Sample
+ * LEVEL on both sides of the requests and reject ambiguous bitmaps. Keep
+ * the raw registers available to observers during a hardware transition.
  */
 int mt6877_dvfsrc_display_status(struct mt6877_display_status *status)
 {
 	/* Paired with publication after a complete controller probe. */
 	struct mt6877_dvfsrc *rc = smp_load_acquire(&controller);
+	u32 target, level;
+	unsigned int index;
 	int ret = 0;
 
+	*status = (struct mt6877_display_status){
+		.vcore_opp = -1, .ddr_opp = -1, .hrt_opp = -1,
+	};
 	if (!rc)
 		return READ_ONCE(controller_error);
 	mutex_lock(&rc->lock);
 	if (!rc->enabled) {
 		ret = -ENODEV;
-	} else {
-		status->srt_units = readl(rc->base + 0x26c) & 0xff;
-		status->hrt_units = readl(rc->base + 0x290) & 0x3ff;
-		status->request = readl(rc->base + DVFS_REQ);
-		status->level = readl(rc->base + DVFS_LEVEL);
-		status->target = readl(rc->base + DVFS_TARGET);
+		goto out;
 	}
+	target = readl(rc->base + DVFS_TARGET);
+	level = readl(rc->base + DVFS_LEVEL);
+	status->srt_units = readl(rc->base + 0x26c) & 0xff;
+	status->hrt_units = readl(rc->base + 0x290) & 0x3ff;
+	status->request = readl(rc->base + DVFS_REQ);
+	status->level = readl(rc->base + DVFS_LEVEL);
+	status->target = readl(rc->base + DVFS_TARGET);
+	status->forced = rc->forced;
+	if (target || status->target || level != status->level ||
+	    !level || (level & (level - 1)))
+		goto out;
+	index = __ffs(level);
+	if (index >= ARRAY_SIZE(level_map))
+		goto out;
+	status->vcore_opp = level_map[index].vcore;
+	status->ddr_opp = level_map[index].ddr;
+	/* Same HRT encoding and OPP table as commit_data(), case 12. */
+	if (status->hrt_units != 0x3ff)
+		status->hrt_opp = isp_hrt_level(rc, status->hrt_units * 30);
+out:
 	mutex_unlock(&rc->lock);
 	return ret;
 }
@@ -342,25 +382,6 @@ static int dvfs_force(struct mt6877_dvfsrc *rc, u32 target, bool wait)
 	}
 	writel(0, rc->base + DVFS_FORCE);
 	return ret;
-}
-
-static unsigned int isp_hrt_level(struct mt6877_dvfsrc *rc, u32 bw)
-{
-	bool variant = rc->rsv & GENMASK(21, 20);
-
-	if (bw < 1920)
-		return 7;
-	if (bw < 2880)
-		return 6;
-	if (bw < 3840)
-		return 5;
-	if (bw < 4478)
-		return 4;
-	if (bw < 6400)
-		return 3;
-	if (bw < (variant ? 9407 : 10452))
-		return 2;
-	return bw < (variant ? 11432 : 12627);
 }
 
 static int commit_data(struct mt6877_dvfsrc *rc, u8 request, s32 value, bool wait)

@@ -231,6 +231,14 @@ int ssusb_host_init(struct ssusb_mtk *ssusb, struct device_node *parent_dn)
 
 	ssusb_host_setup(ssusb);
 
+	/* The boot-time HOST selector is immediately unwound by role
+	 * registration. Do not create a real HCD for this temporary state.
+	 * A checked source session creates the child in ssusb_role_enter().
+	 */
+	if (IS_ENABLED(CONFIG_BL8000_PORT_LAB) && ssusb->mt6877 &&
+	    ssusb->dr_mode == USB_DR_MODE_OTG)
+		return 0;
+
 	ret = of_platform_populate(parent_dn, NULL, NULL, parent_dev);
 	if (ret) {
 		of_platform_depopulate(parent_dev);

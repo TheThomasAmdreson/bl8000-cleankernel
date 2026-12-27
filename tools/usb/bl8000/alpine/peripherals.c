@@ -21,6 +21,7 @@
 #define HUB BL_TEST_ROOT "/sys/kernel/bl8000_sensors/"
 #define BAT BL_TEST_ROOT "/sys/class/power_supply/mt6359p-battery/device/sample"
 #define CHG BL_TEST_ROOT "/sys/class/power_supply/primary_chg/device/power_state"
+#define METER BL_TEST_ROOT "/sys/class/power_supply/primary_chg/device/usb_meter"
 #define DIVIDER BL_TEST_ROOT "/sys/kernel/bl8000_divider"
 #define PANEL_NAME "BL8000 Ilitek main"
 
@@ -209,16 +210,46 @@ static int input_step(struct tap *t, const struct input_event *e)
 	return 0;
 }
 
+struct touch_sample {
+	long epoch, rejected, frames;
+};
+
+static bool touch_sample_ok(const char *text, struct touch_sample *s)
+{
+	long blocked, contacts;
+
+	return !strncmp(text, "running=1 step=running error=0 lit=1 ",
+			sizeof("running=1 step=running error=0 lit=1 ") - 1) &&
+		value(text, "blocked=", &blocked) && !blocked &&
+		value(text, "contacts=", &contacts) && !contacts &&
+		value(text, "epoch=", &s->epoch) && s->epoch >= 0 &&
+		value(text, "rejected=", &s->rejected) && s->rejected >= 0 &&
+		value(text, "frames=", &s->frames) && s->frames >= 0;
+}
+
+static bool touch_sample_pair(const struct touch_sample *a, const struct touch_sample *b)
+{
+	return a->epoch == b->epoch && a->rejected == b->rejected &&
+	       b->frames >= a->frames && b->frames - a->frames >= 2;
+}
+
 static int test_panel(void)
 {
 	struct tap t = { 0 };
 	struct pollfd p = { .fd = open_panel(), .events = POLLIN };
 	struct input_absinfo slot;
+	struct touch_sample before, after;
+	char state[512];
 	int64_t end = monotonic_us() + 15000000;
 	int result = 0;
 
 	if (p.fd < 0) {
 		fputs("Main touch evdev unavailable. Check phone touch and /dev/input.\n", stderr);
+		return 1;
+	}
+	if (snapshot(TOUCH "state", state, sizeof(state)) || !touch_sample_ok(state, &before)) {
+		fputs("Main touch must be running, healthy and lit with no fingers down.\n", stderr);
+		close(p.fd);
 		return 1;
 	}
 	if (ioctl(p.fd, EVIOCGABS(ABS_MT_SLOT), &slot) < 0 || (unsigned)slot.value >= 10) {
@@ -256,6 +287,12 @@ static int test_panel(void)
 			result = input_step(&t, &events[i]);
 	}
 	close(p.fd);
+	/* A failed report, blank or pause also causes a synthetic lift. */
+	if (result > 0 && (snapshot(TOUCH "state", state, sizeof(state)) ||
+	    !touch_sample_ok(state, &after) || !touch_sample_pair(&before, &after))) {
+		fputs("Touch session changed or lost reports. Lift is unconfirmed.\n", stderr);
+		result = -1;
+	}
 	printf("evdev=%s frames=%u peak_contacts=%u axes=%u\n",
 	       result > 0 ? "contact-lift" : result ? "invalid" : "timeout",
 	       t.frames, t.peak, t.axes);
@@ -277,20 +314,59 @@ static int touch(const char *op)
 	return show_state(TOUCH "state") || ret;
 }
 
-static int sensors(const char *op)
+/* This explicit operation starts conversions. Never call it from the
+ * monitor, from the ordinary heat command or from capability detection.
+ */
+static int usb_meter(void)
+{
+	char buf[512];
+	long error, blocked, temp, uv, ua, online;
+	int ret = snapshot(METER, buf, sizeof(buf));
+
+	if (ret) {
+		fprintf(stderr, "MT6360 meter unavailable (%d)\n", ret);
+		return 1;
+	}
+	fputs(buf, stdout);
+	if (strncmp(buf, "stage=ok ", 9) || !value(buf, "error=", &error) || error ||
+	    !value(buf, "blocked=", &blocked) || blocked ||
+	    !value(buf, "die_c=", &temp) || !value(buf, "vbus_uv=", &uv) || uv < 0 ||
+	    !value(buf, "ibus_ua=", &ua) || ua < 0 ||
+	    !value(buf, "online=", &online) || (online != 0 && online != 1)) {
+		fputs("No verified measurement. Preserve the stage and error. Do not retry if blocked.\n",
+		      stderr);
+		return 1;
+	}
+	printf("MT6360 die %ld C. Connector temperature unknown.\n", temp);
+	printf("Controller input %.3f V %.1f mA", uv / 1000000.0, ua / 1000.0);
+	if (online)
+		printf(" (~%.3f W, sequential samples)", (double)uv * ua / 1e12);
+	else
+		printf(" (no detected input)");
+	putchar('\n');
+	return 0;
+}
+
+static int sensors(const char *op, bool sample)
 {
 	static const char * const allowed[] = {
-		"identify", "accel", "gyro", "mag", "light", "proximity", "pressure",
+		"accel", "gyro", "mag", "light", "proximity", "pressure", "identify", "stop",
 	};
+	char cmd[18];
 	int ret = 0;
 
 	if (op) {
 		size_t i = 0;
 		while (i < sizeof(allowed) / sizeof(*allowed) && strcmp(op, allowed[i]))
 			++i;
-		if (i == sizeof(allowed) / sizeof(*allowed))
+		if (i == sizeof(allowed) / sizeof(*allowed) || (sample && i >= 5))
 			return 2;
-		ret = issue(HUB "query", op);
+		if (sample) {
+			snprintf(cmd, sizeof(cmd), "sample %s", allowed[i]);
+			ret = issue(HUB "query", cmd);
+		} else {
+			ret = issue(HUB "query", op);
+		}
 	}
 	ret |= show_state(HUB "status");
 	ret |= show_state(HUB "results");
@@ -303,6 +379,8 @@ int peripheral_cmd(int argc, char **argv)
 
 	if (argc < 2 || argc > 4 || geteuid())
 		return 2;
+	if (argc == 4 && !strcmp(argv[1], "sensors") && !strcmp(argv[2], "sample"))
+		return sensors(argv[3], true);
 	if (argc == 4) {
 		char cmd[14];
 		int ret;
@@ -319,13 +397,15 @@ int peripheral_cmd(int argc, char **argv)
 	if (!strcmp(argv[1], "touch"))
 		return touch(op);
 	if (!strcmp(argv[1], "sensors"))
-		return sensors(op);
+		return sensors(op, false);
+	if (!op && !strcmp(argv[1], "usb-meter"))
+		return usb_meter();
 	if (!op && !strcmp(argv[1], "battery"))
 		return battery();
 	if (!op && !strcmp(argv[1], "charger")) {
 		int ret;
 
-		puts("MT6360 programmed limits. Actual USB input current and port temperature unknown.");
+		puts("MT6360 programmed limits. Use phone usb-meter for a separate input reading.");
 		ret = show_state(CHG);
 		puts("SC8541 charge pump status");
 		ret |= show_state(DIVIDER);

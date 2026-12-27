@@ -59,6 +59,27 @@ edge[1].remain = 8001
 edge[2].handoff = 'PRIVATE'
 text = '\n'.join(report.describe(edge))
 assert 'неожиданный' in text and 'PRIVATE' not in text
+def video(sec, frames, **change):
+    fields = dict(type=4, detect=1, policy='auto', eligible=1, layout=1,
+                  hz=120, rate_changes=0, rdma_uf=0, rdma_abnormal=0, dsi_uf=0,
+                  dsi_relay=0, touch_frames=frames, touch_epoch=2, touch_rejected=1)
+    fields.update(change)
+    return report.sample(row(sec, 'cabled', 35, 350, **fields))
+guarded = [video(150, 2),video(157, 12, rdma_uf=1),video(163, 20, hz=90, rate_changes=1)]
+assert report.stable(*guarded[:2]) and not report.stable(*guarded[1:])
+current = '\n'.join(report.describe(guarded))
+assert all(part in current for part in ('10 корректных', '90, 120', 'BC1.2 DCP',
+           'RDMA underflow', '157.000', 'неподтверждённых ограничений 350 мкс 0'))
+assert 'неожиданный' not in current
+assert not video(152, 4, policy='PRIVATE')
+assert not report.stable(guarded[0],video(151,3,type=1))
+assert not report.stable(guarded[0],video(151,3,rate_changes=2))
+bad = video(151, 4, touch_epoch=3, effective_us=1500)
+check = '\n'.join(report.describe([guarded[0],bad]))
+assert 'Первый пропуск' in check and 'корректных кадров' not in check
+assert 'счётчик state3' not in current
+bad = video(151, 4, uses='1,2,3,39')
+assert 'счётчик state3' in '\n'.join(report.describe([guarded[0],bad]))
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp)/"history.txt"
     path.write_text('androidboot.serialno=PRIVATE\n' + '\r\n'.join(rows))

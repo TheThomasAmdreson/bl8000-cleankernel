@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <assert.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/types.h>
+#include "bl8000-ili-report.h"
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef int irqreturn_t;
+struct kobject;
+struct kobj_attribute;
+struct device_node { struct device_node *parent; };
+struct device { struct device_node *of_node; };
+struct of_phandle_args { struct device_node *np; u32 args[2]; int args_count; };
+struct spi_device { struct device dev; int chip_select,mode,max_speed_hz; };
+struct spi_transfer { u8 *tx_buf,*rx_buf; size_t len; };
+struct firmware { const u8 *data; size_t size; };
+struct input_dev {
+    const char *name,*phys;
+    struct { int bustype; } id;
+    unsigned slot,mask;
+};
+static struct device_node bus, node={&bus},pio;
+static struct spi_device dev={{&node},0,0,10000000};
+static struct input_dev input;
+static unsigned long jiffies;
+static u8 payload[0x16200],ram[0x22200];
+static struct firmware fw={payload,sizeof(payload)};
+static bool admin=true, muted, wrong_node, missing, wrong_pid, bad_irq, registered;
+static int bad_crc, frame_mask, ack_fail, allocations, actions, clocks, reads, writes;
+static int fw_refs, gpio_claims, resets, corrupt_at, fail_at, gpio_changed;
+static int interrupt_race;
+static void simulate_transition(void);
+static u32 target;
+static void *managed[4];
+static struct { void (*cb)(void *);void *arg; } action[3];
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define BIT(x) (1U<<(x))
+#define DEFINE_MUTEX(n) int n
+#define mutex_lock(p) assert(!(*(p))++)
+#define mutex_unlock(p) assert(--(*(p))==0)
+#define HZ 250U
+#define time_after_eq(a,b) ((a)>=(b))
+#define IRQ_HANDLED 1
+#define IRQF_ONESHOT 0x2000
+#define IRQF_TRIGGER_FALLING 2
+#define INPUT_MT_DIRECT 2
+#define BUS_SPI 28
+#define MT_TOOL_FINGER 0
+#define ABS_MT_POSITION_X 53
+#define ABS_MT_POSITION_Y 54
+#define PAGE_SIZE 4096
+#define EPROBE_DEFER 517
+#define GFP_KERNEL 0
+#define GPIOF_IN 1
+#define GPIOF_OUT_INIT_LOW 2
+#define hweight32 __builtin_popcount
+#define dev_name(d) "spi1.0"
+#define dev_info(d,...) ((void)0)
+#define dev_err(d,...) ((void)0)
+#define scnprintf snprintf
+#define sysfs_streq(a,b) (!strcmp((a),(b)))
+#define capable(c) admin
+#define of_node_put(n) ((void)0)
+#define of_find_node_by_path(n) (wrong_node ? NULL:&node)
+#define of_machine_is_compatible(n) (!strcmp(n,"mediatek,MT6877"))
+#define of_device_is_compatible(n,key) (!strcmp((n)==&bus?"mediatek,mt6765-spi":"mediatek,mt6877-pinctrl",key))
+#define of_property_count_u32_elems(n,k) 3
+#define gpio_to_irq(pin) ((pin)==314?114:-ENODEV)
+#define disable_irq_nosync(n) do {assert((n)==114);muted=true;}while(0)
+static int of_get_named_gpio(struct device_node *n,const char *prop,int index)
+{
+    assert(!index&&n==&node);
+    if(!strcmp(prop,"touch,irq-gpio"))return 314;
+    if(!strcmp(prop,"touch,reset-gpio"))return 325;
+    assert(!strcmp(prop,"touch,avdd-gpio"));return 410;
+}
+static int of_parse_phandle_with_args(struct device_node *n,const char *prop,const char *c,int index,struct of_phandle_args *a)
+{
+    a->np=&pio;a->args_count=2;
+    a->args[0]=of_get_named_gpio(n,prop,index)-300;
+    a->args[1]=0;return 0;
+}
+static void *devm_kzalloc(struct device *d,size_t len,int flags){
+    assert(allocations<4);return managed[allocations++]=calloc(1,len);
+}
+static struct input_dev *devm_input_allocate_device(struct device *d){return &input;}
+static int request_firmware_direct(const struct firmware **data,const char *n,struct device *d)
+{
+    assert(!gpio_claims&&!strcmp("bl8000-ili.bin",n));
+    if(missing)return -ENOENT;
+    *data=&fw;fw_refs++;return 0;
+}
+static void release_firmware(const struct firmware *f){assert(f==&fw&&!--fw_refs);}
+static int devm_gpio_request_one(struct device *d,int pin,int mode,const char *s){
+    assert(fw_refs==1);
+    assert(((pin==325||pin==410)&&mode==GPIOF_OUT_INIT_LOW)||(pin==314&&mode==GPIOF_IN));
+    gpio_claims++;return 0;
+}
+static int devm_add_action_or_reset(struct device *d,void (*fn)(void*),void *ptr){
+    assert(actions<3);action[actions].cb=fn;action[actions++].arg=ptr;return 0;
+}
+static void gpio_set_value_cansleep(int pin,int value){
+    static const int pins[]={410,325,325,325};
+    static const int vals[]={1,1,0,1};
+    if(gpio_changed<4)assert(pin==pins[gpio_changed]&&value==vals[gpio_changed]);
+    else assert(value==0);
+    gpio_changed++;
+}
+static void msleep(int delay){
+    static const int timing[]={10,10,5,10,50};
+    assert(clocks<5&&timing[clocks++]==delay);
+}
+static u32 get_unaligned_le32(const u8 *b){
+    return b[0]|b[1]<<8|b[2]<<16|((u32)b[3]<<24);
+}
+static u32 get_unaligned_be32(const u8 *b){return __builtin_bswap32(get_unaligned_le32(b));}
+static u32 crc32_be(u32 v,const u8 *ptr,size_t n){
+    while(n--){
+        v^=(u32)*ptr++<<24;
+        for(int j=0;j<8;j++)v=(v<<1)^((v&0x80000000U)?0x04c11db7U:0U);
+    }
+    return v;
+}
+static int spi_write(struct spi_device *s,u8 *data,size_t n)
+{
+    assert(s==&dev&&gpio_changed==4&&fw_refs&&data[0]==0x82&&data[1]==0x25);
+    target=data[2]|data[3]<<8|data[4]<<16;
+    if(n==5){
+        assert(target==0x181062||target==0x4009c||target+256<=sizeof ram);
+        return 0;
+    }
+    if(n==9){
+        assert(reads==354&&writes==354&&target==0x40050&&resets<2);
+        assert(get_unaligned_le32(data+5)==(resets?0xa0019878:0xa0009878));
+        resets++;return 0;
+    }
+    assert(n==261&&target+256<=sizeof ram&&reads==writes);
+    assert(target==(writes<320?0x100U*writes:writes<352?0x20200+0x100U*(writes-320):0x20000+0x100U*(writes-352)));
+    assert(!memcmp(data+5,payload+writes*256,256));
+    if(++writes==fail_at)return -EIO;
+    memcpy(ram+target,data+5,256);return 0;
+}
+static int spi_sync_transfer(struct spi_device *s,struct spi_transfer *x,int n)
+{
+    assert(n==1&&s==&dev&&x->tx_buf[0]==0x83);
+    for(size_t i=1;i<x->len;i++)assert(!x->tx_buf[i]);
+    u8 *rx=x->rx_buf;
+    memset(rx,0,x->len);
+    if(x->len==5){
+        assert(target==0x4009c);rx[1]=wrong_pid?0x04:0x05;rx[2]=0x1c;rx[3]=7;rx[4]=0x78;return 0;
+    }
+    if(x->len==257){
+        assert(reads+1==writes&&target+256<=sizeof ram);
+        memcpy(rx+1,ram+target,256);
+        if(++reads==corrupt_at)rx[44]^=1;
+        return 0;
+    }
+    assert(registered&&x->len==46);
+    if(interrupt_race)simulate_transition();
+    rx[1]=ack_fail?0:0xa3;
+    u8 *d=rx+3;
+    d[0]=0x5a;memset(d+1,0xff,41);
+    for(unsigned i=0;i<10;i++)if(frame_mask&BIT(i)){
+        d[1+4*i]=0x77;d[2+4*i]=255;d[3+4*i]=255;
+    }
+    for(int i=0;i<42;i++)d[42]-=d[i];
+    if(bad_crc)d[42]^=1;
+    return 0;
+}
+static void input_mt_slot(struct input_dev *in,int n){assert((unsigned)n<10);in->slot=n;}
+static void input_mt_report_slot_state(struct input_dev *in,int tool,bool down){
+    assert(registered&&tool==0);
+    if(down)in->mask|=BIT(in->slot);else in->mask&=~BIT(in->slot);
+}
+static void input_report_abs(struct input_dev *in,int code,unsigned pos){assert(pos<=(code==53?1079:2459));}
+static void input_mt_sync_frame(struct input_dev *in){assert(in==&input);}
+static void input_sync(struct input_dev *in){assert(in==&input);}
+static void input_set_abs_params(struct input_dev *in,int code,int lo,int hi,int a,int b){
+    assert(lo==0&&hi==(code==53?1079:2459));
+}
+static int input_mt_init_slots(struct input_dev *in,int n,int flags){assert(n==10&&flags==INPUT_MT_DIRECT);return 0;}
+static int input_register_device(struct input_dev *in){
+    assert(resets==2&&reads==354&&clocks==5&&!fw_refs);
+    assert(!strcmp(in->name,"BL8000 Ilitek main")&&!strcmp(in->phys,"bl8000-spi1/input0"));
+    registered=true;return 0;
+}
+static int devm_request_threaded_irq(struct device *d,int irq,void *top,int (*thread)(int,void*),int flags,const char *n,void *arg){
+    assert(registered&&irq==114&&flags==(IRQF_ONESHOT|IRQF_TRIGGER_FALLING));
+    return bad_irq?-EBUSY:0;
+}
+/* DRIVER */
+
+static void clean(void)
+{
+    while(actions){--actions;action[actions].cb(action[actions].arg);}
+    assert(!ili_main&&!input.mask&&!fw_refs);
+    while(allocations)free(managed[--allocations]);
+    gpio_claims=clocks=gpio_changed=resets=reads=writes=fail_at=corrupt_at=0;
+    missing=wrong_node=wrong_pid=bad_irq=registered=muted=false;
+}
+static int issue(const char *s){return command_store(NULL,NULL,s,strlen(s));}
+static void simulate_transition(void)
+{
+    if(interrupt_race==1)bl8000_touch_screen(true);
+    if(interrupt_race==2)assert(issue("start")==5);
+    if(interrupt_race==3){bl8000_touch_screen(false);bl8000_touch_screen(true);}
+    interrupt_race=0;
+}
+static void report(int v){frame_mask=v;assert(ili_interrupt(114,ili_main)==IRQ_HANDLED);}
+int main(void)
+{
+    char text[4096];
+    size_t n=fread(payload,1,sizeof(payload),stdin);
+    assert(!n||n==sizeof(payload));
+    bl8000_touch_screen(true);
+    wrong_node=true;assert(ili_probe(&dev)==-ENODEV&&!gpio_claims&&!allocations);clean();
+    missing=true;assert(ili_probe(&dev)==-ENOENT&&!gpio_claims);clean();
+    payload[1]^=1;assert(ili_probe(&dev)==-EBADMSG&&!gpio_claims);payload[1]^=1;clean();
+    if(!n){puts("SPI touch: invalid board, absent and corrupt firmware refused before GPIO. Supply BL8000_BASE for full IRAM test.");return 0;}
+    wrong_pid=true;assert(ili_probe(&dev)==-ENODEV&&!writes&&!resets);clean();
+    const int sites[]={1,2,159,320,321,352,353,354};
+    for(unsigned i=0;i<ARRAY_SIZE(sites);i++){
+        fail_at=sites[i];assert(ili_probe(&dev)==-EIO&&!resets&&!registered);clean();
+        corrupt_at=sites[i];assert(ili_probe(&dev)==-EIO&&!resets&&!registered);clean();
+    }
+    bad_irq=true;assert(ili_probe(&dev)==-EBUSY&&!ili_main);clean();
+    assert(!ili_probe(&dev)&&ili_main);
+    assert(ili_verified==90624&&writes==354&&reads==354);
+    assert(issue("start")==5&&issue("identify")==8&&issue("load 7807775a")==-EINVAL);
+    report(1|512);assert(input.mask==513);
+    report(512);assert(input.mask==512);
+    bl8000_touch_screen(false);assert(!input.mask);
+    report(4);assert(!input.mask);
+    bl8000_touch_screen(true);report(3);assert(input.mask==3);
+    assert(issue("stop")==4&&!input.mask);
+    report(2);assert(!input.mask);
+    assert(issue("start")==5);
+    report(8);assert(input.mask==8);
+    bad_crc=1;report(1);assert(!input.mask);
+    bad_crc=0;report(2);assert(input.mask==2);
+    state_show(NULL,NULL,text);
+    assert(strstr(text,"running=1 step=running error=0 lit=1 ")&&strstr(text,"verified=90624"));
+    assert(strstr(text,"suppressed=2")&&strstr(text,"rejected=1"));
+    bl8000_touch_screen(false);interrupt_race=1;report(1);assert(!input.mask);
+    assert(issue("stop")==4);interrupt_race=2;report(2);assert(!input.mask);
+    interrupt_race=3;report(8);assert(!input.mask);
+    report(1);assert(input.mask==1);
+    assert(resets==2&&writes==354);
+    ack_fail=1;
+    for(int i=0;i<16;i++)report(0);
+    assert(muted&&ili_main->blocked&&!input.mask&&issue("start")==-EIO);
+    clean();ack_fail=0;
+    state_show(NULL,NULL,text);assert(strstr(text,"running=0 step=detached"));
+    assert(!ili_probe(&dev));
+    for(int i=0;i<513;i++)report(0);
+    assert(muted&&ili_main->blocked);
+    clean();
+    puts("SPI touch: GPIO25/110 low, 354 full readbacks, faults, input, blanking and IRQ guard passed.");
+    return 0;
+}

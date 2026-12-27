@@ -12,6 +12,7 @@ parser.add_argument("image", type=Path)
 parser.add_argument("dts", type=Path)
 parser.add_argument("--vendor", metavar=("HAL", "CUSTOM", "HF"), type=Path,
                     nargs=3, help="sensors.mt6877.so libsensor_custom.so libhfmanager.so")
+parser.add_argument("--report", type=Path, help="original BL8000 0.5 report")
 a = parser.parse_args()
 
 
@@ -128,6 +129,78 @@ for h, (load, adr, add, div, data, custom) in profiles.items():
 require(word(0x8b7e1c) == 0xb9401288 and word(0x8b7e20) == 0xb90017e8 and
         word(0x8b7e24) == 0xb9400e88 and word(0x8b7e28) == 0xb9001be8,
         "proximity swaps the first two words for HF")
+
+
+# The one-shot path reuses exactly the same three mailbox registers that
+# carry the already observed identification requests. Check outbound data,
+# framing, producer/consumer cursors and notification dispatch independently.
+for pc, expected in {
+        0x8b683c: 0x8a8c64, 0x8b6858: 0x8a8cac, 0x8b689c: 0x8a8c1c,
+        0x8b6900: 0x8b9b48, 0x8b57fc: 0x8ba21c, 0x8b5aa8: 0x8ba21c,
+        0x8ba26c: 0x8bad68, 0x8baf58: 0x8ba84c, 0x8baf14: 0x8ba480,
+        0x8baa18: 0x8ba480, 0x8bac28: 0x8ba480, 0x8bb714: 0x8ad8f0,
+        0x8bb3d4: 0x8ad9e4, 0x8bb4d8: 0x8ad9e4,
+        0x8b9358: 0x8b97a4, 0x8b9390: 0x8b97a4, 0x8b93b8: 0x8b97a4,
+}.items():
+    require(branch(pc) == expected, f"IPI/FIFO call at {pc:#x}")
+for adrp, add, entry, target in (
+        (0x8bb6fc, 0x8bb704, 0x11d852c, 0x8bb5a8),
+        (0x8bb690, 0x8bb69c, 0x11db5b0, 0x8bb394),
+        (0x8bb694, 0x8bb6a0, 0x11db5ac, 0x8bb444)):
+    require(reference(adrp, add) == entry and word(entry) >> 26 == 5 and
+            entry + signed(word(entry) & 0x3ffffff, 26) * 4 == target,
+            f"CFI entry at {entry:#x}")
+for pc, expected in {
+        0x8b6834: 2, 0x8b6850: 2, 0x8b6898: 2, 0x8b6878: 44,
+        0x8b68ac: 0x400, 0x8b68fc: 48, 0x8b574c: 0x300, 0x8b57f8: 20,
+        0x8b5a04: 0x300, 0x8b5aa4: 20, 0x8ba250: 0x1091, 0x8bae3c: 0x31,
+        0x8bb70c: 1, 0x8bb3c0: 1, 0x8bb4c8: 2, 0x8bb4cc: 4,
+        0x8b9348: 44, 0x8b9380: 44, 0x8b93a8: 44,
+}.items():
+    require(constant(pc) == expected, f"NanoHub fixed field at {pc:#x}")
+for pc, instruction in {
+        0x8b6848: 0xb900041f, 0x8b6854: 0xb900011f, 0x8b6868: 0xd1004008,
+        0x8b6884: 0xb9000968, 0x8b68b4: 0x790003e9, 0x8b68dc: 0xb90007e9,
+        0x8b6914: 0x7100111f, 0x8b575c: 0xb90003ec, 0x8b5760: 0x390043eb,
+        0x8b57d0: 0x390047ea, 0x8b57d4: 0xb9000fe9, 0x8b57d8: 0xf80043e8,
+        0x8b59e4: 0xd2ad650c, 0x8b59e8: 0xf2c01dcc, 0x8b59ec: 0x9ad5098c,
+        0x8badf4: 0x11003916, 0x8bae40: 0x39000f68, 0x8bae50: 0x39003377,
+        0x8bae54: 0x2900a37c, 0x8baf0c: 0x12800002, 0x8baf1c: 0xb9000100,
+        0x8ba8a4: 0x91000e78, 0x8bb4b4: 0xb90007f3, 0x8b7474: 0x7100051f,
+        0x8b747c: 0x7100111f, 0x8b76d4: 0xb9400a69, 0x8b9314: 0x91004117,
+        0x8b9318: 0xb9400108, 0x8b92bc: 0xb900011c, 0x8b935c: 0x9100b318,
+}.items():
+    require(word(pc) == instruction, f"NanoHub layout at {pc:#x}")
+require(reference(0x8b571c, 0x8b5728) + 56 + 12 == reference(0x8b7f10, 0x8b7f14),
+        "one-based sensor type in 56-byte descriptor")
+require(reference(0x8ba480, 0x8ba488) == 0x1a3e220, "CRC table pointer")
+table = struct.unpack_from("<16I", image, 0x1a3e220)
+for index in range(16):
+    residue = index << 28
+    for _ in range(4):
+        residue = (residue << 1 ^ (0x04c11db7 if residue >> 31 else 0)) & 0xffffffff
+    require(residue == table[index], "NanoHub CRC table")
+require(image[0x1a3df6a] == 0, "FIFO data action")
+for handle, case in ((0, 0x8b7bf4), (1, 0x8b7c48), (3, 0x8b7c9c),
+                     (4, 0x8b7cf0), (7, 0x8b7e08)):
+    target = 0x8b78ec + 4 * struct.unpack_from("<H", image, 0x1a3dfb8 + 2 * handle)[0]
+    require(target == case and word(case) & ~31 == 0xf8404280, "FIFO timestamp +4")
+print("SET_CONFIG=4 block=2 FIFO +16 capacity=0xfffc8 size=44 notify=1,4")
+print("IPI=1 rx=1 receipt=2 event=0x300 command=0x1091 payload=20 packet=34")
+if a.report:
+    require(a.report.stat().st_size < 1048576, "too large report")
+    report = checked(a.report, "a43245c3f1973c54d643cf70d2aa3c7255815af30347e063b81729d4128b8a48")
+    require(b"kernel=4.19.191-bl8000-0.5\n" in report and
+            b"blocked=0 pending=0 sent=11 replies=10 signals=1 rejected=0 last=-61\n" in report,
+            "0.5 trace")
+    for h, label, raw in [(0, "accel", "icm4n607_acc"), (1, "mag", "qmc6308"),
+                          (3, "gyro", "icm4n607_gyro"), (4, "light", "stk3a5x_l"),
+                          (7, "proximity", "stk3a5x_p")]:
+        expect = f"{label} id={h} model={raw} info=ok iio=0 sample=none ".encode()
+        rows = [line for line in report.splitlines() if line.startswith(expect)]
+        require(len(rows) == 1 and rows[0].endswith(b" err=-61 remote=0 iio_err=0"),
+                "missing verified name or status for " + label)
+        print("0.5 observed", label, raw, "remote=0 local=-61")
 
 if a.vendor:
     hal = checked(a.vendor[0], "9df7fd17e2a2be35a38dddd4c6deee05307cb340d35becf39b412ee3b0ea3e2f")

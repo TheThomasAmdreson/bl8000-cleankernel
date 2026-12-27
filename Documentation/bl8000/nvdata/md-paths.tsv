@@ -1,0 +1,5 @@
+relative_to_Z	root_literal_off	literal_count	distinct_names	first_full_path_off	last_full_path_off	regular_4plus3	other_8byte_names	classification
+NVRAM/CALIBRAT	0x19855dc	156	156	0x1f3fb38	0x1f48138	156	0	metadata_only
+NVRAM/NVD_DATA	0x19855b4	487	487	0x1f3ee78	0x1f49778	477	10	metadata_only
+NVRAM/NVD_CORE	0x19855c8	1	1	0x1f49678	0x1f49678	1	0	metadata_only
+NVRAM/BACKUP	0x1985604	0	0	-	-	0	0	metadata_only

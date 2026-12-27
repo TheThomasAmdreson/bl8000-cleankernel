@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "trial.h"
+#define BL_TEST_ROOT ""
+#define DIAG "sys/"
+#define PS "power/"
+#define TC "tc/"
+#define UDC "udc/"
+#define HISTORY_MAX (2U*1024*1024)
+#define LINE 4097
+struct readings { char tc[LINE], pm[LINE],link[256],udc[64]; struct path_state path; };
+struct hid_observation { int devices,keyboards,led,event;unsigned changes; };
+static int64_t ms;
+static int scenario,writes,meter_calls,display_calls,host_reads;
+static enum operation what;
+static bool submitted;
+static int64_t now_ms(void){return ms;}
+static bool cancelled(void){return scenario==1 && ms>=1500;}
+static int mock_poll(int delay){ms+=delay;return 0;}
+static int edge_wait(int delay){
+    assert(delay>=1&&delay<=500);
+    if(scenario==14&&ms<221&&ms+delay>=221){ms=221;return 3;}
+    if(scenario==15){ms++;return 1;}
+    ms+=delay;return 0;
+}
+#define poll(p,n,d) mock_poll(d)
+static void observe_hid(struct hid_observation *h)
+{
+    host_reads++;h->devices=h->keyboards=1;
+    h->led=h->event=1;h->changes++;
+}
+static int refresh_readback(const char *op, char *reply, size_t cap)
+{
+    assert(!strcmp(op,"measure")&&what==FRAME);
+    display_calls++;
+    snprintf(reply,cap,"at_ms=%lld requested=0 stage=measured vram_match=1",
+             (long long)ms-(scenario==13));
+    if(scenario==7)reply[0]=0;
+    return scenario==7;
+}
+static int line_read(const char *path, char *out, size_t cap)
+{
+    bool pc=ms<500 || scenario==2 || (ms>=4800 && what==WATCH);
+    bool gap=!pc && ms<2050;
+    bool dcp=!pc && !gap;
+    bool active=what>=OTG&&submitted&&ms<3700;
+    unsigned gen=pc?5:gap?6:scenario==3?5:scenario==4 && ms>=3000?9:8;
+    bool host=active && !pc && !gap && what==OTG;
+    bool busy=what==CHARGE && writes && ms<4900;
+    unsigned s=what==OTG?3:what==SOURCE?1:what==PPS?52:4;
+    assert(out&&cap);
+    if(!strcmp(path,TC "port_state")){
+        if(scenario==5 && ms>600)return -EIO;
+        snprintf(out,cap,"mode=%s phase=%s session=%u blocked=%d host=%d source=0 pd=0 pps=0 cc1=%d cc2=0 vbus=%d cc_err=0 lab=1 error=0 seen=%u",
+            active?"contract":"sink",active?"active":"idle",
+            submitted?(scenario==12&&ms>=1200?3:2):1,scenario==8&&ms>=2500,
+            host,!gap,!gap,scenario==11?0:s);
+    } else if(!strcmp(path,PS "state")){
+        snprintf(out,cap,"lab=1 board=1 owner=%s active=%d generation=%u detected=%d attach=%d online=%d source=%u sourcing=0 busy=0 error=0 blocked=0 cleanup=0",
+            busy?"charge":"none",busy,gen,!gap,!gap,!gap,pc?1:gap?0:scenario==6?3:4);
+    } else if(!strcmp(path,UDC "device/link_state")){
+        snprintf(out,cap,"role=%s clocks=%d phys=%d error=0",pc?"device":host?"host":"none",pc||host,pc||host);
+    } else if(!strcmp(path,UDC "state")){
+        snprintf(out,cap,"%s",pc?"configured":"not attached");
+    } else if(strstr(path,"usb_meter")){
+        assert(what==METER&&dcp);
+        meter_calls++;
+        snprintf(out,cap,"stage=ok error=0 online=1 blocked=%d",scenario==9);
+    } else if(!strcmp(path,DIAG "bl8000_touch/state")){
+        snprintf(out,cap,"epoch=5 frames=61 rejected=3 SECRET=do_not_report");
+    } else if(!strcmp(path,DIAG "bl8000_display/bandwidth")){
+        assert(what==WATCH);
+        snprintf(out,cap,"hw=0 dram=1600 mm=273000000");
+    } else {
+        assert(!strcmp(path,DIAG "bl8000_display/refresh"));
+        snprintf(out,cap,"available=1 hz=120 vfp=40");
+    }
+    return 0;
+}
+static int issue_once(const char *path,const char *val)
+{
+    assert(what==CHARGE&&!strcmp(path,PS "command"));
+    assert(!strcmp(val,"start 8") && ms>=3250 && !writes);
+    writes++;return scenario==10?-EIO:0;
+}
+/* FUNCTIONS */
+
+static int run(enum operation op, int how)
+{
+    struct readings r;
+    char item[8192];
+    int rc;
+    FILE *f=tmpfile();assert(f);
+    scenario=how;what=op;submitted=false;
+    ms=writes=meter_calls=display_calls=host_reads=0;
+    assert(!state_read(&r) && admission(op,&r,true)==0);
+    assert(admission(op,&r,false)==(op>=CHARGE?-EOPNOTSUPP:0));
+    submitted=op>=OTG;
+    rc=observe(f,op,&r,0);
+    assert(ftell(f)<(long)HISTORY_MAX && ms<=TRIAL_MS+500);
+    int pulse=0;
+    rewind(f);while(fgets(item,sizeof(item),f)){
+        assert(!strstr(item,"SECRET")&&!strstr(item,"do_not_report"));
+        if(strstr(item,"group=edge event=1 mask=3 ")){
+            const int expected[]={0,20,60,125,250,500};
+            long long t;
+            assert(sscanf(item,"ms=%lld",&t)==1&&pulse<6&&t==221+expected[pulse]);
+            pulse++;
+        }
+    }
+    if(how==14)assert(pulse>=5);
+    fclose(f);
+    return rc;
+}
+int main(void)
+{
+    uint32_t u;
+    assert(!u32_value("session=0 session=2","session",&u));
+    assert(!u32_value("session=-2","session",&u));
+    assert(!u32_value("session=4294967296","session",&u));
+    assert(u32_value("session=4294967295","session",&u) && u==UINT32_MAX);
+    assert(!is_value("xactive=1 active=10","active","1"));
+    for(int i=WATCH;i<NOPS;i++){
+        assert(!run((enum operation)i,0));
+        assert(writes==(i==CHARGE));
+        assert(display_calls==(i==FRAME));
+        assert(meter_calls==(i==METER));
+        assert((host_reads>0)==(i==OTG));
+        assert(run((enum operation)i,1)==-ECANCELED);
+        assert(run((enum operation)i,5)==-EIO);
+        assert(run((enum operation)i,8)==-EIO);
+    }
+    for(int i=FRAME;i<=CHARGE;i++){
+        for(int f=2;f<=6;f++){
+            assert(run((enum operation)i,f)<0);
+            assert(!writes && !display_calls && !meter_calls);
+        }
+    }
+    assert(run(FRAME,7)==-EIO&&display_calls==1);
+    assert(run(FRAME,13)==-ESTALE&&display_calls==1);
+    assert(!run(WATCH,14)&&!writes&&!meter_calls&&!display_calls);
+    assert(run(WATCH,15)==-EOVERFLOW&&ms<100);
+    assert(run(METER,9)==-EIO&&meter_calls==1);
+    assert(run(CHARGE,10)==-EIO&&writes==1);
+    for(int i=OTG;i<NOPS;i++){
+        assert(run((enum operation)i,11)==-EIO);
+        assert(run((enum operation)i,12)==-ESTALE);
+    }
+    struct path_state s={.idle=true,.off=true,.generation=6};
+    struct handoff h={.start=100,.original=5};
+    assert(handoff_step(&h,&s,99)==-ETIMEDOUT);
+    assert(handoff_step(&h,&s,200)==0);
+    s.off=false;
+    assert(handoff_step(&h,&s,201)==-ENOLINK);
+    s.claimed=true;
+    assert(handoff_step(&h,&s,500)==-EBUSY);
+    puts("One-shot trials: all eight actions, source identity, cold gap, stale and missing sessions, stop, failure and redaction passed.");
+    return 0;
+}

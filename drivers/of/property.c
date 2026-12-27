@@ -1226,7 +1226,6 @@ struct supplier_bindings {
 
 DEFINE_SIMPLE_PROP(qcom_wrapper_core, "qcom,wrapper-core", NULL)
 DEFINE_SIMPLE_PROP(clocks, "clocks", "#clock-cells")
-DEFINE_SIMPLE_PROP(interconnects, "interconnects", "#interconnect-cells")
 DEFINE_SIMPLE_PROP(iommus, "iommus", "#iommu-cells")
 DEFINE_SIMPLE_PROP(mboxes, "mboxes", "#mbox-cells")
 DEFINE_SIMPLE_PROP(io_channels, "io-channel", "#io-channel-cells")
@@ -1243,6 +1242,66 @@ DEFINE_SIMPLE_PROP(pinctrl3, "pinctrl-3", NULL)
 DEFINE_SUFFIX_PROP(regulators, "-supply", NULL)
 DEFINE_SUFFIX_PROP(gpio, "-gpio", "#gpio-cells")
 DEFINE_SUFFIX_PROP(gpios, "-gpios", "#gpio-cells")
+
+/*
+ * The MT6877 PMIC thermal node has one misplaced interconnect specifier
+ * pointing at its sibling AUXADC. Use the actual chip-temperature IIO
+ * provider for this device link. The standard parser still handles all
+ * other consumers, real interconnect providers and malformed topologies.
+ */
+static struct device_node *mt6877_pmic_supplier(struct device_node *np)
+{
+	struct of_phandle_args adc;
+	u32 spec[2], channels[6], cells;
+
+	if (!IS_ENABLED(CONFIG_MACH_MT6877) ||
+	    !of_device_is_compatible(np, "mediatek,mtk_ts_pmic") ||
+	    !of_machine_is_compatible("mediatek,MT6877") ||
+	    !np->parent ||
+	    !of_device_is_compatible(np->parent, "mediatek,mt6359-pmic") ||
+	    of_property_read_u32(np, "#interconnect-cells", &cells) ||
+	    cells != 1 ||
+	    of_property_count_u32_elems(np, "interconnects") != 2 ||
+	    of_property_read_u32_array(np, "interconnects", spec, 2) ||
+	    spec[1] != 1 ||
+	    of_property_count_u32_elems(np, "io-channels") != 6 ||
+	    of_property_read_u32_array(np, "io-channels", channels, 6) ||
+	    channels[0] != spec[0] || channels[1] != 5 ||
+	    channels[2] != spec[0] || channels[3] != 6 ||
+	    channels[4] != spec[0] || channels[5] != 7 ||
+	    of_property_match_string(np, "io-channel-names",
+				     "pmic_chip_temp") != 0 ||
+	    of_parse_phandle_with_args(np, "io-channels", "#io-channel-cells",
+				       0, &adc))
+		return NULL;
+
+	if (adc.np->phandle == spec[0] && adc.np->parent == np->parent &&
+	    adc.args_count == 1 && adc.args[0] == 5 &&
+	    of_device_is_compatible(adc.np, "mediatek,mt6359-auxadc") &&
+	    of_device_is_available(adc.np) &&
+	    !of_find_property(adc.np, "#interconnect-cells", NULL))
+		return adc.np;
+
+	of_node_put(adc.np);
+	return NULL;
+}
+
+static struct device_node *parse_interconnects(struct device_node *np,
+					       const char *prop_name, int index)
+{
+	struct device_node *supplier;
+
+	if (strcmp(prop_name, "interconnects"))
+		return NULL;
+	supplier = mt6877_pmic_supplier(np);
+	if (!supplier)
+		return parse_prop_cells(np, prop_name, index, "interconnects",
+					"#interconnect-cells");
+	if (!index)
+		return supplier;
+	of_node_put(supplier);
+	return NULL;
+}
 
 static struct device_node *parse_iommu_maps(struct device_node *np,
 					    const char *prop_name, int index)

@@ -30,4 +30,36 @@ void bl8000_touch_status_init(struct kobject *dir);
 unsigned int bl8000_scanout_slots(void);
 void bl8000_scanout_pace(unsigned int first, unsigned int last);
 
+/* A mode transaction owns the idle DRM pipe, PWM, console worker, link
+ * and planes in this order. Never wait for the global console lock.
+ */
+int bl8000_console_begin(void);
+int bl8000_console_match(void);
+void bl8000_console_end(void);
+void bl8000_refresh_register(struct kobject *dir);
+int bl8000_rate_bandwidth(const struct bl8000_panel_mode *mode);
+int bl8000_rate_planes_begin(unsigned int hz);
+int bl8000_rate_planes_check(void);
+void bl8000_rate_planes_end(unsigned int hz);
+
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+/* A retained scanout still needs MM. The mask records the observed
+ * clients plus missing prerequisites for a destructive power cycle.
+ */
+#define BL8000_KEEP_RDMA	BIT(0)
+#define BL8000_KEEP_VIDEO	BIT(1)
+#define BL8000_KEEP_CLOCKS	BIT(2)
+#define BL8000_KEEP_PANEL	BIT(3)
+#define BL8000_KEEP_TOUCH	BIT(4)
+#define BL8000_KEEP_BIAS	BIT(5)
+
+struct bl8000_pm_video {
+	u32 vfp, vm, dsi_irq, rdma_irq, measured_mhz;
+	unsigned int hz, state, keep;
+};
+
+int bl8000_dsi_retention(struct bl8000_pm_video *sample,
+			 const struct bl8000_pm_video *before);
+#endif
+
 #endif

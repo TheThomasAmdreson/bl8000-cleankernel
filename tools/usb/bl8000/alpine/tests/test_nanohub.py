@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Run the BL8000 direct sensor path against fake mailboxes, never hardware."""
+"""Run the BL8000 direct and active sensor paths against fake mailboxes, never hardware."""
 import os
 from pathlib import Path
 import re
@@ -16,13 +16,15 @@ header = (src / "scp.h").read_text()
 defs = re.findall(r"^#define (?:SCP_(?:MBOXES|IPIS|BLOCKS|LEGACY_\w+|"
                   r"SENSOR_\w+|CFG_IRQ_SET|AWAKE_KEY)|INFRA_IRQ_\w+)\s+\S+",
                   header + ipi, re.M)
-if len(defs) != 14:
+if len(defs) != 17:
     raise RuntimeError("Review sensor transport constants")
 wire = ipi[ipi.index("static bool scp_can_send"):
            ipi.index("/* The VCORE transaction")]
 driver = sensors[sensors.index("#define SENSOR_TIMEOUT_MS"):
                  sensors.index("static struct kobj_attribute status_attr")]
+driver = driver.replace('#include "sensor-stream.h"', (src / "sensor-stream.h").read_text())
 fixture = (here / "nanohub_io.c.in").read_text()
+fixture = fixture.replace("/* STREAM */", (here / "nanohub_stream.c.in").read_text())
 program = "\n".join(defs) + "\n" + fixture.replace("/* DRIVER */", wire + driver)
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "nanohub"

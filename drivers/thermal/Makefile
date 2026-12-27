@@ -61,6 +61,7 @@ obj-$(CONFIG_HISI_THERMAL)     += hisi_thermal.o
 obj-$(CONFIG_MT635X_AUXADC)	+= mt6877-pmic-thermal.o
 obj-$(CONFIG_MTK_LVTS_MT6877)	+= mt6877-lvts.o
 obj-$(CONFIG_MTK_MT6877_CPU_COOLING) += mt6877-cooling.o
+obj-$(CONFIG_BL8000_GPU_POWER)	+= mt6877-gpu-cooling.o
 obj-$(CONFIG_MTK_THERMAL)	+= mtk_thermal.o
 obj-$(CONFIG_GENERIC_ADC_THERMAL)	+= thermal-generic-adc.o
 obj-$(CONFIG_ZX2967_THERMAL)	+= zx2967_thermal.o

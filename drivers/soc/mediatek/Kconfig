@@ -66,4 +66,13 @@ source "drivers/soc/mediatek/mt6877-dcm/Kconfig"
 
 source "drivers/soc/mediatek/mt6877-clkbuf/Kconfig"
 
+config BL8000_SIM
+	bool "Blackview BL8000 dual SIM tray and modem attributes"
+	depends on MACH_MT6877 && OF_GPIO && PINCTRL_MT6877 && GPIOLIB && PM_SLEEP
+	depends on SYSFS && MFD_MT6358=y && REGULATOR_MT6359P=y && MFD_SYSCON=y
+	help
+	  Recover the board's shared tray and MD1 EINT descriptors. The
+	  modem owns SIM voltage selection, I/O and card commands. Never
+	  apply the first slot's GPIO or EINT tuple to the second slot.
+
 endmenu

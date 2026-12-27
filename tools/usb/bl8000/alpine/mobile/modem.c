@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Local, explicit MD1 supervisor. One request at a time. No client data
+ * is accepted over TCP, the console, a process argument or a trace. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "../phone.h"
+#include "bl_fs.h"
+#include "session.h"
+#include "../../../../../include/uapi/linux/bl8000-nvdata.h"
+
+#define MD_SYS "/sys/kernel/bl8000_md/"
+#define MD_LOCK RUN "md.lock"
+#define MD_FS_STAT RUN "md-fs.status"
+
+static volatile sig_atomic_t stopping;
+
+int ensure_standard_fds(void)
+{
+	int fd;
+
+	for (fd = 0; fd <= 2; ++fd) {
+		if (fcntl(fd, F_GETFD) >= 0)
+			continue;
+		if (errno != EBADF || open("/dev/null", O_RDWR) != fd)
+			return -EBADF;
+	}
+	return 0;
+}
+
+static void stop_fsd(int sig)
+{
+	(void)sig;
+	stopping = 1;
+}
+
+static int control(const char *action)
+{
+	int fd = open(MD_SYS "command", O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+	ssize_t n;
+	int ret;
+
+	if (fd < 0)
+		return -errno;
+	n = write(fd, action, strlen(action));
+	ret = n < 0 ? -errno : (size_t)n != strlen(action) ? -EIO : 0;
+	if (close(fd) && !ret)
+		ret = -errno;
+	return ret;
+}
+
+static int snapshot(char *buf, size_t len)
+{
+	int fd = open(MD_SYS "state", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	ssize_t n;
+	int ret;
+
+	if (fd < 0)
+		return -errno;
+	n = read(fd, buf, len - 1);
+	ret = n < 0 ? -errno : (!n || (size_t)n >= len - 1) ? -EBADMSG : 0;
+	close(fd);
+	if (!ret)
+		buf[n] = '\0';
+	return ret;
+}
+
+static void record_stats(int fd, const struct bl_fs *s, int error)
+{
+	char line[256];
+	int len = snprintf(line, sizeof(line),
+		"fs_error=%d requests=%llu replies=%llu missing=%llu denied=%llu unsupported=%llu "
+		"nv_indexed=%u nv_fetched=%u\n",
+		error, (unsigned long long)s->requests, (unsigned long long)s->responses,
+		(unsigned long long)s->missing, (unsigned long long)s->denied,
+		(unsigned long long)s->unsupported, s->nv_indexed, s->nv_fetched);
+
+	if (fd >= 0 && len > 0 && (size_t)len < sizeof(line) &&
+	    pwrite(fd, line, (size_t)len, 0) == len && ftruncate(fd, len))
+		return;
+}
+
+static int fsd(int report, const char *root)
+{
+	struct bl_fs s = BL_FS_INIT;
+	struct rlimit zero = { 0, 0 };
+	struct sigaction sa = { .sa_handler = stop_fsd };
+	int nullfd, last = 0, stats = -1, ret = 0;
+
+	umask(0077);
+	sigemptyset(&sa.sa_mask);
+	if (signal(SIGPIPE, SIG_IGN) == SIG_ERR || setsid() < 0 ||
+	    setrlimit(RLIMIT_CORE, &zero) ||
+	    prctl(PR_SET_DUMPABLE, 0) || sigaction(SIGTERM, &sa, NULL) ||
+	    sigaction(SIGINT, &sa, NULL) || sigaction(SIGHUP, &sa, NULL))
+		ret = -errno;
+	nullfd = open("/dev/null", O_RDWR | O_CLOEXEC);
+	if (!ret && (nullfd < 0 || dup2(nullfd, 0) < 0 ||
+		     dup2(nullfd, 1) < 0 || dup2(nullfd, 2) < 0))
+		ret = -errno;
+	if (nullfd > 2)
+		close(nullfd);
+	if (!ret) {
+		stats = open(MD_FS_STAT, O_CREAT | O_WRONLY | O_TRUNC |
+			     O_CLOEXEC | O_NOFOLLOW, 0600);
+		if (stats < 0)
+			ret = -errno;
+	}
+	if (!ret)
+		ret = root ? bl_fs_start(&s, root) : bl_fs_start_nvdata(&s);
+	if (!ret && stopping)
+		ret = -ECANCELED;
+	record_stats(stats, &s, ret);
+	/* A pipe inherited from the parent cannot refer to an earlier
+	 * daemon. Success is published only after the FS port was claimed. */
+	if (write(report, &ret, sizeof(ret)) != (ssize_t)sizeof(ret))
+		ret = -EPIPE;
+	close(report);
+	while (!ret && !stopping) {
+		int rc = bl_fs_read(&s, 500);
+
+		if (rc < 0 && rc != -EINTR)
+			ret = rc;
+		if ((int)s.requests != last || ret) {
+			record_stats(stats, &s, ret);
+			last = (int)s.requests;
+		}
+	}
+	bl_fs_stop(&s);
+	if (stats >= 0)
+		close(stats);
+	return ret && ret != -ENOLINK;
+}
+
+static int wait_ready(int fd)
+{
+	struct pollfd p = { .fd = fd, .events = POLLIN };
+	int ret, status;
+
+	ret = poll(&p, 1, 30000);
+	if (ret < 0)
+		return -errno;
+	if (!ret)
+		return -ETIMEDOUT;
+	if (!(p.revents & POLLIN) ||
+	    read(fd, &status, sizeof(status)) != (ssize_t)sizeof(status))
+		return -EPIPE;
+	return status;
+}
+
+/* Verify the specific GPT, private mount and file metadata. There is
+ * no start grant or FS read request, so no file content can be fetched. */
+static int check_nvdata(void)
+{
+	struct bl_fs s = BL_FS_INIT;
+	struct rlimit limit = { 0, 0 };
+	int ret, stop;
+
+	if (setrlimit(RLIMIT_CORE, &limit) || prctl(PR_SET_DUMPABLE, 0))
+		return -errno;
+	ret = control("prepare");
+	if (ret)
+		return ret;
+	ret = bl_fs_start_nvdata(&s);
+	if (!ret && ioctl(s.fd, BL_NV_FINISH, 0UL))
+		ret = -errno;
+	bl_fs_stop(&s);
+	stop = control("stop");
+	printf("nv_indexed=%u nv_fetched=%u scan=%d stop=%d\n",
+	       s.nv_indexed, s.nv_fetched, ret, stop);
+	return ret ?: stop;
+}
+
+static int claim(const char *root, int lock)
+{
+	int pipefd[2], ret;
+	int64_t deadline;
+	pid_t child;
+	char buf[1024];
+
+	if (root && strncmp(root, "/run/", 5))
+		return -EINVAL;
+	if (pipe2(pipefd, O_CLOEXEC))
+		return -errno;
+	ret = control("prepare");
+	if (ret)
+		goto close_pipe;
+	child = fork();
+	if (child < 0) {
+		ret = -errno;
+		control("stop");
+		goto close_pipe;
+	}
+	if (!child) {
+		close(pipefd[0]);
+		close(lock);
+		_exit(fsd(pipefd[1], root));
+	}
+	close(pipefd[1]);
+	ret = wait_ready(pipefd[0]);
+	close(pipefd[0]);
+	if (!ret)
+		ret = control("start");
+	deadline = monotonic_us() + 65000000;
+	while (!ret) {
+		ret = snapshot(buf, sizeof(buf));
+		if (ret)
+			break;
+		if (strstr(buf, " stage=ready ") && strstr(buf, " ready=1 "))
+			return 0;
+		if (strstr(buf, " prepared=0 ") || !strstr(buf, " fs=1 ")) {
+			ret = -ENOLINK;
+			break;
+		}
+		if (monotonic_us() >= deadline) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		usleep(100000);
+	}
+	/* The only signal target is our own still-unreaped child. */
+	if (!waitpid(child, NULL, WNOHANG))
+		kill(child, SIGTERM);
+	control("stop");
+	return ret;
+close_pipe:
+	close(pipefd[0]);
+	close(pipefd[1]);
+	return ret;
+}
+
+int modem_command(int argc, char **argv)
+{
+	char buf[1024];
+	int lock, ret = 0, rc;
+
+	if (geteuid() || getuid())
+		return 2;
+	if (argc == 2 || (argc == 3 && !strcmp(argv[2], "status")))
+		goto status;
+	if (ensure_standard_fds())
+		return 1;
+	lock = open(MD_LOCK, O_CLOEXEC | O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+	if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) {
+		if (lock >= 0)
+			close(lock);
+		fputs("Another MD1 operation is in progress or /run is unavailable\n", stderr);
+		return 1;
+	}
+	if (argc == 4 && !strcmp(argv[2], "start"))
+		ret = claim(argv[3], lock);
+	else if (argc == 3 && !strcmp(argv[2], "start-nvdata"))
+		ret = claim(NULL, lock);
+	else if (argc == 3 && !strcmp(argv[2], "check-nvdata"))
+		ret = check_nvdata();
+	else if (argc == 3 && !strcmp(argv[2], "ping"))
+		ret = control("ping");
+	else if (argc == 3 && !strcmp(argv[2], "stop"))
+		ret = control("stop");
+	else {
+		fputs("phone modem [status|start /run/<private-root>|check-nvdata|start-nvdata|ping|stop]\n", stderr);
+		close(lock);
+		return 2;
+	}
+	close(lock);
+status:
+	rc = snapshot(buf, sizeof(buf));
+	if (!rc)
+		fputs(buf, stdout);
+	if (!ret)
+		ret = rc;
+	if (ret)
+		fprintf(stderr, "MD1 command failed (%d)\n", ret);
+	return ret ? 1 : 0;
+}

@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Exercise the UFS selection and request paths on a mock descriptor. */
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <errno.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+struct device_node { const char *full_name; };
+struct device { struct device_node *of_node; };
+struct ufs_vreg { void *reg; int max_uA; };
+struct ufs_vreg_info { struct ufs_vreg *vcc, *vccq, *vccq2; };
+struct ufs_hba {
+    struct device *dev;
+    struct ufs_vreg_info vreg_info;
+    struct { int pwr_desc; } desc_size;
+    struct { u32 icc_level; } init_prefetch_data;
+};
+static struct device_node ufs = {"ufshci@11270000"}, vemc = {"ldo_vemc"};
+static struct device dev = {&ufs};
+static struct ufs_vreg vcc = {&vemc,0}, aux = {&dev,0};
+static struct ufs_hba hba = {&dev, {&vcc,NULL,NULL}, {128}, {0}};
+static unsigned notices, errors, acquired, released, writes, reads;
+static int bad, fail_read, fail_write;
+static const char *extra;
+#define IS_ENABLED(x) 1
+#define IS_ERR_OR_NULL(x) (!(x) || (uintptr_t)(x)>=(uintptr_t)-4095)
+#define kbasename(s) (s)
+#define of_machine_is_compatible(n) (bad!=1 && !strcmp(n,"mediatek,MT6877"))
+#define of_device_is_compatible(n,c) (bad!=2 && (n)==&ufs && !strcmp(c,"mediatek,mt8183-ufshci"))
+#define of_property_read_bool(n,k) (bad!=3 && !strcmp(k,"vcc-fixed-regulator"))
+#define of_property_count_u32_elems(n,k) ((bad==4 || strcmp(k,"vcc-supply")) ? 0 : 1)
+#define of_find_property(n,p,len) (extra && !strcmp(p,extra))
+#define of_device_is_available(n) (bad!=6)
+#define of_property_read_string(n,k,p) ((bad==7 || strcmp(k,"regulator-name")) ? -ENOENT : (*(p)=bad==8 ? "other" : "vemc",0))
+static struct device_node *of_parse_phandle(struct device_node *np,const char *name,int i)
+{
+    assert(np==&ufs && !strcmp(name,"vcc-supply") && i==0);
+    if(bad==5) return NULL;
+    acquired++;return &vemc;
+}
+static void of_node_put(struct device_node *n) { assert(n==&vemc);released++; }
+#define UPIU_QUERY_OPCODE_WRITE_ATTR 4
+#define QUERY_ATTR_IDN_ACTIVE_ICC_LVL 3
+#define PWR_DESC_ACTIVE_LVLS_VCC_0 2
+#define PWR_DESC_ACTIVE_LVLS_VCCQ_0 34
+#define PWR_DESC_ACTIVE_LVLS_VCCQ2_0 66
+#define POWER_DESC_MAX_ACTV_ICC_LVLS 16
+#define dev_err(d,...) (errors++)
+#define dev_info(d,...) (notices++)
+#define dev_dbg(d,...) ((void)0)
+#define kmalloc(n,kind) malloc(n)
+#define kfree(p) free(p)
+static int ufshcd_read_power_desc(struct ufs_hba *h, u8 *buf, int sz)
+{
+    assert(h==&hba && sz==128 && buf);
+    reads++;memset(buf,0,sz);return fail_read;
+}
+static int ufshcd_query_attr_retry(struct ufs_hba *h,int op,int id,int a,int b,u32 *value)
+{
+    assert(h==&hba && op==4 && id==3 && !a && !b);
+    assert(value==&hba.init_prefetch_data.icc_level);
+    writes++;return fail_write;
+}
+static u32 ufshcd_get_max_icc_level(int ua, u32 start, const u8 *buf)
+{
+    assert(ua==123 && start==15 && buf);return 7;
+}
+/* FUNCTIONS */
+static void expect(int info, int err, int write, int level)
+{
+    notices=errors=writes=reads=0;
+    hba.init_prefetch_data.icc_level=99;
+    ufshcd_init_icc_levels(&hba);
+    assert(acquired==released && reads==1 && notices==(unsigned)info);
+    assert(errors==(unsigned)err && writes==(unsigned)write);
+    assert(hba.init_prefetch_data.icc_level==(unsigned)level);
+}
+int main(void)
+{
+    expect(1,0,1,0);
+    for(bad=1; bad<=8; bad++) expect(0,1,1,0);
+    bad=0;
+    const char *props[]={"vcc-max-microamp","vccq-max-microamp","vccq2-max-microamp",
+                         "vccq-supply","vccq2-supply"};
+    for(unsigned i=0;i<5;i++){extra=props[i];expect(0,1,1,0);}
+    extra=NULL;ufs.full_name="ufshci@0";expect(0,1,1,0);ufs.full_name="ufshci@11270000";
+    vemc.full_name="ldo_other";expect(0,1,1,0);vemc.full_name="ldo_vemc";
+    hba.vreg_info.vcc=NULL;expect(0,1,1,0);hba.vreg_info.vcc=&vcc;
+    vcc.reg=NULL;expect(0,1,1,0);vcc.reg=(void *)(intptr_t)-EIO;expect(0,1,1,0);vcc.reg=&vemc;
+    dev.of_node=NULL;expect(0,1,1,0);dev.of_node=&ufs;
+    fail_read=-EIO;expect(0,1,0,99);fail_read=0;
+    fail_write=-EIO;expect(1,1,1,0);fail_write=0;
+    vcc.max_uA=123;expect(0,1,1,0);
+    hba.vreg_info.vccq=&aux;expect(0,1,1,0);
+    hba.vreg_info.vccq2=&aux;expect(0,0,1,7);
+    puts("UFS ICC: factory zero, DT refusals, references, power descriptor, real error paths and generic selection passed.");
+    return 0;
+}

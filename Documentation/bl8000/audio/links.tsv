@@ -1,0 +1,58 @@
+index	image_offset	name	stream	cpu_dai	codec_name	codec_dai	platform	flags_at_a0	ruby_line	ruby_literal_differences
+0	0x1d28360	Playback_1	Playback_1	DL1	snd-soc-dummy	snd-soc-dummy-dai		0x108000	545	same
+1	0x1d28460	Playback_12	Playback_12	DL12	snd-soc-dummy	snd-soc-dummy-dai		0x108000	556	same
+2	0x1d28560	Playback_2	Playback_2	DL2	snd-soc-dummy	snd-soc-dummy-dai		0x108000	567	same
+3	0x1d28660	Playback_3	Playback_3	DL3	snd-soc-dummy	snd-soc-dummy-dai		0x108000	578	same
+4	0x1d28760	Playback_4	Playback_4	DL4	snd-soc-dummy	snd-soc-dummy-dai		0x108000	589	same
+5	0x1d28860	Playback_5	Playback_5	DL5	snd-soc-dummy	snd-soc-dummy-dai		0x108000	600	same
+6	0x1d28960	Playback_6	Playback_6	DL6	snd-soc-dummy	snd-soc-dummy-dai		0x108000	611	same
+7	0x1d28a60	Playback_7	Playback_7	DL7	snd-soc-dummy	snd-soc-dummy-dai		0x108000	622	same
+8	0x1d28b60	Playback_8	Playback_8	DL8	snd-soc-dummy	snd-soc-dummy-dai		0x108000	633	same
+9	0x1d28c60	Playback_9	Playback_9	DL9	snd-soc-dummy	snd-soc-dummy-dai		0x108000	644	same
+10	0x1d28d60	Capture_1	Capture_1	UL1	snd-soc-dummy	snd-soc-dummy-dai		0x88000	656	same
+11	0x1d28e60	Capture_2	Capture_2	UL2	snd-soc-dummy	snd-soc-dummy-dai		0x88000	667	same
+12	0x1d28f60	Capture_3	Capture_3	UL3	snd-soc-dummy	snd-soc-dummy-dai		0x88000	678	same
+13	0x1d29060	Capture_4	Capture_4	UL4	snd-soc-dummy	snd-soc-dummy-dai		0x88000	689	same
+14	0x1d29160	Capture_5	Capture_5	UL5	snd-soc-dummy	snd-soc-dummy-dai		0x88000	700	same
+15	0x1d29260	Capture_6	Capture_6	UL6	snd-soc-dummy	snd-soc-dummy-dai		0x88000	711	same
+16	0x1d29360	Capture_7	Capture_7	UL7	snd-soc-dummy	snd-soc-dummy-dai		0x88000	722	same
+17	0x1d29460	Capture_8	Capture_8	UL8	snd-soc-dummy	snd-soc-dummy-dai		0x88000	733	same
+18	0x1d29560	Capture_Mono_1	Capture_Mono_1	UL_MONO_1	snd-soc-dummy	snd-soc-dummy-dai		0x88000	744	same
+19	0x1d29660	Capture_Mono_2	Capture_Mono_2	UL_MONO_2	snd-soc-dummy	snd-soc-dummy-dai		0x88000	755	same
+20	0x1d29760	Capture_Mono_3	Capture_Mono_3	UL_MONO_3	snd-soc-dummy	snd-soc-dummy-dai		0x88000	767	same
+21	0x1d29860	Hostless_LPBK	Hostless_LPBK	Hostless LPBK DAI	snd-soc-dummy	snd-soc-dummy-dai		0x188400	779	same
+22	0x1d29960	Hostless_FM	Hostless_FM	Hostless FM DAI	snd-soc-dummy	snd-soc-dummy-dai		0x188400	792	same
+23	0x1d29a60	Hostless_Speech	Hostless_Speech	Hostless Speech DAI	snd-soc-dummy	snd-soc-dummy-dai		0x188400	805	same
+24	0x1d29b60	Hostless_Sph_Echo_Ref	Hostless_Sph_Echo_Ref	Hostless_Sph_Echo_Ref_DAI	snd-soc-dummy	snd-soc-dummy-dai		0x188400	818	same
+25	0x1d29c60	Hostless_Spk_Init	Hostless_Spk_Init	Hostless_Spk_Init_DAI	snd-soc-dummy	snd-soc-dummy-dai		0x188400	831	same
+26	0x1d29d60	Hostless_ADDA_DL_I2S_OUT	Hostless_ADDA_DL_I2S_OUT	Hostless_ADDA_DL_I2S_OUT DAI	snd-soc-dummy	snd-soc-dummy-dai		0x108400	844	same
+27	0x1d29e60	Hostless_SRC_1	Hostless_SRC_1	Hostless_SRC_1_DAI	snd-soc-dummy	snd-soc-dummy-dai		0x188400	856	same
+28	0x1d29f60	Hostless_SRC_Bargein	Hostless_SRC_Bargein	Hostless_SRC_Bargein_DAI	snd-soc-dummy	snd-soc-dummy-dai		0x188400	869	same
+29	0x1d2a060	Primary Codec		ADDA		mt6359-snd-codec-aif1		0x184400	883	same
+30	0x1d2a160	Primary Codec CH34		ADDA_CH34		mt6359-snd-codec-aif2		0x184400	894	same
+31	0x1d2a260	AP_DMIC		AP_DMIC	snd-soc-dummy	snd-soc-dummy-dai		0x84400	903	same
+32	0x1d2a360	AP_DMIC_CH34		AP_DMIC_CH34	snd-soc-dummy	snd-soc-dummy-dai		0x84400	912	same
+33	0x1d2a460	I2S3		I2S3	snd-soc-dummy	snd-soc-dummy-dai		0x104400	921	same
+34	0x1d2a560	I2S0		I2S0	snd-soc-dummy	snd-soc-dummy-dai		0x84400	932	same
+35	0x1d2a660	I2S1		I2S1	snd-soc-dummy	snd-soc-dummy-dai		0x104400	942	same
+36	0x1d2a760	I2S2		I2S2	snd-soc-dummy	snd-soc-dummy-dai		0x84400	952	same
+37	0x1d2a860	I2S5		I2S5	snd-soc-dummy	snd-soc-dummy-dai		0x104400	963	same
+38	0x1d2a960	I2S6		I2S6	snd-soc-dummy	snd-soc-dummy-dai		0x84400	973	same
+39	0x1d2aa60	I2S7		I2S7	snd-soc-dummy	snd-soc-dummy-dai		0x104400	983	same
+40	0x1d2ab60	I2S8		I2S8	snd-soc-dummy	snd-soc-dummy-dai		0x84400	993	same
+41	0x1d2ac60	I2S9		I2S9	snd-soc-dummy	snd-soc-dummy-dai		0x104400	1003	same
+42	0x1d2ad60	HW Gain 1		HW Gain 1	snd-soc-dummy	snd-soc-dummy-dai		0x184400	1013	same
+43	0x1d2ae60	HW Gain 2		HW Gain 2	snd-soc-dummy	snd-soc-dummy-dai		0x184400	1023	same
+44	0x1d2af60	HW_SRC_1		HW_SRC_1	snd-soc-dummy	snd-soc-dummy-dai		0x184400	1033	same
+45	0x1d2b060	HW_SRC_2		HW_SRC_2	snd-soc-dummy	snd-soc-dummy-dai		0x184400	1043	same
+46	0x1d2b160	CONNSYS_I2S		CONNSYS_I2S	snd-soc-dummy	snd-soc-dummy-dai		0x84400	1053	same
+47	0x1d2b260	PCM 1		PCM 1	snd-soc-dummy	snd-soc-dummy-dai		0x184400	1062	same
+48	0x1d2b360	PCM 2		PCM 2	snd-soc-dummy	snd-soc-dummy-dai		0x184400	1072	same
+49	0x1d2b460	Hostless_UL1		Hostless_UL1 DAI	snd-soc-dummy	snd-soc-dummy-dai		0x84400	1083	same
+50	0x1d2b560	Hostless_UL2		Hostless_UL2 DAI	snd-soc-dummy	snd-soc-dummy-dai		0x84400	1092	same
+51	0x1d2b660	Hostless_UL3		Hostless_UL3 DAI	snd-soc-dummy	snd-soc-dummy-dai		0x84400	1101	same
+52	0x1d2b760	Hostless_UL6		Hostless_UL6 DAI	snd-soc-dummy	snd-soc-dummy-dai		0x84400	1110	same
+53	0x1d2b860	Hostless_HW_Gain_AAudio	Hostless_HW_Gain_AAudio	Hostless HW Gain AAudio DAI	snd-soc-dummy	snd-soc-dummy-dai		0x88400	1119	same
+54	0x1d2b960	Hostless_SRC_AAudio	Hostless_SRC_AAudio	Hostless SRC AAudio DAI	snd-soc-dummy	snd-soc-dummy-dai		0x188400	1131	same
+55	0x1d2ba60	BTCVSD	BTCVSD	snd-soc-dummy-dai	snd-soc-dummy	snd-soc-dummy-dai	18830000.mtk-btcvsd-snd	0x0	1146	same
+56	0x1d2bb60	VOW_Capture	VOW_Capture	snd-soc-dummy-dai		mt6359-snd-codec-vow		0x400	1244	same

@@ -6,26 +6,134 @@ umask 077
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin
 unset LD_LIBRARY_PATH LD_PRELOAD
 stop() { echo "phone-collect: $*" >&2; exit 1; }
-[ "$#" -eq 0 ] || stop 'No arguments expected.'
+[ "$#" -le 1 ] || stop 'Use phone-collect [--meter|--sensors].'
+mode=${1:-passive}
+case "$mode" in passive|--meter|--sensors) ;; *) stop 'Use phone-collect [--meter|--sensors].' ;; esac
 [ "$(id -u)" = 0 ] || stop 'Use the local root ACM session.'
 [ "$(uname -m)" = aarch64 ] || stop 'Expected AArch64.'
 version=$(uname -r)
+current=no
+sessions=no
+sleep_status=no
+sim=no
+modem=no
+wifi=no
+gpu=no
+# Only published board profiles and exactly one supported suffix.
 case "$version" in
-    4.19.191-bl8000-0.4.2|4.19.191-bl8000-0.5|4.19.191-bl8000-0.5-iram) ;;
-    *) stop 'Expected BL8000 Alpine 0.4.2 or 0.5.' ;;
+    4.19.191-bl8000-*) profile=${version#4.19.191-bl8000-} ;;
+    *) stop 'Expected a supported BL8000 Alpine build.' ;;
+esac
+flavor=normal
+case "$profile" in
+    *-iram) flavor=iram; profile=${profile%-iram} ;;
+    *-lab) flavor=lab; profile=${profile%-lab} ;;
+esac
+case "$profile" in
+    0.4.2|0.5|0.5.1)
+        [ "$flavor" != lab ] || stop 'Lab profile requires 0.6 or newer.'
+        if [ "$profile" = 0.4.2 ] && [ "$flavor" != normal ]; then
+            stop 'Unsupported 0.4.2 flavor.'
+        fi
+        if [ "$profile" = 0.5.1 ]; then
+            current=yes
+        else
+            [ "$mode" = passive ] || stop 'Active probes require 0.5.1 or newer.'
+        fi ;;
+    0.6|0.7|0.8.[1-6]|0.9.[1-6]|0.10.[1-8]|0.11.[1-9]|0.12)
+        current=yes
+        sessions=yes
+        case "$profile" in 0.6) ;; *) sleep_status=yes ;; esac
+        case "$profile" in 0.6|0.7) ;; *) sim=yes ;; esac
+        case "$profile" in 0.6|0.7|0.8.1) ;; *) modem=yes ;; esac
+        case "$profile" in 0.10.[5-8]|0.11.*|0.12) wifi=yes ;; esac
+        case "$profile" in 0.11.*|0.12) gpu=yes ;; esac ;;
+    *) stop 'Expected a supported BL8000 Alpine build.' ;;
 esac
 [ -x /sbin/phone ] && [ -d /run/bl8000 ] || stop 'Incomplete Alpine environment.'
 [ "$(stat -c '%u:%a' /run)" = 0:755 ] || stop 'Unexpected ownership or permissions of /run.'
 dest=$(mktemp /run/bl8000-report.XXXXXX) || stop 'Cannot create report.'
 failed=0
+series_stopped=no
 section() {
-    printf '\n--- phone %s ---\n' "$1"
-    if /sbin/phone "$1" </dev/null; then
+    printf '\n--- phone %s ---\n' "$*"
+    if /sbin/phone "$@" </dev/null; then
         printf 'result=ok\n'
     else
         printf 'result=unavailable rc=%s\n' "$?"
         failed=$((failed+1))
     fi
+}
+# Do not copy arbitrary kernel log lines, IDs, MAC addresses or command lines.
+kernel_counts() {
+    printf '\n--- boot counters ---\n'
+    dmesg 2>/dev/null | awk '
+        /couldn.t disable: -1/ { rails++ }
+        /mtk_ts_pmic: could not get #interconnect-cells/ { icc++ }
+        /modalias failure on .*mt6360_.*_dts/ { meta++ }
+        /Failed to get (hci|unipro|crypto)_rst/ { resets++ }
+        /ufshcd.*Regulator capability was not set/ { limits++ }
+        /ufshcd.*(Failed reading power descriptor|Failed configuring bActiveICCLevel)/ { icc_error++ }
+        /ufshcd.*fixed VEMC, no VCCQ\/VCCQ2 limits, requesting actvIccLevel=0/ { fixed++ }
+        /usb0 supply (vusb33|vbus) not found/ { dummy++ }
+        /Ilitek PID .*IRAM verified/ { touch++ }
+        /mtu3.*(timed out|failed|timeout)/ { usb++ }
+        /(BUG:|Oops:|WARNING: CPU:|Kernel panic)/ { severe++ }
+        END {
+            if (!NR) { print "boot_log=unavailable"; exit }
+            printf "log_rows=%u rail_refused=%u pmic_link=%u mt6360_meta=%u ufs_reset=%u ufs_limits=%u ufs_icc_error=%u ufs_fixed=%u usb_dummy=%u ili_boot=%u usb_fault=%u severe=%u\n",
+                NR, rails, icc, meta, resets, limits, icc_error, fixed, dummy, touch, usb, severe
+        }'
+}
+
+# The status row is the first line of the kernel snapshot. Read it again
+# after each command, including an apparently successful write. A restart
+# between query and readback invalidates the remainder of this series.
+idle_epoch() {
+    awk '
+        /^scp=/ {
+            rows++
+            for (i=1; i<=NF; i++) {
+                if (split($i,p,"=") != 2 || p[1] in v) bad=1
+                v[p[1]]=p[2]
+            }
+        }
+        END {
+            if (rows != 1 || bad || v["scp"] != "online" ||
+                v["board"] != "ok" || v["ipi"] != "ok" || v["layout"] != "ok" ||
+                v["blocked"] !~ /^0$/ || v["pending"] !~ /^0$/ ||
+                v["active"] !~ /^-1$/ || v["stop_err"] !~ /^0$/ ||
+                v["fifo_err"] !~ /^0$/ || v["epoch"] !~ /^[0-9]+$/) exit 1
+            print v["epoch"]
+        }'
+}
+
+sensor_samples() {
+    if ! initial=$(idle_epoch <"$dest"); then
+        printf '\n--- sensor series ---\nseries_stopped=preflight\n'
+        failed=$((failed+1))
+        series_stopped=yes
+        return
+    fi
+    for sensor in accel gyro mag light proximity; do
+        printf '\n--- phone sensors sample %s ---\n' "$sensor"
+        code=0
+        sample=$(/sbin/phone sensors sample "$sensor" </dev/null 2>&1) || code=$?
+        printf '%s\n' "$sample"
+        if ! after=$(printf '%s\n' "$sample" | idle_epoch) || [ "$after" != "$initial" ]; then
+            printf 'result=unavailable reason=scp_state command_rc=%s\n' "$code"
+            echo 'series_stopped=check_scp_and_stop_status'
+            failed=$((failed+1))
+            series_stopped=yes
+            break
+        fi
+        if [ "$code" = 0 ]; then
+            echo 'result=ok'
+        else
+            printf 'result=unavailable rc=%s\n' "$code"
+            failed=$((failed+1))
+        fi
+    done
 }
 {
     printf 'BL8000 snapshot v1\nkernel=%s\n' "$version"
@@ -41,10 +149,48 @@ section() {
         section charger
         section sensors
     fi
+    if [ "$current" = yes ]; then
+        section power
+        if [ "$sessions" = yes ]; then
+            # No argument arms a role, starts an ADC or changes a mode.
+            section port
+            section charge
+            section gauge
+            section refresh
+            section trial
+        fi
+        if [ "$sleep_status" = yes ]; then
+            section sleep
+        fi
+        if [ "$sim" = yes ]; then
+            # Board-only state. Never issue a modem or SIM command.
+            section sim
+        fi
+        if [ "$modem" = yes ]; then
+            section modem
+        fi
+        if [ "$wifi" = yes ]; then
+            # Passive WMT state only. No scan, association or profile.
+            section wifi
+        fi
+        if [ "$gpu" = yes ]; then
+            # State and cached thermal limits only, never open the JM endpoint.
+            section gpu
+            section gpu limits
+        fi
+        kernel_counts
+        case "$mode" in
+            --meter) section usb-meter ;;
+            --sensors) sensor_samples ;;
+        esac
+    fi
     printf '\nend missing_sections=%s\n' "$failed"
 } >"$dest" 2>&1
 # Root retains ownership, lab gets read-only SFTP access on this boot.
 chgrp 2200 "$dest" && chmod 0640 "$dest" || stop "Private report left at $dest"
 printf 'RAM report %s (missing sections: %s)\n' "$dest" "$failed"
+if [ "$series_stopped" = yes ]; then
+    echo 'Sensor series stopped. Check phone sensors, active and stop_err before any further probe.'
+fi
 sha256sum "$dest"
 printf 'SFTP: get %s bl8000-report.txt\n' "$dest"

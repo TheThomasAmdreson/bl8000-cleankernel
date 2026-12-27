@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/soc/mediatek/mt6877-md-power.h>
 #include <linux/workqueue.h>
 
 #include "mt6877-regulator.h"
@@ -112,6 +113,7 @@ static int mt6359p_parse_oc(struct device_node *node,
 
 #define MT6359P_DESC(_id, _name, _match, _en, _mask, _type)		\
 	.id = _id, .name = _name, .of_match = _match,			\
+	.disable_requires_use_count = 1,				\
 	.ops = &mt6359p_##_type##_ops, .type = REGULATOR_VOLTAGE,	\
 	.owner = THIS_MODULE, .of_parse_cb = mt6359p_parse_oc,		\
 	.enable_reg = _en, .enable_mask = _mask
@@ -322,6 +324,25 @@ static void mt6359p_oc_cancel(void *data)
 	cancel_delayed_work_sync(&oc->work);
 }
 
+#ifdef CONFIG_MTK_ECCCI_DRIVER
+/* Image field 0xaab is the selector also exposed by buck_vpu. Give
+ * the modem path the actual regulator owner for conflict detection.
+ */
+int mt6359p_md1_vrf(struct device *dev, struct mt6877_md_rail *rf)
+{
+	struct regulator_dev *rdev;
+
+	if (!dev || !dev->parent || !device_is_bound(dev) ||
+	    !of_device_is_compatible(dev->of_node, "mediatek,mt6359p-regulator"))
+		return -ENODEV;
+	rdev = dev_get_drvdata(dev);
+	if (!rdev || rdev->desc != &mt6359p_regs[3].desc)
+		return -ENODEV;
+	rf->rdev = rdev;
+	return mt6359p_md1_boot_selector(dev->parent, &rf->boot);
+}
+#endif
+
 static int mt6359p_regulator_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -356,6 +377,10 @@ static int mt6359p_regulator_probe(struct platform_device *pdev)
 			return PTR_ERR(oc->rdev);
 		}
 		mt6877_apply_ops(oc->rdev);
+#ifdef CONFIG_MTK_ECCCI_DRIVER
+		if (desc->vsel_reg == 0x14ac)
+			platform_set_drvdata(pdev, oc->rdev);
+#endif
 		if (of_property_match_string(dev->of_node, "interrupt-names",
 					     desc->name) < 0)
 			continue;

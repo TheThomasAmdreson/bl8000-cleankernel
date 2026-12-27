@@ -19,6 +19,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
+#include <linux/string.h>
 
 #include "i2c-core.h"
 
@@ -86,6 +87,64 @@ static struct i2c_client *of_i2c_register_device(struct i2c_adapter *adap,
 	return client;
 }
 
+/*
+ * MT6877 LK describes MT6360 resources in three unaddressed containers
+ * next to the I2C clients added by the board overlay. Preserve these OF
+ * nodes for their owners. No flags or properties are changed here.
+ */
+static bool of_i2c_mt6360_metadata(struct i2c_adapter *adap,
+				   struct device_node *node)
+{
+	static const struct {
+		const char *name;
+		const char *owner;
+		u32 addr;
+		bool controller;
+	} metadata[] = {
+		{ "mt6360_pmu_dts", "mediatek,subpmic", 0x34, true },
+		{ "mt6360_pmic_dts", "mediatek,subpmic_pmic", 0x1a, false },
+		{ "mt6360_ldo_dts", "mediatek,subpmic_ldo", 0x64, false },
+	};
+	struct device_node *bus = adap->dev.of_node, *client;
+	unsigned int i;
+	u32 id, addr, cells;
+	bool ok;
+
+	if (!IS_ENABLED(CONFIG_MACH_MT6877) || !bus || adap->nr != 5 ||
+	    node->parent != bus || of_find_property(node, "reg", NULL) ||
+	    of_find_property(node, "compatible", NULL) ||
+	    strcmp(kbasename(bus->full_name), "i2c5@11d00000") ||
+	    !of_device_is_compatible(bus, "mediatek,i2c") ||
+	    !of_machine_is_compatible("mediatek,MT6877") ||
+	    of_property_read_u32(bus, "id", &id) || id != 5 ||
+	    of_property_read_u32_index(bus, "reg", 1, &addr) ||
+	    addr != 0x11d00000)
+		return false;
+
+	for (i = 0; i < ARRAY_SIZE(metadata); i++) {
+		if (strcmp(kbasename(node->full_name), metadata[i].name))
+			continue;
+		if (metadata[i].controller) {
+			if (!of_property_read_bool(node,
+						   "interrupt-controller") ||
+			    of_property_read_u32(node, "#interrupt-cells",
+						 &cells) || cells != 2)
+				return false;
+		} else if (!of_find_property(node, "interrupt-parent", NULL) ||
+			   !of_find_property(node, "interrupts", NULL)) {
+			return false;
+		}
+		client = of_get_compatible_child(bus, metadata[i].owner);
+		ok = client && of_device_is_available(client) &&
+		     of_property_count_u32_elems(client, "reg") == 1 &&
+		     !of_property_read_u32(client, "reg", &addr) &&
+		     addr == metadata[i].addr;
+		of_node_put(client);
+		return ok;
+	}
+	return false;
+}
+
 void of_i2c_register_devices(struct i2c_adapter *adap)
 {
 	struct device_node *bus, *node;
@@ -102,6 +161,8 @@ void of_i2c_register_devices(struct i2c_adapter *adap)
 		bus = of_node_get(adap->dev.of_node);
 
 	for_each_available_child_of_node(bus, node) {
+		if (of_i2c_mt6360_metadata(adap, node))
+			continue;
 		if (of_node_test_and_set_flag(node, OF_POPULATED))
 			continue;
 
@@ -248,7 +309,8 @@ static int of_i2c_notify(struct notifier_block *nb, unsigned long action,
 		if (adap == NULL)
 			return NOTIFY_OK;	/* not for us */
 
-		if (of_node_test_and_set_flag(rd->dn, OF_POPULATED)) {
+		if (of_i2c_mt6360_metadata(adap, rd->dn) ||
+		    of_node_test_and_set_flag(rd->dn, OF_POPULATED)) {
 			put_device(&adap->dev);
 			return NOTIFY_OK;
 		}

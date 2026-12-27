@@ -121,6 +121,7 @@ static bool moving, moving_vm, no_completion, stale, bad_stream;
 static int clock_error, starts, writes, duty;
 #define __iomem
 #define DEFINE_MUTEX(n) int n
+#define mutex_trylock(p) (*(p) ? 0 : (*(p) = 1))
 #define mutex_lock(p) do { assert(!*(p)); *(p) = 1; } while (0)
 #define mutex_unlock(p) do { assert(*(p)); *(p) = 0; } while (0)
 #define lockdep_assert_held(p) assert(*(p))
@@ -197,7 +198,7 @@ static void writel(u32 value, void *p)
 #define FB_BLANK_UNBLANK 0
 #define FB_BLANK_POWERDOWN 4
 #define min(a,b) ((a) < (b) ? (a) : (b))
-struct bl8000_pwm { bool blanked; };
+struct bl8000_pwm { bool blanked, lit; };
 struct backlight_device {
 	struct { int brightness, power; } props;
 	struct bl8000_pwm pwm;
@@ -297,6 +298,8 @@ static void reset_link(enum bl8000_panel_id panel, u32 vfp)
 		.state = LINK_ON,
 	};
 	bd = (struct backlight_device){.props = {122, 0}};
+	main_pwm = &bd.pwm;
+	main_pwm->lit = true;
 	duty = 122;
 	moving = moving_vm = true;
 	no_completion = stale = bad_stream = false;
@@ -314,7 +317,11 @@ static void test_toggle(void)
 			reset_link(panel, vfp[i]);
 			assert(lcd.mode->hz == rates[i]);
 			assert(lcd.mode->clock_khz == (panel == 1 ? 339927U : 341644U));
+			assert(!bl8000_light_begin() && light_lock);
+			assert(bl8000_light_begin() == -EBUSY);
+			bl8000_light_end();
 			assert(!screen("toggle"));
+			assert(bl8000_light_begin() == -EAGAIN && !light_lock);
 			assert(lcd.state == LINK_OFF && !duty && get_power() == 4);
 			assert(pwm_writes == 16 && elapsed_us == 200000);
 			assert(starts == 1 && lcd.completed == 1);
@@ -323,6 +330,8 @@ static void test_toggle(void)
 			assert(!(dsi[DSI_START / 4] & DSI_VM_START));
 			assert(!screen("off") && starts == 1);
 			assert(!screen("toggle"));
+			assert(!bl8000_light_begin() && light_lock);
+			bl8000_light_end();
 			assert(lcd.state == LINK_ON && duty == 122 && !get_power());
 			assert(dsi[DSI_VM_CMD_CON / 4] == 0x00290521);
 			assert(pwm_writes == 32 && elapsed_us == 370000);
@@ -444,10 +453,12 @@ static void test_failures(void)
 	assert(!screen("off") && !duty);
 	fail_step = pwm_writes + 3;
 	assert(screen("on") == -EIO && !duty && get_power() == 4);
+	assert(bl8000_light_begin() == -EAGAIN && !light_lock);
 	assert(!screen("toggle") && duty == 122 && starts == 2);
 	reset_link(2, 889);
 	no_completion = true;
 	assert(screen("toggle") == -ETIMEDOUT && !duty);
+	assert(bl8000_light_begin() == -EAGAIN && !light_lock);
 	assert(lcd.state == LINK_UNKNOWN && starts == 1 && !lcd.completed);
 	assert(!(dsi[DSI_START / 4] & DSI_VM_START));
 	no_completion = false;

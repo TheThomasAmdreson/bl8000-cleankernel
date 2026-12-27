@@ -1291,6 +1291,28 @@ config SND_SOC_ML26124
 config SND_SOC_MT6351
 	tristate "MediaTek MT6351 Codec"
 
+config SND_SOC_MT6359
+	bool "MT6359P analog audio and MTKAIF on BL8000"
+	depends on SND_SOC=y && MACH_MT6877 && OF && PM
+	depends on MTK_PMIC_WRAP=y && MFD_MT6358=y
+	depends on REGULATOR && REGULATOR_MT6359P=y
+	help
+	  Analog playback, DCC capture and protocol 2 phase calibration
+	  using the board's PWRAP and the PMIC IPI VAUD18 regulator.
+	  The machine driver binds and calibrates these DAIs separately.
+
+config SND_SOC_AW88394
+	bool "Blackview BL8000 AW88394 smart amplifier"
+	depends on SND_SOC=y && MACH_MT6877 && SND_SOC_MT6877
+	depends on I2C_MTK=y && PINCTRL_MT6877 && OF_GPIO && FB_BL8000_LK=y
+	depends on FW_LOADER=y && CRYPTO=y
+	select CRYPTO_SHA256
+	select CRC32
+	help
+	  One opt-in Music profile on I2S3. Requires the exact original ACF,
+	  local speaker calibration and an unoccupied alternate-display pin.
+	  No automatic power-up, firmware programming or calibration at probe.
+
 config SND_SOC_NAU8540
        tristate "Nuvoton Technology Corporation NAU85L40 CODEC"
        depends on I2C

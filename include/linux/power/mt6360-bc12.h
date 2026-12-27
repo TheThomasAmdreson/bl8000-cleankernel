@@ -24,6 +24,7 @@ enum mt6360_charger_type {
  */
 #if IS_ENABLED(CONFIG_MT6360_PMU_CHARGER_TYPE_DETECT)
 int mt6360_enable_chg_type_det(struct device *dev, bool enable);
+int mt6360_bc12_suspend_ready(struct device *dev);
 #else
 static inline int mt6360_enable_chg_type_det(struct device *dev, bool enable)
 {

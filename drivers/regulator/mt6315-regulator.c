@@ -7,6 +7,7 @@
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/spmi.h>
+#include <linux/soc/mediatek/mt6877-md-power.h>
 
 #include "mt6877-regulator.h"
 
@@ -37,6 +38,10 @@ struct mt6315 {
 	u8 last;
 	unsigned int boot_vmodem;
 	unsigned int boot_vsram_md;
+#ifdef CONFIG_MTK_ECCCI_DRIVER
+	struct regulator_dev *md1_vbuck1;
+	struct regulator_dev *md1_vbuck4;
+#endif
 };
 
 static const struct regulator_linear_range mt6315_range[] = {
@@ -61,6 +66,7 @@ static const struct regulator_ops mt6315_ops = {
 #define MT6315_BUCK(_sid, _n, _id, _sel, _da, _en, _pwm, _ops)		\
 	{ .desc = {							\
 		.name = #_sid "_VBUCK" #_n, .of_match = #_sid "_vbuck" #_n, \
+		.disable_requires_use_count = 1,			\
 		.ops = &mt6315_ops, .type = REGULATOR_VOLTAGE,		\
 		.owner = THIS_MODULE, .id = _id,				\
 		.n_voltages = 192, .min_uV = 300000, .uV_step = 6250,	\
@@ -297,6 +303,30 @@ static int mt6315_misc_init(struct mt6315 *chip, unsigned int usid)
 	return regmap_read(chip->map, 0x1619, &chip->boot_vsram_md);
 }
 
+#ifdef CONFIG_MTK_ECCCI_DRIVER
+/* +67955c..+679660 selects the USID 3 device, never the S6 rails. */
+int mt6315_md1_rails(struct device *dev, struct mt6877_md_rail *sram,
+		     struct mt6877_md_rail *modem)
+{
+	struct mt6315 *chip;
+
+	if (!dev || !dev->parent || !device_is_bound(dev) ||
+	    !of_device_is_compatible(dev->of_node, "mediatek,mt6315_3-regulator") ||
+	    of_device_get_match_data(dev) != &mt6315_3 ||
+	    !of_device_is_compatible(dev->parent->of_node, "mediatek,mt6315") ||
+	    to_spmi_device(dev->parent)->usid != 3)
+		return -ENODEV;
+	chip = dev_get_drvdata(dev);
+	if (!chip || !chip->md1_vbuck1 || !chip->md1_vbuck4)
+		return -ENODEV;
+	sram->rdev = chip->md1_vbuck4;
+	sram->boot = chip->boot_vsram_md;
+	modem->rdev = chip->md1_vbuck1;
+	modem->boot = chip->boot_vmodem;
+	return 0;
+}
+#endif
+
 static int mt6315_regulator_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -349,6 +379,14 @@ static int mt6315_regulator_probe(struct platform_device *pdev)
 			continue;
 		}
 		mt6877_apply_ops(rdev);
+#ifdef CONFIG_MTK_ECCCI_DRIVER
+		if (variant == &mt6315_3) {
+			if (rdev->desc->vsel_reg == 0x1449)
+				chip->md1_vbuck1 = rdev;
+			if (rdev->desc->vsel_reg == 0x144f)
+				chip->md1_vbuck4 = rdev;
+		}
+#endif
 	}
 
 	ret = mt6315_irq_init(chip);

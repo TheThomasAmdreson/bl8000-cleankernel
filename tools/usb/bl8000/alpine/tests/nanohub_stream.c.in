@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* The fake SCP checks the exact outbound settings and uses a separate
+ * nibble-table CRC copied from the factory image, +0x1a3e220.
+ */
+#define FBASE (pool + 0x4e300)
+static struct wakeup_source wake;
+static unsigned int mem_writes, configs, controls, receipts, enables, disables;
+static unsigned int irq_syncs, pushes, copies;
+static bool once_fault, sent_ack, running;
+static u32 wire_seq, wire_size;
+static u8 wire_handle;
+static enum {
+	GOOD, DIRECT_RESULT, ACK_ZERO, CONFIG_REJECT, CONFIG_WRONG, BAD_PREP,
+	LOST_ENABLE, LOST_STOP, LOST_ONCE, WRONG_SEQ, LATE_ACK, MISSING_PUSH,
+	BAD_PUSH, SHORT_PUSH, BAD_CAP, BAD_RP, TOO_MANY, NO_DATA, BAD_TAG,
+	PENDING_NOTIFY, MISSED_RELEASE, IGNORED_RECORD, RESTART_ON_PUSH,
+	RESTART_ON_FRAME, STALE_ALERT, DUPLICATE, INVALID_SIZE, CRC_FAIL,
+	ZERO_REPLY, EN_BUSY, LATE_RESULT, UNKNOWN_RESULT, INTERRUPTED_CONFIG, LATE_FRAME,
+} scenario;
+
+static bool in_pool(const u8 *p)
+{
+	return (uintptr_t)p >= (uintptr_t)pool &&
+	       (uintptr_t)p < (uintptr_t)pool + sizeof(pool);
+}
+
+static void memcpy_fromio(void *out, const u8 *p, size_t size)
+{
+	assert(chip.tx_lock && !reply_lock && size == 44);
+	assert(in_pool(p) && p >= FBASE + 16 &&
+	       p + 44 <= FBASE + 16 + 0xfffc8);
+	assert((p - FBASE - 16) % 44 == 0);
+	copies++;
+	memcpy(out, p, size);
+}
+
+static void synchronize_irq(int irq)
+{
+	assert(irq == 10 && !reply_lock && !chip.tx_lock);
+	irq_syncs++;
+}
+
+static u32 ref_crc(const u8 *p, size_t n)
+{
+	static const u32 table[] = {
+		0, 0x04c11db7, 0x09823b6e, 0x0d4326d9,
+		0x130476dc, 0x17c56b6b, 0x1a864db2, 0x1e475005,
+		0x2608edb8, 0x22c9f00f, 0x2f8ad6d6, 0x2b4bcb61,
+		0x350c9b64, 0x31cd86d3, 0x3c8ea00a, 0x384fbdbd,
+	};
+	u32 crc = 0xffffffff;
+	size_t i;
+	for (i = 0; i < n; i += 4) {
+		for (unsigned int j = 0; j < 4 && i + j < n; j++)
+			crc ^= (u32)p[i + j] << (8 * j);
+		for (int j = 0; j < 8; j++)
+			crc = (crc << 4) ^ table[crc >> 28];
+	}
+	return crc;
+}
+
+static void inbound(u32 seq, u32 reason, u8 len, u8 result)
+{
+	u8 buf[112] = {0x31};
+	struct mt6877_scp_message m = {
+		.channel = 0, .id = 1, .size = len + 14, .payload = buf,
+	};
+	assert(len <= 32);
+	put_unaligned_le32(seq, buf + 1);
+	put_unaligned_le32(reason, buf + 5);
+	buf[9] = len;
+	buf[10] = result;
+	put_unaligned_le32(ref_crc(buf, len + 10), buf + 10 + len);
+	if (controls == 2 && scenario == CRC_FAIL)
+		buf[len + 10] ^= 1;
+	if (controls == 2 && scenario == INVALID_SIZE)
+		buf[9]++;
+	wire_size = m.size;
+	scp_sensors_receive(&chip, &m);
+	if (controls == 2 && scenario == DUPLICATE)
+		scp_sensors_receive(&chip, &m);
+}
+
+static void notify_push(unsigned char which, u32 pos, size_t length)
+{
+	u8 data[48] = { 0, 6, which };
+
+	put_unaligned_le32(pos, data + 8);
+	pushes++;
+	receive(data, length);
+}
+
+static void push_record(void)
+{
+	u32 pos = get_unaligned_le32(FBASE);
+	u32 start = pos == 0xfffc8 ? 0 : pos;
+	u8 *record = FBASE + 16 + start;
+	u64 ts = ++stamp;
+	assert(running && start + 44 <= FIFO_LIMIT);
+	if (scenario == NO_DATA)
+		ts = 0;
+	if (scenario == BAD_TAG)
+		ts |= (1ULL << 63);
+	if (scenario == STALE_ALERT)
+		ts--;
+	memset(record, 0, 44);
+	record[0] = wire_handle;
+	if (scenario == IGNORED_RECORD)
+		record[1] = 1;
+	put_unaligned_le32((u32)ts, record + 4);
+	put_unaligned_le32(ts >> 32, record + 8);
+	put_unaligned_le32((u32)-123, record + 12);
+	put_unaligned_le32(456, record + 16);
+	put_unaligned_le32((u32)-9876, record + 20);
+	u32 wp = start + 44;
+	if (scenario == BAD_CAP)
+		put_unaligned_le32(0xffffffff, FBASE + 8);
+	if (scenario == BAD_RP)
+		put_unaligned_le32(1, FBASE);
+	if (scenario == TOO_MANY)
+		wp = start + 44 * 65;
+	if (scenario == BAD_PUSH)
+		wp = 0xfffcc;
+	put_unaligned_le32(wp, FBASE + 4);
+	notify_push(pushes % 2 ? 4 : 1, wp, scenario == SHORT_PUSH ? 11 : 48);
+}
+
+static void fake_command_result(void)
+{
+	u32 reason = 0x1091;
+	u8 result = 1;
+
+	if (controls == 2 && scenario == ZERO_REPLY)
+		result = 0;
+	if (controls == 2 && scenario == UNKNOWN_RESULT)
+		reason = 0x1234;
+	if (controls == 2 && scenario == PENDING_NOTIFY)
+		push_record();
+	inbound(wire_seq - (controls == 2 && scenario == WRONG_SEQ), reason, 1, result);
+}
+
+static void stream_respond_fake(u32 id, u32 len)
+{
+	u8 *frame = tx + 8;
+	assert(query_lock && !reply_lock && chip.tx_lock);
+	assert(link_state.announced && link_state.initialized);
+	for (size_t i = 8 + len; i < 34 * 4; i++)
+		assert(tx[i] == 0);
+	if (id == 3) {
+		assert(len == 48 && ++configs == 1);
+		assert(get_unaligned_le32(frame) == 0x400);
+		assert(get_unaligned_le32(frame + 4) == 0x6004e300);
+		for (size_t i = 8; i < 48; i++)
+			assert(!frame[i]);
+		assert(mem_writes == 3 && link_state.stream.claimed);
+		assert(!get_unaligned_le32(FBASE) && !get_unaligned_le32(FBASE + 4));
+		assert(get_unaligned_le32(FBASE + 8) == 0xfffc8);
+		assert(get_unaligned_le32(FBASE + 12) == 0x5a5a5a5a);
+		if (scenario == INTERRUPTED_CONFIG)
+			return;
+		u8 data[48] = {0, 4};
+		if (scenario == CONFIG_REJECT)
+			data[2] = 1;
+		if (scenario == CONFIG_WRONG)
+			data[1] = 5;
+		receive(data, sizeof(data));
+		return;
+	}
+	assert(link_state.stream.ready);
+	if (id == 2) {
+		assert(len == 4 && wire_size && get_unaligned_le32(frame) == wire_size);
+		receipts++;
+		assert(irq_syncs == receipts);
+		wire_size = 0;
+		if (sent_ack) {
+			sent_ack = false;
+			fake_command_result();
+		}
+		return;
+	}
+	assert(id == 1 && len == 34);
+	assert(frame[0] == 0x31 && get_unaligned_le32(frame + 5) == 0x1091);
+	assert(frame[9] == 20 && get_unaligned_le32(frame + 10) == 0x300);
+	assert(!get_unaligned_le64(frame + 14) && get_unaligned_le32(frame + 22) == 10240);
+	assert(frame[26] == 1 || frame[26] == 2 || frame[26] == 4 ||
+	       frame[26] == 5 || frame[26] == 8);
+	assert(frame[27] <= 1 && !frame[28] && !frame[29]);
+	assert(get_unaligned_le32(frame + 30) == ref_crc(frame, 30));
+
+	controls++;
+	assert(get_unaligned_le32(frame + 1) == stream_seq && stream_seq != wire_seq);
+	wire_seq = stream_seq;
+	wire_handle = frame[26] - 1;
+	running = frame[27];
+	if (running) {
+		enables++;
+		assert(disables >= enables);
+	} else {
+		disables++;
+	}
+	if (scenario == BAD_PREP && controls == 1)
+		return;
+	if (controls == 2 && (scenario == LOST_ENABLE || scenario == LATE_FRAME || scenario == RESTART_ON_FRAME))
+		return;
+	if (controls == 2 && scenario == MISSED_RELEASE) {
+		behavior = BAD_RELEASE;
+		once_fault = true;
+	}
+	if (controls >= 3 && scenario == LOST_STOP)
+		return;
+	if (controls == 3 && scenario == LOST_ONCE)
+		return;
+	if (controls == 2 && scenario == EN_BUSY) {
+		inbound(wire_seq, 2, 0, 0);
+		return;
+	}
+	if (scenario == DIRECT_RESULT) {
+		fake_command_result();
+		return;
+	}
+	if (controls == 2 && scenario == LATE_RESULT) {
+		inbound(wire_seq - 1, 0x1091, 1, 1);
+		return;
+	}
+	sent_ack = true;
+	inbound(wire_seq - (controls == 2 && (scenario == WRONG_SEQ || scenario == LATE_ACK)),
+		0, scenario == ACK_ZERO ? 0 : 32, 1);
+}
+
+static unsigned long stream_wait_fake(int *c, unsigned long timeout)
+{
+	assert(!reply_lock && !chip.tx_lock && query_lock);
+	if (c == &frame_arrived) {
+		assert(timeout == FRAME_WAIT_MS);
+		if (scenario == LATE_FRAME && controls == 2) {
+			inbound(wire_seq, 0x1091, 1, 1);
+			return 0;
+		}
+		if (scenario == RESTART_ON_FRAME) {
+			chip.state = SCP_RESETTING;
+			scp_sensors_restart(&chip);
+			chip.state = SCP_ONLINE;
+			running = false;
+		}
+	} else {
+		assert(c == &push_arrived && timeout <= PUSH_WAIT_MS);
+		if (scenario == RESTART_ON_PUSH) {
+			chip.state = SCP_RESETTING;
+			scp_sensors_restart(&chip);
+			chip.state = SCP_ONLINE;
+			running = false;
+		} else if (scenario != MISSING_PUSH)
+			push_record();
+	}
+	if (!*c) {
+		jiffies += timeout;
+		return 0;
+	}
+	*c = 0;
+	jiffies++;
+	return 1;
+}

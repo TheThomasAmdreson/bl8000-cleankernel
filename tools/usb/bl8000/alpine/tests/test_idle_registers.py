@@ -17,6 +17,7 @@ def section(start, end):
 
 
 probe = section("#define IDLE_INFRA_BASE", "static struct regmap *__init mmsys_regmap(")
+probe += source[source.index("int bl8000_rate_planes_check("):]
 # The pre-existing frame handoff has stores. The observer must have none.
 assert not re.search(r"\b(?:write[bwlq]|iowrite\w+|writel_relaxed|regmap_write|"
                      r"regmap_update_bits|memcpy_toio|memset_io|frame_end|retire_aux)\s*\(", probe)
@@ -291,6 +292,11 @@ static void test_vectors(void)
     infra_regs[0] = U32_MAX;
     assert(strstr(sample(), "infra=unavailable"));
     assert(strstr(sample(), "infra_178_17c=-"));
+    assert(strstr(sample(), "infra_invalid=1 infra_cause=all_ones"));
+    infra_regs[1] = U32_MAX;
+    assert(strstr(sample(), "infra_invalid=3 infra_cause=all_ones"));
+    infra_regs[0] = 0;
+    assert(strstr(sample(), "infra_invalid=2 infra_cause=all_ones"));
     assert(rdma_regs[RDMA_IRQ / 4] == 0x67 && !aux_regs[OVL_SRC / 4]);
     reset();
     comp.layers = 1;
@@ -386,11 +392,51 @@ static void test_infra(void)
     assert(!held && !mapped && !comp.infra);
 }
 
+static void test_refresh_guard(void)
+{
+    reset();
+    idle_register(&comp, &directory, &video, &mode);
+    /* The observed LK handoff includes a line threshold of 0xf0. */
+    assert(bl8000_rate_planes_begin(120) == -ESTALE && !plane_lock);
+    rdma_regs[0x1c / 4] = 0xf0;
+    assert(bl8000_rate_planes_begin(60) == -ESTALE && !plane_lock);
+    assert(!bl8000_rate_planes_begin(120) && plane_lock);
+    assert(!bl8000_rate_planes_check());
+    bl8000_rate_planes_end(90);
+    assert(!plane_lock && strstr(sample(), "err=0 hz=90"));
+    assert(!bl8000_rate_planes_begin(90));
+    bl8000_rate_planes_end(60);
+    assert(!plane_lock && strstr(sample(), "err=0 hz=60"));
+    for (unsigned flags = 0; flags < 4; ++flags) {
+        rdma_regs[RDMA_IRQ / 4] = (flags << 3) | 0x67;
+        const char *s = sample();
+        assert(strstr(s, flags & 1 ? "rdma_abnormal=1" : "rdma_abnormal=0"));
+        assert(strstr(s, flags & 2 ? "rdma_uf=1" : "rdma_uf=0"));
+        assert(rdma_regs[RDMA_IRQ / 4] == ((flags << 3) | 0x67));
+    }
+    for (unsigned i = 0; i < IDLE_GOLDEN_COUNT; ++i) {
+        rdma_regs[idle_offsets[i] / 4] ^= 1;
+        assert(bl8000_rate_planes_begin(60) == -ESTALE && !plane_lock);
+        rdma_regs[idle_offsets[i] / 4] ^= 1;
+    }
+    for (unsigned i = 0; i < IDLE_GOLDEN_COUNT; ++i)
+        rdma_regs[idle_offsets[i] / 4] = idle_image120[i];
+    rdma_regs[0x1c / 4] = 2214;
+    assert(!bl8000_rate_planes_begin(60));
+    main_regs[OVL_ADDR / 4] ^= 1;
+    assert(bl8000_rate_planes_check() == -ESTALE);
+    main_regs[OVL_ADDR / 4] ^= 1;
+    bl8000_rate_planes_end(0);
+    denied(false);
+    assert(bl8000_rate_planes_begin(120) == -ESTALE && !plane_lock);
+}
+
 int main(void)
 {
     test_vectors();
     test_rejections();
     test_infra();
+    test_refresh_guard();
     puts("BL8000 idle: read-only register vectors, live gate, stale samples, map failures passed.");
     return 0;
 }

@@ -2,6 +2,10 @@
 /* SCP RV55 mailboxes. The BL8000 tables give sizes in 32-bit words. */
 #include <linux/delay.h>
 #include <linux/of.h>
+#ifdef CONFIG_BL8000_MD_SCP
+#include <linux/soc/mediatek/mt6877-md.h>
+#endif
+#include <asm/unaligned.h>
 
 #include "scp.h"
 
@@ -81,6 +85,19 @@ static int scp_mailbox_write_locked(struct mt6877_scp *scp,
 	}
 
 	spin_lock_irqsave(&scp->state_lock, flags);
+#ifdef CONFIG_BL8000_MD_SCP
+	if (pin == &scp->tx[SCP_MD_OUT] &&
+	    (scp->state != SCP_ONLINE || bl8000_md_start_permit(0))) {
+		spin_unlock_irqrestore(&scp->state_lock, flags);
+		return -ESHUTDOWN;
+	}
+	if (pin == &scp->tx[SCP_MD_OUT] && data[0] == (2U << 16) &&
+	    (readl(box->clear) & BIT(scp->rx[SCP_MD_IN].bit))) {
+		/* Dispatch a pending state with its previous submission. */
+		spin_unlock_irqrestore(&scp->state_lock, flags);
+		return -EBUSY;
+	}
+#endif
 	if (!scp_can_send(scp)) {
 		spin_unlock_irqrestore(&scp->state_lock, flags);
 		return -ESHUTDOWN;
@@ -93,6 +110,10 @@ static int scp_mailbox_write_locked(struct mt6877_scp *scp,
 		writel_relaxed(data[i], box->base + pin->bit * 8 + i * 4);
 	mb();
 	writel(BIT(pin->bit), box->set);
+#ifdef CONFIG_BL8000_MD_SCP
+	if (pin == &scp->tx[SCP_MD_OUT] && data[0] == (2U << 16))
+		scp->md_submission = scp->md_submission + 1 ?: 1;
+#endif
 	spin_unlock_irqrestore(&scp->state_lock, flags);
 
 	if (timeout_ms) {
@@ -108,13 +129,126 @@ static int scp_mailbox_write_locked(struct mt6877_scp *scp,
 	return ret;
 }
 
+#ifdef CONFIG_BL8000_MD_SCP
+/* +8d9304..+8d9508: one initial submission and up to ten retries
+ * only for an occupied pin. TX3 has no ACK pin. Never replay after
+ * ringing its doorbell, even when releasing the wake request fails.
+ * This optional client must never initiate an SCP reset.
+ */
+int scp_md_send_locked(struct mt6877_scp *scp, u32 epoch, const u32 message[2])
+{
+	unsigned int attempt;
+	int ret, release;
+
+	lockdep_assert_held(&scp->tx_lock);
+	if (!epoch || mt6877_scp_md_epoch() != epoch ||
+	    bl8000_md_start_permit(0))
+		return -ESHUTDOWN;
+	ret = scp_awake_request_locked(scp, true, false);
+	if (ret)
+		return ret;
+	for (attempt = 0; attempt <= 10; attempt++) {
+		if (mt6877_scp_md_epoch() != epoch ||
+		    bl8000_md_start_permit(0)) {
+			ret = -ESHUTDOWN;
+			break;
+		}
+		ret = scp_mailbox_write_locked(scp, &scp->tx[SCP_MD_OUT],
+					       message, 2, 0);
+		if (ret != -EBUSY || attempt == 10)
+			break;
+		usleep_range(1000, 1200);
+	}
+	release = scp_awake_request_locked(scp, false, false);
+	return ret ?: release;
+}
+#endif
+
 #ifdef CONFIG_BL8000_NANOHUB
-/* Only the fixed, zero-padded AP hello and two read requests are legal. */
+/*
+ * +8ba480..a648. The NanoHub wire CRC consumes little-endian words
+ * most-significant bit first and zero pads the last incomplete word.
+ * It is not the kernel's usual reflected byte-oriented CRC.
+ */
+u32 scp_sensor_crc(const u8 *src, size_t len)
+{
+	u32 crc = ~0U;
+
+	while (len) {
+		u32 v = 0;
+		unsigned int i;
+
+		for (i = 0; len && i < 4; i++, len--)
+			v |= (u32)*src++ << (8 * i);
+		crc ^= v;
+		for (i = 0; i < 32; i++)
+			crc = (crc << 1) ^ ((crc >> 31) ? 0x04c11db7 : 0);
+	}
+	return crc;
+}
+
+/* Report a submitted doorbell even if the subsequent wake release fails.
+ * No optional sensor command is allowed to reset the shared SCP.
+ */
+static int scp_sensor_submit_locked(struct mt6877_scp *scp, const u32 *msg,
+				    bool *sent)
+{
+	int ret, release;
+
+	lockdep_assert_held(&scp->tx_lock);
+	*sent = false;
+	if (READ_ONCE(scp->state) != SCP_ONLINE)
+		return -ESHUTDOWN;
+	ret = scp_awake_request_locked(scp, true, false);
+	if (ret)
+		return ret;
+	ret = scp_mailbox_write_locked(scp, &scp->tx[11], msg,
+				       SCP_LEGACY_TX_WORDS, 0);
+	*sent = !ret;
+	release = scp_awake_request_locked(scp, false, false);
+	return release ? release : ret;
+}
+
+/* +8b574c..57fc, +8ba250..a27c, +8bae38..af1c, +8bb3c0..b3d4.
+ * Whitelist the five sample handles. Only a zero-latency 100 ms
+ * period is used (+8b59e4..59f0, 1024000000000 / 100000000).
+ */
+int scp_sensor_stream_locked(struct mt6877_scp *scp, u8 handle, bool enable,
+			     u32 seq, u32 receipt, bool *sent)
+{
+	u32 msg[SCP_LEGACY_TX_WORDS] = { 0 };
+	u8 *p = (u8 *)&msg[2];
+
+	*sent = false;
+	if (receipt) {
+		/* +8bb4b4..b4d8: release each received packet by its size. */
+		if (handle || seq || enable || receipt > SCP_SENSOR_PACKET)
+			return -EINVAL;
+		msg[0] = 2;
+		msg[1] = sizeof(u32);
+		msg[2] = receipt;
+	} else {
+		if (!seq || handle >= 8 || !(BIT(handle) & 0x9b))
+			return -EINVAL;
+		msg[0] = 1;
+		msg[1] = 34;
+		p[0] = 0x31;
+		put_unaligned_le32(seq, p + 1);
+		put_unaligned_le32(0x1091, p + 5);
+		p[9] = 20;
+		put_unaligned_le32(0x300, p + 10);
+		put_unaligned_le32(10240, p + 22);
+		p[26] = handle + 1;
+		p[27] = enable;
+		put_unaligned_le32(scp_sensor_crc(p, 30), p + 30);
+	}
+	return scp_sensor_submit_locked(scp, msg, sent);
+}
+
 int scp_sensor_send_locked(struct mt6877_scp *scp, u8 handle, u8 action)
 {
-	const struct scp_pin *pin = &scp->tx[11];
 	u32 msg[SCP_LEGACY_TX_WORDS] = { 0 };
-	int ret, release;
+	bool sent;
 
 	lockdep_assert_held(&scp->tx_lock);
 	if (READ_ONCE(scp->state) != SCP_ONLINE)
@@ -123,6 +257,18 @@ int scp_sensor_send_locked(struct mt6877_scp *scp, u8 handle, u8 action)
 		/* +8b9688..96a0, legacy channel 0, ID 4, u32 zero. */
 		msg[0] = 4;
 		msg[1] = sizeof(u32);
+	} else if (action == SCP_SENSOR_CONFIG && !handle) {
+		const struct scp_block *b = &scp->blocks[SCP_SENSOR_BLOCK];
+
+		/* +8b6894..6900. Only the prevalidated BL8000 FIFO. */
+		if (b->size != SZ_1M || !b->base ||
+		    b->start != scp->shared.start + 0x4e300 ||
+		    b->start < 0x50000000 || b->start > 0x90000000 - SZ_1M)
+			return -EINVAL;
+		msg[0] = 3;
+		msg[1] = SCP_SENSOR_BYTES;
+		msg[2] = action << 8;
+		msg[3] = lower_32_bits(b->start);
 	} else if ((action == SCP_SENSOR_INFO || action == SCP_SENSOR_DATA) &&
 		   handle < 8 && (0xbb & BIT(handle))) {
 		/* +8b9f9c..9fb0, +8b61a0..61c4, +8b6384..6388, +8b65b0. */
@@ -135,13 +281,7 @@ int scp_sensor_send_locked(struct mt6877_scp *scp, u8 handle, u8 action)
 		return -EINVAL;
 	}
 
-	/* A diagnostic query cannot request a reset of the shared SCP. */
-	ret = scp_awake_request_locked(scp, true, false);
-	if (ret)
-		return ret;
-	ret = scp_mailbox_write_locked(scp, pin, msg, ARRAY_SIZE(msg), 0);
-	release = scp_awake_request_locked(scp, false, false);
-	return release ? release : ret;
+	return scp_sensor_submit_locked(scp, msg, &sent);
 }
 #endif
 
@@ -162,6 +302,11 @@ int scp_ipi_send(struct mt6877_scp *scp, u32 id, const u32 *data,
 
 	if (id >= SCP_IPIS || !data || !words || timeout_ms > 500)
 		return -EINVAL;
+#ifdef CONFIG_BL8000_MD_SCP
+	/* TX3 is owned exclusively by the address-checked MD1 interface. */
+	if (id == SCP_MD_OUT)
+		return -EPERM;
+#endif
 	pin = &scp->tx[id];
 	if (!pin->words || words > pin->words)
 		return -EMSGSIZE;
@@ -238,6 +383,12 @@ static void scp_dispatch(struct mt6877_scp *scp, const struct scp_pin *pin,
 	struct mt6877_scp_message msg;
 
 	switch (pin->id) {
+#ifdef CONFIG_BL8000_MD_SCP
+	case SCP_MD_IN:
+		if (pin->words == 2 && !pin->ack)
+			scp_md_rx(scp, data);
+		break;
+#endif
 	case 9:
 	case 22:
 		if (pin->words == 1)

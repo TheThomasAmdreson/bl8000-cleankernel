@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Coupled synthetic supplies and Type-C traffic, no actual device. */
+
+static void coupled_gap(const char *cmd,bool soc)
+{
+    pm_start(soc);start();assert(!command(cmd));
+    levels(0,0,false,true);advance(1);
+    assert(trial.step==BL_GAP&&!trial.held);
+    usb_idle=true;advance(125);
+    if(!trial.held)fprintf(stderr,"gap error=%d step=%d\n",trial.error,trial.step);
+    assert(trial.held);
+}
+static void end_coupled(void)
+{
+    levels(0,0,false,true);
+    for(int i=0;i<15&&trial.mode!=BL_SINK;i++)advance(150);
+    assert(trial.mode==BL_SINK && trial.step==BL_IDLE && !trial.held);
+    assert(!as_host&&!bl8000_vbus_active()&&!bl8000_vbus_ready()&&!visible);
+    pm_cleanup();
+}
+static void coupled_abort(void)
+{
+    /* PMU CHRDET has its own IRQ and can lag a valid TCPC input. */
+    for(int fail=0;fail<2;fail++){
+        coupled_gap("pd",false);
+        levels(3,0,false,true);advance(1);advance(290);
+        levels(3,0,true,false);pm_levels(false);
+        alert(TCPC_ALERT_POWER_STATUS);advance(1);
+        assert(trial.step==BL_RP&&!trial.reserved&&!tx_count);
+        if(fail){
+            advance(150);
+            assert(trial.error==-ETIMEDOUT&&!trial.reserved);
+        }else{
+            pm_levels(true);advance(15);
+            assert(trial.step==BL_CAPS && trial.reserved&&!trial.error);
+            assert(!command("stop"));
+        }
+        end_coupled();
+    }
+    /* Stop while waiting for a physical gap. The live data cable stays up. */
+    pm_start(false);start();assert(!command("arm-otg"));
+    assert(trial.step==BL_DETACH);assert(!command("stop"));
+    assert(trial.mode==BL_SINK&&!trial.held&&!pm_active());pm_cleanup();
+
+    /* An old USB role that will not drain cannot reserve the power path. */
+    pm_start(false);start();assert(!command("arm-source"));
+    levels(0,0,false,true);advance(1);advance(125);
+    assert(trial.step==BL_GAP&&!trial.held&&!bl8000_vbus_active());
+    advance(BL_ARM_MS);end_coupled();
+
+    /* Failed queue submission at prepare, then during source validation. */
+    pm_start(false);start();assert(!command("arm-otg"));
+    levels(0,0,false,true);advance(1);fail_queue=true;usb_idle=true;
+    advance(125);assert(!pm_active()&&!bl8000_vbus_active());end_coupled();
+    coupled_gap("arm-otg",false);advance(15);
+    levels(2,0,false,true);advance(1);advance(120);assert(bl8000_vbus_active());
+    fail_queue=true;levels(2,0,true,false);advance(10);
+    assert(!pm_active()&&!bl8000_vbus_active()&&!host_starts);end_coupled();
+
+    /* A stale worker does not regain authority after the cable has gone. */
+    coupled_gap("arm-otg",false);advance(15);
+    levels(2,0,false,true);advance(1);advance(120);
+    defer=true;levels(2,0,true,false);advance(10);assert(delayed);
+    levels(0,0,false,true);alert(TCPC_ALERT_CC_STATUS);advance(1);
+    assert(!bl8000_vbus_active()&&!bl8000_vbus_ready());
+    flush_work(delayed);assert(!host_starts);end_coupled();
+
+    /* xHCI refused the role. Power is withdrawn before reverting the route. */
+    coupled_gap("arm-otg",false);advance(15);
+    levels(2,0,false,true);advance(1);advance(120);
+    fault_host=-EBUSY;levels(2,0,true,false);advance(10);advance(10);advance(10);
+    assert(!pm_active()&&!bl8000_vbus_active()&&host_starts==1&&!as_host);
+    end_coupled();
+
+    /* Explicit stop from the active role. Rereading the TCPC must not
+     * turn a discharged source back on.
+     */
+    coupled_gap("arm-otg",false);advance(15);
+    levels(2,0,false,true);advance(1);advance(120);
+    levels(2,0,true,false);advance(10);advance(10);advance(10);
+    assert(pm_active()&&as_host&&bl8000_vbus_ready());
+    assert(!command("stop"));assert(!bl8000_vbus_active());
+    end_coupled();
+}
+static void joined_host(bool host,bool cc2,int fault)
+{
+    coupled_gap(host?"arm-otg":"arm-source",false);
+    assert(trial.step==BL_RESERVE);advance(15);assert(trial.step==BL_WAIT_RD);
+    if(fault==1){levels(cc2?0:2,cc2?2:0,true,false);advance(1);assert(!bl8000_vbus_active());end_coupled();return;}
+    levels(cc2?0:2,cc2?2:0,false,true);
+    advance(10);advance(120);
+    assert(trial.step==BL_RISE&&bl8000_vbus_active()&&!host_starts);
+    levels(cc2?0:2,cc2?2:0,true,false);
+    if(fault==2)pm_fault(3);
+    advance(10);advance(10);
+    if(fault==2){assert(!bl8000_vbus_active()&&!host_starts);end_coupled();return;}
+    if(host)advance(10);
+    assert(trial.step==BL_ACTIVE&&as_host==host&&bl8000_vbus_ready());
+    if(fault==3){pm_fault(4);advance(205);assert(!bl8000_vbus_active());end_coupled();return;}
+    if(fault==4){
+        assert(BL_RUN_MS==55000);
+        for(int k=0;k<300&&trial.step==BL_ACTIVE;k++)advance(200);
+        assert(trial.step==BL_STOPPING&&!trial.error&&!bl8000_vbus_active());
+        assert(trial.seen==(host?3U:1U));
+        end_coupled();assert(!trial.error);return;
+    }
+    if(fault==5){
+        assert(!command("stop"));levels(0,0,false,true);pm_levels(true);
+        for(int j=0;j<8;j++)advance(300);
+        assert(trial.step==BL_BLOCKED&&trial.draining&&!bl8000_vbus_active());
+        assert(trial.held&&trial.reserved&&!as_host);
+        pm_levels(false);advance(250);
+        assert(trial.mode==BL_SINK&&!trial.held&&!trial.reserved);
+        end_coupled();return;
+    }
+    advance(205);
+    assert(as_host==host);
+    levels(0,0,true,false);alert(TCPC_ALERT_CC_STATUS);advance(1);
+    assert(!bl8000_vbus_active()&&!bl8000_vbus_ready()&&trial.step==BL_STOPPING);
+    end_coupled();
+}
+/* Numerical ratings in the BL8000 DoC (2023-12-22) and FCC 2A7DX-BL8000
+ * exhibit 7626568 p.6. This is a synthetic advertisement. No claim that
+ * the real unit uses these flags, object order, or even this exact list.
+ */
+static void hj_c6_source(void)
+{
+    const u32 offered[]={
+        PDO_FIXED(5000U,3000U,0), PDO_FIXED(9000U,3000U,0),
+        PDO_FIXED(12000U,2500U,0), PDO_FIXED(15000U,2000U,0),
+        PDO_FIXED(20000U,1500U,0), wire_pps(3300U,11000U,3000U)
+    };
+    u8 bytes[sizeof(offered)];
+    for(unsigned i=0;i<ARRAY_SIZE(offered);i++)
+        put_unaligned_le32(offered[i],bytes+4*i);
+    reply(PD_DATA_SOURCE_CAP,ARRAY_SIZE(offered),false,bytes);
+    snapshot("pdo_rev=2 pdos=0001912c,0002d12c,0003c0fa,0004b0c8,00064096,c0dc213c ");
+    assert(trial.pd.caps.apdo==6);
+    assert(trial.pd.caps.min_mv==6800&&trial.pd.caps.max_mv==11000);
+    assert(trial.pd.caps.max_ma==3000);
+}
+static void joined_pd(bool pps,int fault)
+{
+    coupled_gap(pps?"arm-pps":"pd",fault!=1&&fault!=12);
+    assert(trial.step==BL_WAIT_RP);rp=3;levels(rp,0,true,false);
+    advance(1);advance(120);assert(trial.step==BL_CAPS);
+    rx_id=0;rev=PD_REV30;hj_c6_source();
+    assert(trial.step==BL_ACCEPT&&tx_count==1&&rdo_index(last_word)==1);
+    assert(rdo_op_current(last_word)==500&&rdo_max_current(last_word)==500);
+    if(fault==7)pm_fault(1);
+    confirm_pd();
+    if(fault==7){assert(trial.step==BL_STOPPING&&!pm_active());end_coupled();return;}
+    assert(trial.pd.mv==5000&&trial.pd.ma==500&&pm_active());
+    if(!pps){
+        assert(trial.step==BL_ACTIVE);advance(510);advance(20);
+        assert(!trial.error);assert(!command("stop"));end_coupled();return;
+    }
+    assert(trial.step==BL_ACCEPT&&rdo_index(last_word)==6);
+    assert(((last_word>>9)&0x7ff)==250&&(last_word&127)==20);
+    confirm_pd();
+    assert(trial.step==BL_STATUS&&trial.pd.probe&&!trial.pd.high);
+    send_status(250,9,2);
+    assert(trial.step==BL_ACCEPT&&rdo_index(last_word)==1&&trial.pd.probe_ok);
+    assert(rdo_op_current(last_word)==500&&rdo_max_current(last_word)==500);
+    if(fault==2||fault==5)pm_fault(fault);
+    assert(trial.pd.ceiling_mv==5000);
+    if(fault!=11&&fault!=12)
+        trial.pd.ceiling_mv=BL_MAX_MV;
+    confirm_pd();
+    if(fault==11||fault==12){
+        assert(trial.step==BL_STOPPING && trial.seen==52);
+        assert(!trial.error && !pm_active() && !pm_pump() && tx_count==4);
+        assert(trial.peak_mv==5000 && trial.peak_ma==1000);
+        end_coupled();assert(!trial.error);return;
+    }
+    assert(trial.step==BL_OFFER);
+    /* A successful offer grants no authority if SOC, a real
+     * protection bit, or the I2C read changes before RDO.
+     */
+    if(fault>=8)pm_fault(fault);
+    advance(2);
+    if(fault==1||fault==2||fault==5||fault>=8){
+       assert(!pm_active()&&!pm_pump()&&!trial.pd.high&&trial.step==BL_STOPPING);
+       assert(tx_count==4&&trial.peak_mv==5000&&!trial.pd.high);
+       end_coupled();return;
+    }
+    assert(trial.step==BL_ACCEPT&&trial.pd.high);
+    assert(rdo_index(last_word)==6);
+    int mv=((last_word>>9)&0x7ff)*20;
+    assert(mv==7980&&(last_word&127)==20);
+    pm_input(mv-10,10);
+    confirm_pd();
+    assert(trial.step==BL_STATUS&&trial.pd.pps);
+    send_status(mv/20,1,2);
+    if(trial.step!=BL_ACTIVE)fprintf(stderr,"pps failure=%d step=%d\n",trial.error,trial.step);
+    assert(pm_pump()&&pm_active()&&trial.step==BL_ACTIVE);
+    if(fault==6){
+      pm_fault(6);advance(510);
+      if(trial.step==BL_STATUS)send_status(mv/20,18,2);
+      advance(15);assert(!pm_pump());end_coupled();return;
+    }
+    pm_input(mv-10,900);advance(510);
+    send_status(mv/20,18,2);
+    if(trial.step==BL_ACCEPT){
+       mv=((last_word>>9)&0x7ff)*20;pm_input(mv-10,900);confirm_pd();
+       send_status(mv/20,18,2);
+    }
+    assert(trial.step==BL_ACTIVE&&pm_pump());
+    assert(!command("stop"));advance(1);
+    assert(!pm_pump()&&trial.returning&&trial.step==BL_ACCEPT);
+    confirm_pd();end_coupled();
+}
+int main(void)
+{
+  coupled_abort();
+  puts("Joint aborts: idle wait, busy host, failed or late workers and stop under load passed.");
+  for(int h=0;h<=1;h++)for(int c=0;c<=1;c++)for(int f=0;f<6;f++)joined_host(h,c,f);
+  puts("Joint TCPC and PMU: two source roles, both orientations, activation, emergency disconnect and cleanup passed.");
+  joined_pd(true,11);joined_pd(true,12);
+  joined_pd(false,0);joined_pd(true,1);joined_pd(true,2);joined_pd(true,5);joined_pd(true,7);
+  joined_pd(true,8);joined_pd(true,9);joined_pd(true,10);
+  puts("Joint PD: simulated HJ-C6-33-EU/US, 5 fixed PDOs + PPS at #6; 5V probe, no elevation without SOC and protections.");
+  joined_pd(true,0);joined_pd(true,6);
+  puts("Joint synthetic PPS: fresh simulated SOC and measurements, request, switch, guard, stop and safe release passed.");
+}

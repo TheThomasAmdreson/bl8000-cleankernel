@@ -1,11 +1,28 @@
-"""Extract only the volatile BL8000 ILI7807 boot blocks from the stock Image."""
-import hashlib
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Extract and verify the three volatile blocks used by the BL8000 SPI driver."""
+import argparse
 from pathlib import Path
 import sys
 
-image = Path(sys.argv[1]).read_bytes()
-if hashlib.sha256(image).hexdigest() != 'd3e99b245c0bf891e009d77b1ff56816b5f0f5f2abb33f5432ab4df801059c35':
-    raise SystemExit('Wrong BL8000 stock Image')
-base = 0x1e224b8 + 0x100
-data = image[base:base+0x14000] + image[base+0x28000:base+0x2a200]
-Path(sys.argv[2]).write_bytes(data)
+import pack
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "scripts/bl8000"))
+import ili_profile
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("stock", type=Path, help="uncompressed factory Image or verified CTPM_FW_DEF")
+    p.add_argument("output", type=Path, help="new bl8000-ili.bin, outside the source tree")
+    args = p.parse_args()
+    try:
+        data = pack.check_touch(ili_profile.payload(args.stock))
+        pack.publish(args.output, data)
+    except (ValueError, OSError) as exc:
+        p.error(str(exc))
+    print(f"{pack.TOUCH_SHA256}  {args.output}")
+
+
+if __name__ == "__main__":
+    main()

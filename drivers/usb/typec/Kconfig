@@ -67,7 +67,18 @@ config TCPC_MT6360
 	help
 	  Monitor the MT6360 CC and VBUS inputs and the USB3 orientation
 	  switches on the MT6877 board. This supports a Type-C sink with
-	  USB device data role. Source mode and PD negotiation are omitted.
+	  USB device data role. Additional power roles require a separate
+	  laboratory configuration and explicit operator action.
+
+config BL8000_PORT_LAB
+	bool "BL8000 manual Type-C source and PD/PPS trials"
+	depends on TCPC_MT6360=y && USB_MTU3_MT6877=y
+	depends on BL8000_POWER_LAB && USB_XHCI_MTK=y && EXTCON_MTK_USB=y
+	help
+	  Keep the existing sink path on boot. A privileged, single-use
+	  request can select a different role only after a physical detach
+	  and checks by both the Type-C controller and the power manager.
+	  Only for supervised tests of the verified BL8000 board.
 
 config TYPEC_TCPM
 	tristate "USB Type-C Port Controller Manager"
