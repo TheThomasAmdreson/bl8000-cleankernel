@@ -212,7 +212,7 @@
 #include <linux/time.h>
 #include <linux/fb.h>
 
-#if (CONFIG_WLAN_SERVICE == 1)
+#if defined(CONFIG_WLAN_SERVICE) && (CONFIG_WLAN_SERVICE == 1)
 #include "agent.h"
 #endif
 
@@ -342,6 +342,22 @@ enum ENUM_RSSI_TRIGGER_TYPE {
 	ENUM_RSSI_TRIGGER_LESS,
 	ENUM_RSSI_TRIGGER_TRIGGERED,
 	ENUM_RSSI_TRIGGER_NUM
+};
+
+enum ENUM_NET_REG_STATE {
+	ENUM_NET_REG_STATE_UNREGISTERED,
+	ENUM_NET_REG_STATE_REGISTERING,
+	ENUM_NET_REG_STATE_REGISTERED,
+	ENUM_NET_REG_STATE_UNREGISTERING,
+	ENUM_NET_REG_STATE_NUM
+};
+
+enum ENUM_P2P_REG_STATE {
+	ENUM_P2P_REG_STATE_UNREGISTERED,
+	ENUM_P2P_REG_STATE_REGISTERING,
+	ENUM_P2P_REG_STATE_REGISTERED,
+	ENUM_P2P_REG_STATE_UNREGISTERING,
+	ENUM_P2P_REG_STATE_NUM
 };
 
 enum ENUM_PKT_FLAG {
@@ -550,6 +566,9 @@ struct GLUE_INFO {
 
 	struct timer_list tickfn;
 
+	struct GL_P2P_DEV_INFO *prP2PDevInfo;
+	struct GL_P2P_INFO *prP2PInfo[KAL_P2P_NUM];
+
 	/* NVRAM availability */
 	u_int8_t fgNvramAvailable;
 
@@ -633,7 +652,7 @@ struct GLUE_INFO {
 	uint32_t u4FWRoamingEnable;
 
 	/*service for test mode*/
-#if (CONFIG_WLAN_SERVICE == 1)
+#if defined(CONFIG_WLAN_SERVICE) && (CONFIG_WLAN_SERVICE == 1)
 	struct service rService;
 #endif
 
@@ -647,10 +666,21 @@ typedef void (*PFN_LINUX_TIMER_FUNC) (unsigned long);
 /* generic sub module init/exit handler
  *   now, we only have one sub module, p2p
  */
+typedef u_int8_t(*SUB_MODULE_INIT) (struct GLUE_INFO
+				    *prGlueInfo);
+typedef u_int8_t(*SUB_MODULE_EXIT) (struct GLUE_INFO
+				    *prGlueInfo);
+
+struct SUB_MODULE_HANDLER {
+	SUB_MODULE_INIT subModInit;
+	SUB_MODULE_EXIT subModExit;
+	u_int8_t fgIsInited;
+};
 
 struct NETDEV_PRIVATE_GLUE_INFO {
 	struct GLUE_INFO *prGlueInfo;
 	uint8_t ucBssIdx;
+	u_int8_t ucIsP2p;
 	u_int8_t ucMddpSupport;
 	struct net_device_stats stats;
 };
@@ -951,6 +981,9 @@ static inline u16 mtk_wlan_ndev_select_queue(
  *******************************************************************************
  */
 
+void p2pSetMulticastListWorkQueueWrapper(struct GLUE_INFO
+		*prGlueInfo);
+
 struct GLUE_INFO *wlanGetGlueInfo(void);
 u16 wlanSelectQueue(struct net_device *dev,
 		struct sk_buff *skb,
@@ -1003,6 +1036,8 @@ void wlanUpdateChannelTable(struct GLUE_INFO *prGlueInfo);
 
 int set_p2p_mode_handler(struct net_device *netdev,
 			 struct PARAM_CUSTOM_P2P_SET_STRUCT p2pmode);
+
+const struct net_device_ops *wlanGetNdevOps(void);
 
 extern void connectivity_export_show_stack(struct task_struct *tsk,
 	unsigned long *sp);

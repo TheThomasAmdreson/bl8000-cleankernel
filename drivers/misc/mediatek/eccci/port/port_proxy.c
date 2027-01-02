@@ -14,6 +14,10 @@
 #include <linux/slab.h>
 #include <linux/soc/mediatek/mt6877-md.h>
 #ifdef CONFIG_BL8000_NVDATA_RO
+#include <linux/err.h>
+#include <linux/pid.h>
+#include <linux/sched.h>
+#include <linux/string.h>
 #include <linux/soc/mediatek/bl8000-nvdata.h>
 #include <uapi/linux/bl8000-nvdata.h>
 #endif
@@ -51,6 +55,8 @@ struct handle {
 	int pending_tx;
 #ifdef CONFIG_BL8000_NVDATA_RO
 	struct bl_nv_session *nv;
+	struct bl_nv_failure nv_first;
+	struct pid *nv_reporter;
 #endif
 	unsigned int epoch;
 };
@@ -124,7 +130,8 @@ static int port_open(struct inode *inode, struct file *file)
 		kfree(h);
 		return -EBUSY;
 	}
-	if (!live(h) || (!p->fs && !allowed(p))) {
+	if (!live(h) || !bl8000_md_probe_port_ok(p->fs) ||
+	    (!p->fs && !allowed(p))) {
 		atomic_set(&p->opened, 0);
 		kfree(h);
 		return -ENODEV;
@@ -155,6 +162,7 @@ static int port_release(struct inode *inode, struct file *file)
 		bl8000_md_request_stop(-EPIPE);
 	ccci_free_skb(h->fragment);
 #ifdef CONFIG_BL8000_NVDATA_RO
+	put_pid(h->nv_reporter);
 	bl8000_nv_md_release(h->nv);
 #endif
 	kfree(h);
@@ -304,6 +312,31 @@ static __poll_t port_poll(struct file *file, poll_table *wait)
 }
 
 #ifdef CONFIG_BL8000_NVDATA_RO
+/* No new storage request, session or fetch grant. The owning thread
+ * may read this receipt until its next index attempt, stop or close.
+ */
+static long nv_last_error(struct handle *h, unsigned long arg)
+{
+	const struct bl_nv_failure *first = &h->nv_first;
+	struct bl_nv_status status = {};
+
+	BUILD_BUG_ON(sizeof(status) != 56);
+	lockdep_assert_held(&h->input_lock);
+	if (h->nv || !h->nv_reporter || !first->error)
+		return -ENODATA;
+	if (h->nv_reporter != task_pid(current))
+		return -EACCES;
+	if (first->error > 0 || first->error < -MAX_ERRNO ||
+	    !first->step || !first->detail ||
+	    strscpy(status.step, first->step, sizeof(status.step)) <= 0 ||
+	    strscpy(status.detail, first->detail, sizeof(status.detail)) <= 0)
+		return -EPROTO;
+	status.error = first->error;
+	if (!live(h) || bl8000_md_is_running())
+		return -ESTALE;
+	return copy_to_user((void __user *)arg, &status, sizeof(status)) ? -EFAULT : 0;
+}
+
 static long calibration_ioctl(struct file *file, unsigned int cmd,
 			      unsigned long arg)
 {
@@ -311,14 +344,27 @@ static long calibration_ioctl(struct file *file, unsigned int cmd,
 	long ret;
 
 	if (!h || !h->stream->fs ||
-	    (cmd != BL_NV_INDEX && cmd != BL_NV_FETCH && cmd != BL_NV_FINISH))
+	    (cmd != BL_NV_INDEX && cmd != BL_NV_FETCH && cmd != BL_NV_FINISH &&
+	     cmd != BL_NV_LAST_ERROR))
 		return -ENOTTY;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
 	if (mutex_lock_interruptible(&h->input_lock))
 		return -ERESTARTSYS;
-	if (!live(h) || (cmd == BL_NV_INDEX && bl8000_md_is_running()))
+	if (!live(h) || (cmd == BL_NV_INDEX && bl8000_md_is_running())) {
 		ret = -ESTALE;
-	else
-		ret = bl8000_nv_md_ioctl(&h->nv, cmd, arg);
+	} else if (cmd == BL_NV_LAST_ERROR) {
+		ret = nv_last_error(h, arg);
+	} else if (cmd == BL_NV_INDEX) {
+		put_pid(h->nv_reporter);
+		h->nv_reporter = NULL;
+		h->nv_first = (struct bl_nv_failure){};
+		ret = bl8000_nv_md_ioctl(&h->nv, cmd, arg, &h->nv_first);
+		if (ret && h->nv_first.error)
+			h->nv_reporter = get_pid(task_pid(current));
+	} else {
+		ret = bl8000_nv_md_ioctl(&h->nv, cmd, arg, NULL);
+	}
 	mutex_unlock(&h->input_lock);
 	return ret;
 }
@@ -370,9 +416,11 @@ static int register_ports(void)
 		}
 	}
 #ifdef CONFIG_MTK_NET_CCMNI
-	ret = bl8000_ccmni_init();
-	if (ret)
-		goto unwind;
+	if (bl8000_md_data_enabled()) {
+		ret = bl8000_ccmni_init();
+		if (ret)
+			goto unwind;
+	}
 #endif
 	return 0;
 unwind:
@@ -393,6 +441,11 @@ int bl8000_ports_begin(void)
 		return -EBUSY;
 	if (!port_class)
 		return register_ports();
+#ifdef CONFIG_MTK_NET_CCMNI
+	/* A previous CCIF-only session may already own the char devices. */
+	if (bl8000_md_data_enabled())
+		return bl8000_ccmni_init();
+#endif
 	return 0;
 }
 

@@ -85,7 +85,8 @@ static struct {
 
 static bool md_ready(void)
 {
-	return !bl8000_md_start_permit(0) && ccci_fsm_get_md_state(0) == READY &&
+	return bl8000_md_probe_port_ok(false) &&
+		!bl8000_md_start_permit(0) && ccci_fsm_get_md_state(0) == READY &&
 		READ_ONCE(receiving);
 }
 

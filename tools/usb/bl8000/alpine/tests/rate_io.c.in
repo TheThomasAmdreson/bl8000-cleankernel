@@ -28,6 +28,22 @@ typedef int64_t ktime_t;
 #define IS_ERR_OR_NULL(p) (!(p))
 #define CONFIG_BACKLIGHT_BL8000 1
 #define CONFIG_DRM_BL8000_LK 1
+#define CONFIG_DRM_BL8000_NATIVE 1
+/* The panel-sleep fixture covers waking a dark panel. Here the light
+ * owner independently refuses blank or already sleeping output. */
+#define bl8000_native_panel_dark() false
+static bool use_native, busy_irq, busy_front, busy_slot;
+static bool gce_held, gce_opened, fail_connector;
+static unsigned int gce_probes, gce_writes, invalidations;
+enum gce_result { G_OK, G_PROBE_FAIL, G_PROBE_HANG, G_GATE_FAIL, G_HANG,
+		  G_LOST, G_EMPTY, G_POWER, G_VM };
+static enum gce_result gce_result;
+static bool bl8000_native_requested(void){return use_native;}
+static bool bl_direct_busy(void){return busy_front;}
+static unsigned int bl_direct_allocated(void){return busy_slot;}
+static void bl_direct_rate_changed(void){invalidations++;}
+static bool bl_irq_owns_link(void){return busy_irq;}
+static void bl_irq_conflict(bool blank){assert(!blank && busy_irq);}
 #define lockdep_assert_held(p) assert(*(p))
 #define DEFINE_MUTEX(n) int n
 #define mutex_trylock(p) (*(p) ? 0 : (*(p)=1))
@@ -118,7 +134,7 @@ static int drm_helper_probe_single_connector_modes(int *connector, int width, in
 	assert(connector==&kms.connector && width==1080 && height==2460);
 	assert(kms.mode.vrefresh==lcd.mode->hz && kms.mode.vtotal==2500+lcd.mode->vfp);
 	reprobes++;
-	return 1;
+	return fail_connector?0:1;
 }
 /* KMS */
 static int drm_open(struct inode *inode,struct file *file)
@@ -197,7 +213,39 @@ static int bl8000_rate_bandwidth(const struct bl8000_panel_mode *m)
 	bw_time=now;
 	return 0;
 }
+static u32 bl8000_rate_bank(void);
+static int bl8000_gce_vfp_begin(u32 base);
+static bool bl8000_gce_idle(void);
+static int bl8000_gce_exit(void);
+static int bl8000_gce_vfp_write(unsigned int hz,bool *submitted);
 /* CONTROLS */
+static u32 bl8000_rate_bank(void)
+{
+	assert(plane_lock && refresh_lock && scan_lock && link_lock && use_native);
+	return 0x60000000;
+}
+static int bl8000_gce_vfp_begin(u32 base)
+{
+	assert(plane_lock && refresh_lock && scan_lock && link_lock && light_lock);
+	assert(base==0x60000000 && !irq_masked && !gce_held && !gce_opened);
+	assert(!bl_files && !busy_irq && !busy_front && !busy_slot && !bad_route);
+	gce_probes++;
+	if(gce_result==G_PROBE_FAIL)return -EAGAIN;
+	if(gce_result==G_PROBE_HANG){gce_held=true;return -EBUSY;}
+	if(gce_result==G_VM)dsi[DSI_START/4]|=DSI_VM_START;
+	if(gce_result==G_POWER)lost_power=true;
+	now+=9000; /* Any old CPU row sample has expired. */
+	gce_opened=true;
+	return 0;
+}
+static bool bl8000_gce_idle(void){return !gce_held;}
+static int bl8000_gce_exit(void)
+{
+	assert(gce_opened);
+	if(gce_held)return -EBUSY;
+	gce_opened=false;
+	return 0;
+}
 
 #define R(a) rdma[(a)/4]
 #define D(a) dsi[(a)/4]
@@ -241,6 +289,7 @@ static u32 rate_of(u32 vfp)
 static u32 pending;
 static void writel(u32 val,void *addr)
 {
+	assert(!use_native); /* The direct profile must never use CPU writes. */
 	assert(link_lock && light_lock && scan_lock && bl_access && !bl_files);
 	assert(plane_lock && refresh_lock && irq_masked && !bad_route && !lost_power);
 	assert(addr==&D(DSI_VFP) && row_at(now)>=32 && row_at(now)<615);
@@ -260,6 +309,29 @@ static void writel(u32 val,void *addr)
 	scan_hz=hz;
 	if (writes==1 && injected==BAD_READBACK)
 		D(DSI_VFP)=0xffffffff;
+}
+static int bl8000_gce_vfp_write(unsigned int hz,bool *submitted)
+{
+	u32 value=(hz==60)?2584:(hz==90)?889:40;
+	assert(use_native && (hz==60 || hz==90 || hz==120));
+	assert(plane_lock && refresh_lock && scan_lock && link_lock && light_lock);
+	assert(bl_access && !bl_files && gce_opened && !gce_held && !irq_masked);
+	assert(!lost_power && !bad_route && value!=D(DSI_VFP) && bw_vfp==value);
+	assert(submitted && !*submitted);
+	if(gce_result==G_GATE_FAIL)return -EIO;
+	if(gce_result==G_EMPTY)return 0;
+	*submitted=true;
+	gce_writes++;
+	writes++;
+	if(gce_result==G_HANG){gce_held=true;return -ETIMEDOUT;}
+	if(injected==NO_WRITE || (injected==ROLLBACK_FAIL && writes==2))return 0;
+	if(injected==DELAYED){pending=value;return 0;}
+	D(DSI_VFP)=value;
+	if(writes==1 && (injected==WRONG_RATE || injected==ROLLBACK_FAIL))return 0;
+	scan_hz=hz;
+	if(injected==BAD_READBACK)D(DSI_VFP)=U32_MAX;
+	if(gce_result==G_LOST && writes==1)return -ETIMEDOUT;
+	return 0;
 }
 static void usleep_range(unsigned int a,unsigned int b)
 {
@@ -323,6 +395,9 @@ static void prepare(int panel,bool lk)
 	vm_frozen=row_frozen=bl_unconfirmed=false;
 	injected=NONE;
 	reads=writes=reprobes=0;
+	gce_result=G_OK;
+	busy_irq=busy_front=busy_slot=gce_held=gce_opened=fail_connector=false;
+	gce_probes=gce_writes=invalidations=0;
 	bw_calls=bw_failure=bw_slow=bw_power=bw_vfp=0;
 	bw_time=0;
 	scan_hz=expected_hz=120;
@@ -431,6 +506,11 @@ static void test_switch(void)
 					assert(rate.submitted==change && rate.write_ok==change);
 					assert(rate.allowed==change);
 					assert(writes==(int)total && reprobes==(int)total);
+					if(use_native){
+						assert(gce_probes==total && gce_writes==total && invalidations==total);
+						assert(!gce_held && !gce_opened);
+						assert(strstr(status(),"backend=gce6 held=0"));
+					} else assert(!gce_probes && !gce_writes && !invalidations);
 					assert(bw_calls==2*total);
 					assert(kms.mode.vrefresh==(int)hz);
 					assert(!memcmp(&boot,&lcd.boot,sizeof(boot)));
@@ -673,6 +753,72 @@ static void test_bw_window(void)
 	clean();
 }
 
+static void native_rates(void)
+{
+	static const enum fault transfer[]={
+		NO_WRITE, DELAYED, WRONG_RATE, NEW_UNDERFLOW, LOST_POWER, UNRELATED_VFP,
+		ROLLBACK_FAIL, STOP_SCAN, STALE_ROUTE, BAD_READBACK
+	};
+	use_native=true;
+	test_switch();
+	test_rejections();
+	test_vram();
+	prepare(2,true);
+	busy_irq=true;
+	assert(request("60")==-EBUSY && !gce_probes);
+	busy_irq=false;busy_slot=true;
+	assert(request("60")==-EBUSY && !gce_probes);
+	busy_slot=false;busy_front=true;
+	assert(request("60")==-EBUSY && !gce_probes);
+	busy_front=false;bw_failure=2;
+	assert(request("90")==-EAGAIN && !writes && !rate.allowed && !gce_opened);
+	assert(gce_probes==1 && expected_hz==120 && !bl_unconfirmed);
+	clean();
+	prepare(2,true);
+	fail_connector=true;
+	assert(request("60")==-ESTALE && rate.blocked && bl_unconfirmed);
+	assert(!strcmp(rate.stage,"kms-publish") && bl_open(NULL,NULL)==-EIO);
+	assert(request("restore")==-EIO && gce_writes==1);
+	clean();
+	for(unsigned i=G_PROBE_FAIL;i<=G_VM;i++){
+		prepare(2,true);
+		gce_result=(enum gce_result)i;
+		assert(request("90")<0 && !rate.switched && !rate.changes);
+		clean();
+		if(i==G_HANG || i==G_PROBE_HANG) {
+			assert(rate.held && rate.blocked && gce_held && bl_unconfirmed);
+			assert(rate.submitted==(i==G_HANG));
+			assert(request("restore")==-EIO && gce_probes==1 && bl_open(NULL,NULL)==-EIO);
+		} else if(i==G_LOST) {
+			assert(!rate.blocked && !gce_opened && !gce_held && rate.submitted);
+			assert(gce_probes==2 && gce_writes==2 && !strcmp(rate.rollback,"ok"));
+			assert(expected_hz==120 && D(DSI_VFP)==40);
+		} else {
+			assert(!rate.blocked && !rate.submitted && !gce_held && !gce_opened);
+			assert(!writes && expected_hz==120);
+		}
+	}
+	for(unsigned i=0;i<ARRAY_SIZE(transfer);i++){
+		prepare(2,true);
+		injected=transfer[i];
+		int rc=request("60");
+		clean();
+		assert(!gce_held && !gce_opened && (int)gce_writes==writes);
+		if(injected==DELAYED){
+			assert(!rc && rate.switched && D(DSI_VFP)==2584);
+			assert(!request("restore") && gce_writes==2);
+		} else if(injected==NO_WRITE || injected==WRONG_RATE || injected==NEW_UNDERFLOW){
+			assert(rc<0 && rate.submitted && !rate.blocked && !strcmp(rate.rollback,"ok"));
+			assert(gce_writes==(injected==NO_WRITE?1U:2U) && expected_hz==120);
+		} else {
+			assert(rc<0 && rate.submitted && rate.blocked && bl_unconfirmed);
+			assert(request("restore")==-EIO && bl_open(NULL,NULL)==-EIO);
+		}
+	}
+	use_native=false;
+	puts("VFP: 160 more native LS/DJ requests, 18 faults, re-probe, GCE and no CPU fallback checked");
+}
+
 int main(void)
 {
 	test_switch();
@@ -680,6 +826,7 @@ int main(void)
 	test_vram();
 	test_faults();
 	test_bw_window();
+	native_rates();
 	puts("BL8000 refresh: 160 LS/DJ requests, cadence, dark screen, DRM exclusion, preview, visible rows, IRQ faults, DVFSRC recheck and rollback passed.");
 	return 0;
 }

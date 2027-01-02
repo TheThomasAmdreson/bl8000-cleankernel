@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Copyright (C) 2016 MediaTek Inc.
- * BL8000 SOC5_0 AXI, Linux 4.19.191. Selected STA paths from Gen4m
+ * BL8000 SOC5_0 AXI, Linux 4.19.191. Selected Wi-Fi paths from Gen4m
  * e98a79d085446a96344450da24282c2881fcef63 and wlan_drv_gen4m.ko.
  * WMT owns power and lifetime. A client is visible only after a real
  * cold adapter start. No secondary interface or userspace control node.
@@ -180,6 +180,33 @@ static const struct ieee80211_sband_iftype_data sta_he = {
 static const u32 sta_ciphers[] = {
 	WLAN_CIPHER_SUITE_CCMP, WLAN_CIPHER_SUITE_AES_CMAC,
 	WLAN_CIPHER_SUITE_GCMP, WLAN_CIPHER_SUITE_GCMP_256,
+	/* Linux 4.19 has a single list. sta_security and add_key
+	 * independently enforce the receive-only group role for TKIP.
+	 */
+	WLAN_CIPHER_SUITE_TKIP,
+};
+
+/* Publish only the station selectors accepted by sta_security(). */
+static const u32 sta_akms[] = {
+	WLAN_AKM_SUITE_8021X, WLAN_AKM_SUITE_PSK,
+	WLAN_AKM_SUITE_8021X_SHA256, WLAN_AKM_SUITE_PSK_SHA256,
+	WLAN_AKM_SUITE_SAE,
+};
+
+static const u32 bl_role_akm[] = { WLAN_AKM_SUITE_PSK };
+
+static const struct wiphy_iftype_akm_suites sta_iftype_akms[] = {
+	{
+		.iftypes_mask = BIT(NL80211_IFTYPE_AP) | BIT(NL80211_IFTYPE_P2P_GO) |
+				BIT(NL80211_IFTYPE_P2P_CLIENT),
+		.akm_suites = bl_role_akm,
+		.n_akm_suites = ARRAY_SIZE(bl_role_akm),
+	},
+	{
+		.iftypes_mask = BIT(NL80211_IFTYPE_STATION),
+		.akm_suites = sta_akms,
+		.n_akm_suites = ARRAY_SIZE(sta_akms),
+	},
 };
 
 static void sta_bands(struct bl8000_sta *sta)
@@ -210,10 +237,17 @@ static void sta_bands(struct bl8000_sta *sta)
 		sta->band[i].iftype_data = &sta_he;
 		w->bands[sta->band[i].band] = &sta->band[i];
 	}
-	w->interface_modes = BIT(NL80211_IFTYPE_STATION);
+	w->interface_modes = BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_AP) |
+			     BIT(NL80211_IFTYPE_P2P_GO) | BIT(NL80211_IFTYPE_P2P_CLIENT);
+	w->flags |= WIPHY_FLAG_HAVE_AP_SME | WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL |
+		    WIPHY_FLAG_OFFCHAN_TX;
+	w->max_remain_on_channel_duration = 5000;
+	w->max_ap_assoc_sta = P2P_MAXIMUM_CLIENT_COUNT;
 	w->signal_type = CFG80211_SIGNAL_TYPE_MBM;
 	w->cipher_suites = sta_ciphers;
 	w->n_cipher_suites = ARRAY_SIZE(sta_ciphers);
+	w->iftype_akm_suites = sta_iftype_akms;
+	w->num_iftype_akm_suites = ARRAY_SIZE(sta_iftype_akms);
 	w->max_scan_ssids = SCN_SSID_MAX_NUM;
 	w->max_scan_ie_len = 512;
 	w->mgmt_stypes = bl8000_sta_stypes;
@@ -223,8 +257,7 @@ static void sta_bands(struct bl8000_sta *sta)
 	cfg80211_regd_set_wiphy(w);
 }
 
-/* The validated BL8000 path requires the single-SKU capability.
- * Restrict the bands using calibration before wiphy_register. The
+/* Restrict the bands using calibration before wiphy_register. The
  * complete kernel channel map is submitted only after registration.
  */
 void wlanUpdateChannelTable(struct GLUE_INFO *glue)
@@ -335,7 +368,7 @@ static void sta_multicast_work(struct work_struct *work)
 		return;
 	if ((filter & PARAM_PACKET_FILTER_MULTICAST) && wlanIsDriverReady(glue))
 		kalIoctlByBssIdx(glue, wlanoidSetMulticastList, list, n * ETH_ALEN,
-				 FALSE, FALSE, TRUE, &len, 0);
+				 FALSE, FALSE, TRUE, &len, wlanGetBssIdx(dev));
 }
 
 static void wlanSetMulticastList(struct net_device *dev)
@@ -359,14 +392,17 @@ netdev_tx_t wlanHardStartXmit(struct sk_buff *skb, struct net_device *dev)
 
 	if (!wlanIsDriverReady(glue) || READ_ONCE(sta->shutting_down) ||
 	    READ_ONCE(sta->regd_failed) ||
-	    test_bit(GLUE_FLAG_HALT_BIT, &glue->ulFlag)) {
+	    test_bit(GLUE_FLAG_HALT_BIT, &glue->ulFlag) ||
+	    !bl_role_frame(dev, skb, wlanGetBssIdx(dev), true)) {
 		dev->stats.tx_dropped++;
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
+	if (skb->protocol == htons(ETH_P_PAE))
+		bl8000_join_note(BL_JOIN_EAPOL_TX, 0);
 	kalResetPacket(glue, skb);
 	/* kalHardStartXmit takes ownership even on its error paths. */
-	kalHardStartXmit(skb, dev, glue, 0);
+	kalHardStartXmit(skb, dev, glue, wlanGetBssIdx(dev));
 	return NETDEV_TX_OK;
 }
 
@@ -377,6 +413,7 @@ static int wlanOpen(struct net_device *dev)
 	if (!wlanIsDriverReady(sta->glue) || READ_ONCE(sta->shutting_down) ||
 	    READ_ONCE(sta->regd_failed))
 		return -ENETDOWN;
+	bl8000_join_note(BL_JOIN_OPEN, 0);
 	netif_tx_start_all_queues(dev);
 	wlanSetMulticastList(dev);
 	return 0;
@@ -386,6 +423,7 @@ static int wlanStop(struct net_device *dev)
 {
 	struct bl8000_sta *sta = sta_from_dev(dev);
 
+	bl8000_join_note(BL_JOIN_DOWN, 0);
 	netif_tx_stop_all_queues(dev);
 	cancel_delayed_work_sync(&sta->multicast);
 	if (wlanIsDriverReady(sta->glue) && !READ_ONCE(sta->shutting_down))
@@ -684,6 +722,7 @@ void bl8000_sta_quiesce(struct GLUE_INFO *glue)
 	cancel_delayed_work_sync(&glue->rRxPktDeAggWork);
 	cancel_work_sync(&glue->rTxMsduFreeWork);
 	bl8000_sta_end_scan(glue);
+	bl_direct_end(sta);
 }
 
 static int sta_register(struct bl8000_sta *sta)
@@ -696,10 +735,10 @@ static int sta_register(struct bl8000_sta *sta)
 	u32 size = 0;
 	int ret;
 
-	if (!ad->ucHwBssIdNum || !regd_is_single_sku_en() ||
+	if (!ad->ucHwBssIdNum || !bl8000_wlan_domain_bound(ad) ||
 	    wlanNvramGetState() != NVRAM_STATE_SEND_TO_FW ||
 	    bl8000_wlan_cmd_error() || bl8000_wlan_last_error())
-		return -ENODATA;
+		return bl8000_wlan_fail(BL_WLAN_STA_READY, -ENODATA);
 	if (!ad->fgEnable5GBand)
 		w->bands[KAL_BAND_5GHZ] = NULL;
 	if (HAL_IS_TX_DIRECT(ad) && !ad->fgTxDirectInited) {
@@ -713,12 +752,12 @@ static int sta_register(struct bl8000_sta *sta)
 	wlanBindBssIdxToNetInterface(glue, 0, dev);
 	ret = sta_threads(sta);
 	if (ret)
-		return ret;
+		return bl8000_wlan_fail(BL_WLAN_STA_THREADS, ret);
 	cnmInitDbdcSetting(ad);
 	if (kalIoctl(glue, wlanoidQueryCurrentAddr, address, sizeof(address),
 		     TRUE, TRUE, TRUE, &size) != WLAN_STATUS_SUCCESS ||
 	    size != ETH_ALEN || !is_valid_ether_addr(address))
-		return -EADDRNOTAVAIL;
+		return bl8000_wlan_fail(BL_WLAN_STA_ID, -EADDRNOTAVAIL);
 	ether_addr_copy(dev->dev_addr, address);
 	ether_addr_copy(dev->perm_addr, address);
 	ether_addr_copy(w->perm_addr, address);
@@ -733,10 +772,10 @@ static int sta_register(struct bl8000_sta *sta)
 			ad->fgIsSupportCsumOffload = FALSE;
 	}
 	if (kalIsResetting() || bl8000_wlan_last_error())
-		return -EIO;
+		return bl8000_wlan_fail(BL_WLAN_STA_READY, -EIO);
 	ret = wiphy_register(w);
 	if (ret)
-		return ret;
+		return bl8000_wlan_fail(BL_WLAN_STA_WIPHY, ret);
 	rtnl_lock();
 	WRITE_ONCE(sta->wiphy_registered, true);
 	/* This call consumes the effective cfg80211 channel flags. */
@@ -744,11 +783,14 @@ static int sta_register(struct bl8000_sta *sta)
 	if (!READ_ONCE(sta->regd_applied) || READ_ONCE(sta->regd_failed) ||
 	    (!rlmDomainGetActiveChannelCount(KAL_BAND_2GHZ) &&
 	     !rlmDomainGetActiveChannelCount(KAL_BAND_5GHZ)))
-		ret = -ENODATA;
+		ret = bl8000_wlan_fail(BL_WLAN_STA_REGD, -ENODATA);
 	else if (kalIsResetting() || bl8000_wlan_last_error())
-		ret = -EIO;
-	else
+		ret = bl8000_wlan_fail(BL_WLAN_STA_READY, -EIO);
+	else {
 		ret = register_netdevice(dev);
+		if (ret)
+			bl8000_wlan_fail(BL_WLAN_STA_NETDEV, ret);
+	}
 	if (!ret) {
 		WRITE_ONCE(sta->net_registered, true);
 		WRITE_ONCE(glue->fgIsRegistered, TRUE);
@@ -758,9 +800,9 @@ static int sta_register(struct bl8000_sta *sta)
 	return ret;
 }
 
-/* The AXI remove callback has a void signature. Its owner reads this
- * result only immediately after invoking wlanRemove, before releasing
- * the independent WM/PG grants. Never infer it from a prior probe error.
+/* A failed wlanProbe may have already destroyed the private station.
+ * AXI consumes this result once, either on that edge or after invoking
+ * wlanRemove, before releasing the independent WM/PG grants.
  */
 static int stop_result = -ENODATA;
 
@@ -815,6 +857,7 @@ void wlanNetDestroy(struct wireless_dev *wdev)
 	WRITE_ONCE(gprWdev[0], NULL);
 	synchronize_net();
 	rlmDomainResetCtrlInfo(TRUE);
+	bl_role_release(sta);
 	wlanAdapterDestroy(ad);
 	glue->prAdapter = NULL;
 	dev->ieee80211_ptr = NULL;
@@ -833,15 +876,16 @@ static int32_t wlanProbe(void *data, void *driver_data)
 	struct GLUE_INFO *glue;
 	int ret;
 
+	WRITE_ONCE(stop_result, 0);
 	if (!READ_ONCE(g_u4WlanInitFlag) || gprWdev[0])
-		return -EBUSY;
+		return bl8000_wlan_fail(BL_WLAN_STA_PREP, -EBUSY);
 	WRITE_ONCE(fgIsResetting, FALSE);
 	if (!glBusInit(data))
-		return -ENODEV;
+		return bl8000_wlan_fail(BL_WLAN_STA_PREP, -ENODEV);
 	wdev = wlanNetCreate(data, driver_data);
 	if (!wdev) {
 		glBusRelease(data);
-		return -ENOMEM;
+		return bl8000_wlan_fail(BL_WLAN_STA_PREP, -ENOMEM);
 	}
 	sta = wiphy_priv(wdev->wiphy);
 	glue = sta->glue;
@@ -850,8 +894,10 @@ static int32_t wlanProbe(void *data, void *driver_data)
 		goto failed;
 	sta->irq = true;
 	ret = sta_prepare(glue);
-	if (ret)
+	if (ret) {
+		bl8000_wlan_fail(BL_WLAN_STA_PREP, ret);
 		goto failed;
+	}
 	if (wlanAdapterStart(glue->prAdapter, &glue->rRegInfo, FALSE) !=
 	    WLAN_STATUS_SUCCESS) {
 		ret = bl8000_wlan_last_error();
@@ -862,7 +908,7 @@ static int32_t wlanProbe(void *data, void *driver_data)
 	sta->started = true;
 	ret = sta_register(sta);
 	if (!ret && (kalIsResetting() || bl8000_wlan_last_error()))
-		ret = -EIO;
+		ret = bl8000_wlan_fail(BL_WLAN_STA_READY, -EIO);
 	if (!ret)
 		return 0;
 failed:

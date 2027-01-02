@@ -109,3 +109,4 @@ obj-$(CONFIG_DRM_TVE200) += tve200/
 obj-$(CONFIG_DRM_XEN) += xen/
 
 obj-$(CONFIG_DRM_BL8000_LK) += bl8000-kms.o
+obj-$(CONFIG_DRM_BL8000_NATIVE) += bl8000-direct.o bl8000-scan.o bl8000-gem.o bl8000-prime.o

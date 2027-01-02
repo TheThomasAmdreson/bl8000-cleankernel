@@ -27,6 +27,7 @@ struct handset {
 	struct bl_voice engine;
 	struct bl_sound sound;
 	struct bl_voice_profile profile;
+	struct call_identity identity;
 	unsigned long generation;
 	unsigned int slot, index;
 	unsigned int changes[SLOTS], rings[SLOTS], cards[SLOTS];
@@ -305,6 +306,7 @@ static bool current_call(struct session *s, struct handset *a, int64_t now)
 
 	if (!valid_slot(a->slot) || !a->index || now < a->verified ||
 	    now - a->verified > MAX_CALL_AGE_MS || s->failed || s->exiting ||
+	    (a->identity.ims && !ims_speech_ready(s, a->slot)) ||
 	    s->generation != a->generation ||
 	    s->slots[a->slot - 1].sim != BL_SIM_READY)
 		return false;
@@ -424,7 +426,7 @@ void speech_verify(struct session *s)
 	    now < a->verified + CALL_REFRESH_MS)
 		return;
 	s->servicing = true;
-	ret = active_voice_call(s, a->slot, a->index);
+	ret = active_voice_call(s, a->slot, a->index, &a->identity, false);
 	s->servicing = false;
 	now = session_now();
 	if (!ret && a->connected && current_call(s, a, now)) {
@@ -434,7 +436,7 @@ void speech_verify(struct session *s)
 	speech_quiet(s);
 }
 
-static int start(struct session *s, unsigned int slot, unsigned int index)
+static int start(struct session *s, unsigned int slot, unsigned int index, enum operation op)
 {
 	struct handset *a;
 	struct bl_voice_summary summary;
@@ -465,7 +467,10 @@ static int start(struct session *s, unsigned int slot, unsigned int index)
 		a->rings[i] = s->slots[i].incoming;
 	}
 	a->verified = session_now();
-	ret = active_voice_call(s, slot, index);
+	a->identity = (struct call_identity){
+		.group = op == OP_VOICE_GROUP, .ims = op == OP_VOICE_IMS,
+	};
+	ret = active_voice_call(s, slot, index, &a->identity, true);
 	if (ret)
 		return ret;
 	now = session_now();
@@ -488,7 +493,7 @@ static int start(struct session *s, unsigned int slot, unsigned int index)
 	return ret;
 }
 
-static int describe(struct session *s, struct response *out)
+int speech_cached(struct session *s, struct response *out)
 {
 	static const char * const phases[] = {
 		"idle", "starting", "talking", "stopping", "stopped", "failed",
@@ -530,7 +535,9 @@ int speech_dispatch(struct session *s, const struct request *r, struct response 
 		ret = attach(s);
 		break;
 	case OP_VOICE_START:
-		ret = start(s, r->slot, r->arg);
+	case OP_VOICE_GROUP:
+	case OP_VOICE_IMS:
+		ret = start(s, r->slot, r->arg, r->op);
 		break;
 	case OP_VOICE_MUTE:
 		if (!a || a->fd < 0 || !a->connected || !client_connected(s) ||
@@ -547,7 +554,7 @@ int speech_dispatch(struct session *s, const struct request *r, struct response 
 		return -EINVAL;
 	}
 	speech_pump(s);
-	result = describe(s, out);
+	result = speech_cached(s, out);
 	if (!ret && r->op != OP_VOICE_STATUS && s->speech)
 		ret = s->speech->error ?: s->speech->teardown;
 	return ret ?: result;

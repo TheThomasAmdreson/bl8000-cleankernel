@@ -375,6 +375,26 @@ struct BSS_DESC {
 	 */
 	uint8_t ucEncLevel;
 
+	u_int8_t fgIsP2PPresent;
+	u_int8_t fgIsP2PReport;	/* TRUE: report to upper layer */
+	struct P2P_DEVICE_DESC *prP2pDesc;
+
+	/* For IBSS, the SrcAddr is different from BSSID */
+	uint8_t aucIntendIfAddr[MAC_ADDR_LEN];
+
+	struct LINK rP2pDeviceList;
+
+/* P_LINK_T prP2pDeviceList; */
+
+	/* For
+	 *    1. P2P Capability.
+	 *    2. P2P Device ID. ( in aucSrcAddr[] )
+	 *    3. NOA   (TODO:)
+	 *    4. Extend Listen Timing. (Probe Rsp)  (TODO:)
+	 *    5. P2P Device Info. (Probe Rsp)
+	 *    6. P2P Group Info. (Probe Rsp)
+	 */
+
 	/* the beacon doesn't advertise the FT AKM but will
 	 * use FT when supported clients connect
 	 */
@@ -437,6 +457,13 @@ struct SCAN_PARAM {	/* Used by SCAN FSM */
 
 	/* Specified SSID */
 	uint8_t aucSpecifiedSSID[SCN_SSID_MAX_NUM][ELEM_MAX_LEN_SSID];
+
+	u_int8_t fgFindSpecificDev;	/* P2P: Discovery Protocol */
+	uint8_t aucDiscoverDevAddr[MAC_ADDR_LEN];
+	u_int8_t fgIsDevType;
+	struct P2P_DEVICE_TYPE rDiscoverDevType;
+
+	/* TODO: Find Specific Device Type. */
 
 	uint16_t u2ChannelDwellTime;
 	uint16_t u2ChannelMinDwellTime;

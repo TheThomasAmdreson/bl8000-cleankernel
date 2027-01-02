@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Offline owner tests. Never compile the MMIO or live ioctl backends. */
+/* TYPES */
+#ifndef ENOLINK
+#define ENOLINK 67
+#endif
+struct mutex { int held; };
+static void mutex_lock(struct mutex *m){ assert(!m->held); m->held=1; }
+static void mutex_unlock(struct mutex *m){ assert(m->held); m->held=0; }
+#define lockdep_assert_held(m) assert((m)->held)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define READ_ONCE(x) (x)
+#define smp_load_acquire(x) (*(x))
+#define spin_lock_irqsave(m,f) do{ (f)=0; mutex_lock(m); }while(0)
+#define spin_unlock_irqrestore(m,f) do{ assert(!(f)); mutex_unlock(m); }while(0)
+#define pr_err_ratelimited(s,...) ((void)0)
+typedef uint64_t atomic64_t;
+#define atomic64_read(x) (*(x))
+#define atomic64_inc(x) (++*(x))
+
+struct dma_fence { int status; int signals; };
+struct completion { int finished,released; };
+struct drm_pending_event {
+	struct dma_fence *fence;
+	struct completion *completion;
+	void (*completion_release)(struct completion *);
+	int cancel, sent;
+	void *file_priv;
+};
+struct drm_pending_vblank_event { struct drm_pending_event base; };
+struct drm_crtc_state { bool active; struct drm_pending_vblank_event *event; };
+struct drm_crtc { u64 seq; };
+struct drm_simple_display_pipe { struct drm_crtc crtc; int plane; };
+struct bl_direct_bo { unsigned int slot; phys_addr_t phys; };
+struct drm_framebuffer { struct bl_direct_bo bo; unsigned held; };
+struct drm_plane_state { struct drm_framebuffer *fb; struct dma_fence *fence; };
+struct bl8000_kms { struct mutex lock; struct drm_framebuffer *front; struct drm_simple_display_pipe pipe; };
+struct drm_device { struct bl8000_kms *dev_private; struct mutex event_lock; };
+struct drm_atomic_state { struct drm_device *dev; struct drm_crtc_state crtc; struct drm_plane_state ps; };
+struct drm_plane { int unused; };
+
+enum problem {
+	OK, ACCESS, RATE, WRONG_HOME, IRQ_ATTACH, IRQ_REF, NO_ENGINE,
+	PACKET, LATE_IRQ, EARLY_IRQ, STALE_SEQ, LOST_IRQ, NO_COUNTER,
+	BEFORE_SWITCH, WRITE_LOST, WRITE_UNCERTAIN, HUNG, CHANGED, BAD_SENSOR,
+	END_IRQ, END_GCE, BAD_BUFFER, SHORT_FENCE
+};
+static enum problem fault;
+static struct bl8000_kms device;
+static struct drm_framebuffer pages[3];
+static struct bl8000_native_pool bank;
+static unsigned int real, write_count, locks, unlocks, probes, starts, stops, acks, cancels;
+static bool locked, owner, gbusy, irq, on, ref, engine, probed;
+static unsigned int qualifying, submitted, rolled, disabled, updated, enabled, cleaned, finished;
+static u64 ticks, confirmed;
+static int bl_direct_enable_irq(struct drm_simple_display_pipe *);
+static void bl_direct_disable_irq(struct drm_simple_display_pipe *);
+static void (*notify)(void *ctx, u64 event);
+static void *cookie;
+
+static struct bl_direct_bo *bl_direct_buffer(struct drm_framebuffer *fb) { return &fb->bo; }
+static int bl_direct_flush(struct drm_framebuffer *fb, bool pin) {
+	assert(locked && pin && fb->bo.slot!=bank.home);
+	if(fault==BAD_BUFFER)return -EBUSY;
+	fb->held++;
+	return 0;
+}
+static void bl_direct_drop(struct drm_framebuffer *fb) {
+	if(fb) {
+		assert(fb->held && !gbusy);
+		assert(fb->bo.slot!=real || fb->held>1);
+		fb->held--;
+	}
+}
+static int bl8000_native_lock(struct bl8000_native_pool *pool,bool owns){
+	assert(!locked && owner==owns);
+	if(fault==ACCESS) return -EHOSTDOWN;
+	locked=true;
+	*pool=bank;
+	if(fault==WRONG_HOME)pool->home=1;
+	locks++;return 0;
+}
+static void bl8000_native_unlock(bool keep,int error){
+	assert(locked);
+	if(!keep) assert(real==bank.home);
+	if(!error) assert(!gbusy);
+	owner=keep;
+	locked=false;
+	unlocks++;
+}
+static int bl8000_native_route(const struct bl8000_native_pool *p,unsigned s){
+	assert(locked && p->base==bank.base);
+	if(fault==RATE || (fault==BEFORE_SWITCH && engine && !write_count))return -EIO;
+	if(fault==BAD_SENSOR && write_count)return -EIO;
+	return s==real ? 0:-ESTALE;
+}
+static int bl8000_dsi_irq_start(void(*fn)(void*,u64),void *ptr){
+	assert(locked && !irq && !ref && !on);
+	if(fault==IRQ_ATTACH)return -EBUSY;
+	notify=fn;cookie=ptr;
+	irq=true;starts++;return 0;
+}
+static int bl8000_dsi_irq_stop(void){
+	assert(!ref && !on);
+	if(irq){irq=false;stops++;}
+	return fault==END_IRQ?-EIO:0;
+}
+static int bl8000_dsi_irq_seq(u64 *n){
+	assert(irq);
+	if(fault==LOST_IRQ && write_count)return -ENOLINK;
+	*n=ticks;return 0;
+}
+static int bl8000_dsi_irq_wait(u64 seq,unsigned n,unsigned t){
+	assert(irq && locked && t<=250 && n==2 && seq==ticks);
+	if(fault==LATE_IRQ || (fault==EARLY_IRQ && write_count))return -ETIMEDOUT;
+	if(fault==STALE_SEQ && write_count)return 0;
+	for(unsigned i=0;i<n;i++){
+		if(fault!=NO_COUNTER || !write_count)notify(cookie,ticks+1);
+		ticks++;
+	}
+	confirmed=ticks;
+	return 0;
+}
+static bool drm_crtc_handle_vblank(struct drm_crtc *c){
+	assert(irq && on && ref && c==&device.pipe.crtc);
+	c->seq++;
+	return true;
+}
+static u64 drm_crtc_vblank_count(struct drm_crtc *c){return c->seq;}
+static void drm_crtc_vblank_on(struct drm_crtc *c){ (void)c;assert(irq && !on);on=true; }
+static int drm_crtc_vblank_get(struct drm_crtc *c){
+	assert(on && !ref && c==cookie);
+	if(fault==IRQ_REF)return -EINVAL;
+	assert(!bl_direct_enable_irq(&device.pipe));
+	ref=true;return 0;
+}
+static void drm_crtc_vblank_put(struct drm_crtc *c){(void)c;assert(on && ref);ref=false;}
+static void drm_crtc_vblank_off(struct drm_crtc *c){
+	(void)c;assert(!ref && on);bl_direct_disable_irq(&device.pipe);on=false;
+}
+static int bl8000_gce_init(phys_addr_t p,u32 bytes){
+	assert(p==bank.base && bytes==BL_NATIVE_FRAME && irq && !engine && !gbusy);
+	if(fault==NO_ENGINE)return -ENODEV;
+	engine=true;return 0;
+}
+static int bl8000_gce_test(void){
+	assert(irq && engine && !gbusy);
+	probes++;
+	if(fault==PACKET)return -ETIMEDOUT;
+	probed=true;return 0;
+}
+static int bl8000_gce_switch(unsigned from,unsigned to,unsigned home){
+	assert(home==bank.home);
+	assert(locked && engine && irq && ref && probed && !gbusy);
+	assert(from==real && from!=to && to<3);
+	assert(to==bank.home || pages[to].held);
+	write_count++;
+	if(fault==HUNG){gbusy=true;return -ETIMEDOUT;}
+	if(write_count==1 && fault==WRITE_LOST)return -EIO;
+	if(to==bank.home)rolled++;
+	else submitted++;
+	real=to;
+	if(write_count==1 && fault==WRITE_UNCERTAIN)return -ETIMEDOUT;
+	if(fault==CHANGED)real=3;
+	return 0;
+}
+static bool bl8000_gce_idle(void){return !gbusy;}
+static int bl8000_gce_exit(void){
+	if(gbusy)return -EBUSY;
+	engine=probed=false;
+	return fault==END_GCE?-EIO:0;
+}
+/* SCAN */
+static void complete_all(struct completion *v){assert(!v->finished);v->finished=1;}
+static void released(struct completion *v){assert(v->finished && !v->released);v->released=1;}
+static void dma_fence_set_error(struct dma_fence *f,int error){assert(error<0);f->status=error;}
+static void dma_fence_signal(struct dma_fence *f){assert(!f->signals);f->signals++;}
+static int dma_fence_get_status(struct dma_fence *f){return f->status;}
+static int dma_fence_wait_timeout(struct dma_fence *f,bool b,int t){
+	assert(b && t==1000);
+	if(fault==SHORT_FENCE)return 0;
+	f->status=1;return 1;
+}
+#define msecs_to_jiffies(x) (x)
+#define for_each_new_plane_in_state(s,p,v,i) \
+	for ((p)=NULL,(v)=&(s)->ps,(i)=0; (p)==NULL && !(i); ++(i))
+static int drm_atomic_helper_commit(struct drm_device *dev,struct drm_atomic_state *st,bool n){
+	assert(dev==st->dev);(void)n;return 0;
+}
+#define for_each_new_crtc_in_state(s,p,v,i) \
+	for ((p)=NULL,(v)=&(s)->crtc,(i)=0; (p)==NULL && !(i); ++(i))
+/* COMMIT */
+static void drm_event_cancel_free(struct drm_device *dev,struct drm_pending_event *e){
+	assert(!dev->event_lock.held && !e->sent && !e->cancel);
+	assert(!e->completion && e->fence->signals && e->fence->status<0);
+	e->cancel=1;if(e->file_priv)cancels++;
+}
+static void drm_crtc_send_vblank_event(struct drm_crtc *c,struct drm_pending_vblank_event *ev){
+	assert(c==cookie && confirmed && confirmed==ticks && c->seq==scan.receipt);
+	assert(scan.receipt>0 && !scan.held && scan.index==real && !gbusy);
+	assert(!ev->base.sent && !ev->base.cancel && ev->base.completion);
+	complete_all(ev->base.completion);
+	ev->base.completion_release(ev->base.completion);
+	ev->base.completion=NULL; ev->base.sent=1;
+	dma_fence_signal(ev->base.fence);if(ev->base.file_priv)acks++;
+}
+#define drm_atomic_get_new_crtc_state(s,c) ((void)(c),&(s)->crtc)
+#define drm_atomic_get_new_plane_state(s,c) ((void)(c),&(s)->ps)
+static bool modeset;
+#define drm_atomic_crtc_needs_modeset(c) (modeset)
+#define drm_atomic_helper_commit_modeset_disables(d,s) do { \
+	assert(((s)->crtc.active && !modeset) || (!on && !ref)); \
+	disabled++; \
+} while(0)
+#define drm_atomic_helper_commit_planes(d,s,f) updated++
+#define drm_atomic_helper_commit_modeset_enables(d,s) enabled++
+#define drm_atomic_helper_commit_hw_done(s) finished++
+#define drm_atomic_helper_cleanup_planes(d,s) cleaned++
+/* EVENTS */
+
+static void boot(unsigned home)
+{
+	struct bl_scan init={.kms=&device,.index=BL_NATIVE_NONE,.stage="idle",.failed_at="none"};
+
+	memset(&device,0,sizeof(device));
+	scan=init;
+	memset(pages,0,sizeof(pages));
+	assert(!bl_native_layout(0x60000000,32178176,BIT(home),&bank));
+	bank.hz=120;
+	assert(bl_native_rate(bank.hz));
+	for(unsigned i=0;i<3;i++){
+		pages[i].bo.slot=i;
+		pages[i].bo.phys=bank.base+BL_NATIVE_FRAME*i;
+	}
+	fault=OK;real=home;write_count=locks=unlocks=probes=starts=stops=acks=cancels=0;
+	locked=owner=gbusy=irq=on=ref=engine=probed=false;
+	qualifying=submitted=rolled=disabled=updated=enabled=cleaned=finished=0;
+	ticks=confirmed=0;
+}
+static int probe(enum bl_probe type)
+{
+	int ret;
+	mutex_lock(&device.lock);
+	ret=bl_probe_locked(&scan,type);
+	mutex_unlock(&device.lock);
+	assert(!locked && locks==unlocks && !irq && !on && !ref && !write_count);
+	assert(!owner && real==bank.home);
+	return ret;
+}
+static void change(int slot, bool expected)
+{
+	struct completion done={0};
+	struct dma_fence f={0};
+	struct drm_pending_vblank_event e={.base={&f,&done,released,0,0,&device}};
+	struct drm_device dev={.dev_private=&device};
+	struct drm_atomic_state a={.dev=&dev,.crtc={slot>=0,&e},.ps={slot<0?NULL:&pages[slot],NULL}};
+	u64 before=scan.receipt;
+	direct_tail(&a);
+	assert(!a.crtc.event && !dev.event_lock.held && !device.lock.held && !locked);
+	assert(locks==unlocks && done.finished==1 && done.released==1 && f.signals==1);
+	if (!!e.base.sent!=expected) fprintf(stderr,"fault=%d slot=%d stage=%s err=%d\n",fault,slot,scan.stage,scan.error);
+	assert(!!e.base.sent==expected && !!e.base.cancel!=expected);
+	if(expected)assert(scan.receipt>before && !f.status && !scan.held);
+	else assert(f.status<0);
+	assert(finished==disabled && finished==enabled && finished==cleaned && updated==cleaned);
+	assert(acks==scan.acknowledged && cancels==scan.cancelled);
+}
+static void cycle(unsigned home)
+{
+	struct bl8000_native_pool p;
+	boot(home);
+	mutex_lock(&device.lock);
+	assert(bl_direct_pool(&device,&p)==-EAGAIN);
+	mutex_unlock(&device.lock);
+	assert(!probe(BL_ROUTE) && !scan.qualified && !probes && !starts);
+	assert(!probe(BL_IRQ) && !scan.qualified && !probes && starts==1);
+	assert(!probe(BL_GCE) && scan.qualified && scan.passes==1 && probes==1);
+	mutex_lock(&device.lock);
+	assert(!bl_direct_pool(&device,&p) && same_pool(&p,&bank));
+	mutex_unlock(&device.lock);
+	change(2-home,true);
+	assert(irq && scan.running && owner);
+	for(unsigned i=0;i<4;i++) change(i%2?2-home:1,true);
+	change(2-home,true);
+	assert(write_count==5 && scan.shows==6 && scan.index==2-home);
+	change(-1,true);
+	assert(!irq && !ref && !engine && !owner && !scan.running);
+	assert(real==home && !pages[0].held && !pages[1].held && !pages[2].held);
+	assert(acks==7 && !cancels && starts==stops && rolled==1 && scan.restores==1);
+	bl_direct_rate_changed();
+	assert(!scan.qualified);
+}
+static void active_modeset(void)
+{
+	boot(0);
+	assert(!probe(BL_GCE));
+	change(2,true);
+	modeset=true;
+	change(1,true);
+	assert(scan.restores==1 && on && ref && real==1 && starts==stops+1);
+	modeset=false;
+	change(-1,true);
+	assert(!on && !ref && starts==stops && real==0 && scan.restores==2);
+}
+static void negative(void)
+{
+	for(int i=ACCESS;i<=BAD_BUFFER;i++){
+		boot(0);
+		assert(!probe(BL_GCE));
+		fault=i;
+		if(fault==END_IRQ || fault==END_GCE) {
+			change(2,true);
+			change(-1,false);
+			assert(scan.held && owner && pages[2].held && !irq &&
+			       scan.cleanup && cancels==1 && rolled==1);
+			change(2,false);
+			assert(write_count==2 && !scan.qualified);
+			continue;
+		}
+		change(2,false);
+		assert(!acks && !scan.qualified && !irq && !on && !ref);
+		if(scan.held){
+			assert(bl_direct_busy() && owner);
+			if(real==2 || real==3 || gbusy)assert(pages[2].held);
+			unsigned calls=write_count;
+			change(-1,false);
+			assert(write_count==calls);
+		}else assert(real==0 && !owner && !pages[2].held);
+	}
+	for(unsigned i=0;i<4;i++){
+		boot(2);
+		assert(!probe(BL_GCE)); change(0,true);
+		fault=(int[]){HUNG,EARLY_IRQ,CHANGED,ACCESS}[i];
+		change(1,false);
+		assert(owner && scan.held && pages[0].held && acks==1 && !irq);
+		if(fault!=ACCESS)assert(pages[1].held);
+	}
+	boot(0);
+	assert(!probe(BL_GCE));change(2,true);fault=HUNG;
+	change(-1,false);
+	assert(scan.held && pages[2].held && acks==1 && write_count==2 && !rolled);
+	boot(0);fault=END_IRQ;
+	assert(probe(BL_GCE)==-EIO && !scan.qualified && !owner && !irq && scan.held);
+	boot(0);fault=PACKET;
+	assert(probe(BL_GCE)<0 && !scan.qualified && !engine);
+}
+static void private_completion(void)
+{
+	struct completion done={0};
+	struct dma_fence f={0};
+	struct drm_pending_vblank_event e={.base={&f,&done,released,0,0,NULL}};
+	struct drm_device dev={.dev_private=&device};
+	struct drm_atomic_state a={.dev=&dev,.crtc={true,&e},.ps={&pages[2],NULL}};
+	boot(0);
+	assert(!probe(BL_GCE));
+	direct_tail(&a);
+	assert(!scan.acknowledged && !scan.cancelled && f.signals==1 && done.released && real==2);
+	change(-1,true);
+	assert(acks==1 && scan.restores==1);
+}
+
+static void producer(void)
+{
+	struct dma_fence f={0};
+	struct drm_device dev={.dev_private=&device};
+	struct drm_atomic_state a={.dev=&dev,.ps={&pages[0],&f}};
+	boot(2);
+	assert(direct_commit(&dev,&a,true)==-EBUSY);
+	fault=SHORT_FENCE;
+	assert(direct_commit(&dev,&a,false)==-ETIMEDOUT);
+	f.status=-EIO;
+	assert(direct_commit(&dev,&a,true)==-EIO);
+	f.status=0;fault=OK;
+	assert(!direct_commit(&dev,&a,false) && f.status==1);
+	a.crtc.active=true;
+	assert(direct_commit(&dev,&a,true)==-EAGAIN);
+	assert(!probe(BL_GCE));
+	assert(!direct_commit(&dev,&a,true));
+	scan.held=true;
+	assert(direct_commit(&dev,&a,true)==-EIO);
+	a.crtc.active=false;
+	assert(!direct_commit(&dev,&a,true));
+}
+int main(void)
+{
+	cycle(0); cycle(2); active_modeset(); negative(); producer(); private_completion();
+	puts("Direct owner: fresh IRQ, GCE, latch, cancellation, held slots, console and fences checked");
+	return 0;
+}

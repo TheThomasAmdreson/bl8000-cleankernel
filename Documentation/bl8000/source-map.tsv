@@ -15,7 +15,11 @@ drivers/cpuidle/governors/mtk-menu.c	cpuidle.rst	0x00daebf8 menu_enable_device �
 drivers/dma/mediatek/mtk-uart-apdma.c	uart.rst	0x00040de8 mtk_uart_apdma_probe
 drivers/extcon/extcon-mtk-usb.c	usb-routing.rst	0x00b27354 mtk_usb_extcon_probe · 0x00b2722c mtk_usb_extcon_update_role · 0x00b27dd8 mtk_usb_extcon_psy_notifier · 0x00b27f84 mtk_extcon_tcpc_notifier
 drivers/firmware/psci.c	mrdump.rst	0x009cd8c4 mrdump_common_die+0x1b0
-drivers/gpu/drm/bl8000-kms.c	kms.rst	новая реализация KMS над выводом LK · параметры режимов Image +0x47950 и +0x4e598
+drivers/gpu/drm/bl8000-direct.c	native-kms.rst	локальная интеграция DRM 4.19 · Image +0x73ac94 mtk_crtc_vblank_irq
+drivers/gpu/drm/bl8000-gem.c	native-kms.rst	LK +0x17ff4…+0x18066 · геометрия трёх слотов · локальные GEM и владение
+drivers/gpu/drm/bl8000-kms.c	kms.rst	новая реализация KMS над выводом LK · параметры режимов Image +0x47950 и +0x4e598 · 0.15 native-kms.rst
+drivers/gpu/drm/bl8000-prime.c	gpu-prime.rst	Image +0x7ba9d0,+0x7ba9f0,+0x7bae24 · локальный экспорт DMA-BUF для UMM
+drivers/gpu/drm/bl8000-scan.c	native-kms.rst	Image +0x766510 и +0x73ace4 · порядок подтверждения и возврата к консоли реализован для LK
 drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_cache_policy_backend.c	gpu-jm.rst	0x007d781c kbase_cache_set_coherency_mode · Volla 14 e542ccf32659 · gpu/jm-symbols.tsv
 drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_clk_rate_trace_mgr.c	gpu-jm.rst	0x007dd758 kbase_clk_rate_trace_manager_init, 0x007dd774 kbase_clk_rate_trace_manager_term · Volla 14 6ad0f58b47cb · gpu/jm-symbols.tsv
 drivers/gpu/mediatek/bl8000/jm/backend/gpu/mali_kbase_gpuprops_backend.c	gpu-jm.rst	0x007d7844 kbase_backend_gpuprops_get, 0x007d7c8c kbase_backend_gpuprops_get_curr_config · Volla 14 11088db568c0 · gpu/jm-symbols.tsv
@@ -111,7 +115,7 @@ drivers/mfd/mt6359p-core.c	pmic.rst	0x00b84ffc mt6358_probe · 0x00b85268 mt6358
 drivers/mfd/mt6359p-init.c	pmic.rst	0x0084b594 pmic_mt_probe · 0x01be0998 pmic_mt_init
 drivers/mfd/mt6359p-lbat.c	pmic-sensors.rst	0x0084d634 lbat_service_init · 0x008675e8 pmic_throttling_dlpt_init+0x138
 drivers/mfd/mt6359p-protect.c	pmic.rst	0x00b85acc mt635x_ot_debug_probe · 0x00b85be4 ot_int_handler · 0x00b86e30 mt6358_misc_probe · 0x00b873c8 mtk_rtc_enable_k_eosc_revised
-drivers/misc/mediatek/ccci_util/bl8000-lk.c	md1.rst	0x008bc26c find_ccci_tag_inf · 0x01be6e6c ccci_util_fo_init · 0x008bd6d8 ccci_get_md_check_hdr_inf
+drivers/misc/mediatek/ccci_util/bl8000-lk.c	md-lk.rst	0x008bc26c find_ccci_tag_inf · 0x01be6e6c ccci_util_fo_init · LK +0x50246, +0x50950, +0x50d20
 drivers/misc/mediatek/ccci_util/ccci_util_md_rat.c	md1.rst	0x008c30e4 get_md_bin_capability · 0x01a3edc0 md_img_capability_map · 0x01a3edfc md_rat_map
 drivers/misc/mediatek/ccmni/ccmni.c	md-ccmni.rst	0x008c3a38 ccmni_init · 0x008c4888 ccmni_rx_callback · 0x008c5a08 ccmni_start_xmit · 0x0090d370 ccmni_send_pkt
 drivers/misc/mediatek/connectivity/connfem/connfem.c	wifi-fem.rst	connfem.ko .text+0x1434 · антенны, описание LAA и точный выбор FEM
@@ -150,10 +154,12 @@ drivers/net/wireless/mediatek/gen4m/chips/soc5_0/hal_dmashdl_soc5_0.c	wifi-sta.r
 drivers/net/wireless/mediatek/gen4m/chips/soc5_0/soc5_0.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x1636a0 soc5_0asicConnac2xWpdmaConfig, 0x1638f4 soc5_0asicConnac2xProcessTxInterrupt, 0x163a58 soc5_0asicConnac2xProcessRxInterrupt · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/common/wlan_lib.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x19580 wlanIsDriverReady, 0x195a8 wlanAdapterCreate, 0x19628 wlanAdapterDestroy · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/common/wlan_oid.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x2b81c wlanoidQueryBssid, 0x2bf00 wlanoidSetBssidListScanAdv, 0x2c600 wlanoidSetConnect · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/aaa_fsm.c	wifi-roles.rst	wlan_drv_gen4m.ko .text · 0xe9cf8 aaaFsmRunEventTxReqTimeOut, 0xe9de0 aaaFsmRunEventRxAuth, 0xea194 aaaFsmRunEventRxAssoc · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/mgmt/ais_fsm.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xdcf18 aisResetBssTranstionMgtParam, 0xdd004 aisGetBTMParam, 0xdd070 aisGetAisFsmInfo · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/mgmt/ap_selection.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x1271ec scanNetworkReplaceHandler2G4, 0x12720c scanNetworkReplaceHandler5G, 0x127248 scanGetNeighborAPEntry · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/mgmt/assoc.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xea854 assocCalculateConnIELen, 0xea8fc assocGenerateConnIE, 0xeaa80 assocGenerateMDIE · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/mgmt/auth.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xec7bc authAddIEChallengeText, 0xec838 authCalculateRSNIELen, 0xec8a0 authAddRSNIE · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/bl8000_n9.c	release-0.13.9.rst	wlan_drv_gen4m.ko .text +103cb0, +104580..105164, +1079d0..10830c · wifi/n9-domain.tsv
 drivers/net/wireless/mediatek/gen4m/mgmt/bss.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xedeb0 bssDetermineStaRecPhyTypeSet, 0xee1cc bssCreateStaRecFromBssDesc, 0xee34c bssComposeNullFrame · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/mgmt/cnm.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xf07b8 cnmInit, 0xf08f8 cnmWmmQuotaCallback, 0xf0ab4 cnmUninit · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/mgmt/cnm_mem.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xf6e08 cnmPktAllocWrapper, 0xf6fb4 cnmPktFreeWrapper, 0xf70ac cnmPktFree · wifi/symbols.tsv
@@ -163,6 +169,17 @@ drivers/net/wireless/mediatek/gen4m/mgmt/hem_mbox.c	wifi-sta.rst	wlan_drv_gen4m.
 drivers/net/wireless/mediatek/gen4m/mgmt/hs20.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x124338 hs20FillExtCapIE, 0x1243e4 hs20FillProreqExtCapIE, 0x124480 hs20FillHS20IE · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/mgmt/ie_sort.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x130e18 sortAssocReqIE · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/mgmt/mib.c	wifi-sta.rst	wlan_drv_gen4m.ko .rodata · 0x7465e rNonHTPhyAttributes · 0x74670 rNonHTAdHocModeAttributes
+drivers/net/wireless/mediatek/gen4m/mgmt/p2p_assoc.c	wifi-roles.rst	wlan_drv_gen4m.ko .text · 0x1454d4 p2pBuildReAssocReqFrameCommonIEs · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/p2p_dev_fsm.c	wifi-roles.rst	wlan_drv_gen4m.ko .text · 0x132e08 p2pDevFsmInit, 0x133374 p2pDevFsmUninit, 0x1330a8 p2pDevFsmStateTransition · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/p2p_dev_state.c	wifi-roles.rst	wlan_drv_gen4m.ko .text · 0x1342ac p2pDevStateInit_IDLE, 0x13438c p2pDevStateAbort_IDLE, 0x134390 p2pDevStateInit_REQING_CHANNEL · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/p2p_fsm.c	wifi-roles.rst	wlan_drv_gen4m.ko .text · 0x145d94 p2pFsmUseRoleIf, 0x14588c p2pFsmRunEventScanRequest, 0x1458d4 p2pFsmRunEventChGrant · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/p2p_func.c	wifi-roles.rst	wlan_drv_gen4m.ko .text · 0x13af70 p2pFuncRequestScan, 0x13b1ec p2pFuncCancelScan, 0x13b2c8 p2pFuncGCJoin · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/p2p_ie.c	wifi-roles.rst	wlan_drv_gen4m.ko .text · 0x14416c p2pCalculate_IEForAssocReq, 0x14422c p2pGenerate_IEForAssocReq · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/p2p_rlm.c	wifi-roles.rst	wlan_drv_gen4m.ko .text · 0x144370 rlmBssUpdateChannelParams, 0x144728 rlmBssInitForAP, 0x1448f4 rlmRspGenerateObssScanIE · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/p2p_rlm_obss.c	wifi-roles.rst	wlan_drv_gen4m.ko .text · 0x145564 rlmObssChnlLevel, 0x1457a0 rlmObssScanExemptionRsp · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/p2p_role_fsm.c	wifi-roles.rst	wlan_drv_gen4m.ko .text · 0x134958 p2pRoleFsmGetFsmState, 0x13497c p2pRoleFsmInit, 0x135120 p2pRoleFsmUninit · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/p2p_role_state.c	wifi-roles.rst	wlan_drv_gen4m.ko .text · 0x13a248 p2pRoleStateInit_IDLE, 0x13a2b8 p2pRoleStateAbort_IDLE, 0x13a320 p2pRoleStateInit_SCAN · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/mgmt/p2p_scan.c	wifi-roles.rst	wlan_drv_gen4m.ko .text · 0x143b64 scanP2pProcessBeaconAndProbeResp, 0x143ef4 scanRemoveAllP2pBssDesc, 0x143f14 scanRemoveP2pBssDesc · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/mgmt/privacy.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xf99a0 secInit, 0xf9bb8 secCheckClassError, 0xf9e90 secGetEapolKeyType · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/mgmt/qosmap.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x126d4c handleQosMapConf, 0x126df4 qosHandleQosMapConfigure, 0x126edc qosParseQosMapSet · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/mgmt/rate.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xfb694 rateGetRateSetFromIEs, 0xfb944 rateGetDataRatesFromRateSet, 0xfb9a0 rateGetHighestRateIndexFromRateSet · wifi/symbols.tsv
@@ -198,6 +215,9 @@ drivers/net/wireless/mediatek/gen4m/os/linux/bl8000_fw.c	wifi-sta.rst	wlan_drv_g
 drivers/net/wireless/mediatek/gen4m/os/linux/gl_cfg80211.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xb27dc mtk_cfg80211_add_key, 0xb2a3c mtk_cfg80211_del_key, 0xb2cc0 mtk_cfg80211_set_default_key · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/os/linux/gl_init.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x65524 wlanSelectQueue, 0x65720 wlanGetGlueInfo, 0x6585c wlanHardStartXmit · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/os/linux/gl_kal.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0x6c3f0 _kalSnprintf, 0x6c71c kalAcquireSpinLock, 0x6c750 kalReleaseSpinLock · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/os/linux/gl_p2p.c	wifi-roles.rst	wlan_drv_gen4m.ko .text · 0xc4e68 p2PAllocInfo, 0xc51bc p2PFreeInfo, 0x657f0 p2pSetMulticastListWorkQueueWrapper · wifi/symbols.tsv
+drivers/net/wireless/mediatek/gen4m/os/linux/gl_p2p_cfg80211.c	wifi-roles.rst	Слой Linux 4.19.191 для подтверждённых вызовов wlan_drv_gen4m.ko · wifi/roles.tsv
+drivers/net/wireless/mediatek/gen4m/os/linux/gl_p2p_kal.c	wifi-roles.rst	wlan_drv_gen4m.ko .text · 0xcc458 kalP2PSetRole, 0xcc470 kalP2PSetCipher, 0xcc488 kalP2PGetCipher · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/os/linux/gl_rst.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xb10a4 glSetRstReason, 0xb10e0 kalIsResetting, 0xb10ec glGetRstReason · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/os/linux/hif/axi/axi.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xdb2c4 get_platform_driver_data, 0xdb2e0 hifAxiRemove, 0xdb4cc glRegisterBus · wifi/symbols.tsv
 drivers/net/wireless/mediatek/gen4m/os/linux/hif/common/hal_pdma.c	wifi-sta.rst	wlan_drv_gen4m.ko .text · 0xcf0d8 halTxRingDataSelect, 0xcf13c halVerifyChipID, 0xcf260 halRxWaitResponse · wifi/symbols.tsv
@@ -289,6 +309,7 @@ drivers/usb/typec/tcpc_mt6360.c	port-06.rst	0x00b2dc7c mt6360_i2c_probe · 0x00b
 drivers/video/backlight/bl8000.c	backlight.rst	0x0003c6fc mtk_disp_pwm_probe · 0x00a561ac led_level_pwm_set · LK +0x190e0
 drivers/video/fbdev/bl8000-bandwidth.c	display-06.rst	0x0075c7a0 mtk_dsi_get_frame_hrt_bw_base_by_datarate · 0x00721108…0x007213ec, 0x00a1c450…0x00a1c474 · 0x00e27b18 dvfsrc_opp_level_mapping · 0x00e28aa4 commit_data
 drivers/video/fbdev/bl8000-dsi.c	display-06.rst	0x00759df8 mtk_dsi_vm_cmdq · 0x007657c8…0x00765898 · 0x00725440 mtk_rdma_analysis+0x1f8 · LK +0x11856 · 0x00758ae0 mtk_dsi_fps_change_index · 0x00761cb4 mtk_dsi_io_cmd · 0x0075289c mtk_ddp_write_relaxed · 0x00766088 mtk_dsi_irq_status
+drivers/video/fbdev/bl8000-gce.c	display-gce.rst	Image +0xe1ce74,+0x651464,+0x651ad8,+0x652864,+0x65320c,+0x7228c0 · CFG0 MT6877
 drivers/video/fbdev/bl8000-lk.c	release-0.4.1.rst	0x0078afb0 _parse_tag_videolfb · 0x0078b598 mtk_fbdev_probe · LK +0x1c40, +0x1fc8
 drivers/video/fbdev/bl8000-ovl.c	display-06.rst	LK +0x94a4…0x95c8, +0x9a32…0x9af0, +0xb282…0xb294 и +0x17c06 · Image +0x71e4a0 mtk_ovl_analysis, +0x725248 mtk_rdma_analysis · 0x007259d8 mtk_disp_rdma_irq_handler · 0x00723400 mtk_rdma_cal_golden_setting · 0x007268fc mtk_rdma_set_ultra_l · 0x00753988 mt6877_mtk_sodi_config
 drivers/video/fbdev/bl8000-panel.c	panel.rst	0x00047a6c lcm_panel_init · 0x0004e6b4 lcm_panel_init.1416 · 0x0004752c lcm_unprepare · 0x0004e174 lcm_unprepare.1404
@@ -303,11 +324,13 @@ kernel/dma/direct.c	dma.rst	0x002452a8 dma_direct_alloc+0x98
 kernel/power/suspend.c	sleep-07.rst	передача ошибки noirq в Android Common при восстановлении s2idle
 kernel/time/sched_clock.c	sleep-07.rst	0x0025ffb4 tick_freeze · 0x00260144 tick_unfreeze · адаптация пары часов
 kernel/time/timekeeping.c	sleep-07.rst	0x00253128 timekeeping_suspend · 0x01bb9804 timekeeping_init_ops
+net/wireless/nl80211.c	wifi-alpine.rst	0x0117e8b0..0x0117e8c4 nl80211_crypto_settings · адаптация флага WPA3 для внешней SAE в Alpine
 scripts/bl8000/gm30/evaluate.c	gauge-06.rst	автономная утилита GM30 · расчёт по элементам профилей платы и кэшу LK, без публикации SOC
 scripts/bl8000/gm30/gm30_initial.c	gauge-06.rst	Thumb VA в libfgauge_gm30.so 0x23986…0x244a8, 0x24848, 0x1dab4 · восстановление D0 и начального UI
 scripts/bl8000/gm30/test_initial.c	gauge-06.rst	программные проверки GM30, выбора исходной точки, UI и сохранённых битов RTC
 scripts/bl8000/gm30/test_profile.c	gauge-06.rst	программные проверки GM30, Vboot, Quse и обновления C по пяти кривым
 scripts/bl8000/gm30/test_v.c	gauge-06.rst	программные проверки GM30, событий NAFG, ветви V и выбора C/V
+scripts/extract-cert.c	build-013.rst	инструмент сборки Android Common на компьютере стенда · совместимость OpenSSL
 sound/soc/codecs/aw88394-acf.c	aw88394.rst	0xed7084, 0xedd3d8 и 0xee3950 · профиль Music и индивидуальная калибровка
 sound/soc/codecs/aw88394-pa.c	aw88394.rst	0xee0128 · 0xee0c3c · 0xee14a8 · управление DSP и контроль состояния AW88394
 sound/soc/codecs/aw88394.c	aw88394.rst	0xed486c · 0xed5874 · 0xed5a64 · I²C6, GPIO107 и IRQ19, ALSA
@@ -327,35 +350,59 @@ tools/usb/bl8000/alpine/audio/card.c	microphone.rst	закрытая сесси�
 tools/usb/bl8000/alpine/audio/clip.c	microphone.rst	локальный WAV в приватном tmpfs
 tools/usb/bl8000/alpine/audio/pcm.c	microphone.rst	клиент Linux ALSA UAPI для PCM по идентификатору
 tools/usb/bl8000/alpine/devices.c	release-0.4.2.rst	снимок sysfs контроллеров UFS и сенсора
-tools/usb/bl8000/alpine/display.c	release-0.6.rst	экран Alpine, блокировки рисунка, измерение и выбор параметров развёртки
-tools/usb/bl8000/alpine/gpu-info.c	gpu-client.rst	Клиент Alpine · 0x007be114 kbase_ioctl · штатный монитор JM без отправки заданий
+tools/usb/bl8000/alpine/display.c	backlight.rst	начальный и ручной уровни яркости, экран Alpine, измерение и выбор параметров развёртки
+tools/usb/bl8000/alpine/gpu-frame.c	gpu-frame.rst	Клиент Alpine · фиксированная фрагментная заливка Valhall v9, сверка памяти и предпросмотр · 0.15 gpu-prime.rst
+tools/usb/bl8000/alpine/gpu-info.c	gpu-client.rst	Клиент Alpine · 0x007be114 kbase_ioctl · штатный монитор JM и проверка профиля для отдельной пробы кадра
 tools/usb/bl8000/alpine/gpu.c	gpu.rst	Команды Alpine для управления сеансом GPU и чтения ограничений
 tools/usb/bl8000/alpine/keys.c	release-0.4.rst	обработка событий evdev, короткого нажатия и удержания Power
-tools/usb/bl8000/alpine/kms.c	kms.rst	новая проверка интерфейса DRM через UAPI 4.19
+tools/usb/bl8000/alpine/kms.c	kms.rst	новая проверка интерфейса DRM через UAPI 4.19 · 0.15 native-kms.rst
 tools/usb/bl8000/alpine/mobile/bl_fs.c	nvdata.rst	файловый сервис CCCI v6 с выдачей калибровок по запросу MD1 и временными файлами в RAM
 tools/usb/bl8000/alpine/mobile/bl_link.c	mobile-data.rst	Сеансы PDN, EPDN и EIF через CCMNI в Alpine
 tools/usb/bl8000/alpine/mobile/bl_mux.c	radio.rst	Локальная служба CMUX и протокол управления радиомодемом
-tools/usb/bl8000/alpine/mobile/bl_pdn.c	mobile-data.rst	Сеансы PDN, EPDN и EIF через CCMNI в Alpine
-tools/usb/bl8000/alpine/mobile/bl_radio.c	radio.rst	Локальная служба CMUX и протокол управления радиомодемом
+tools/usb/bl8000/alpine/mobile/bl_pdn.c	pdn.rst	EEA +0x3637b8, +0x3654e4, +0x36b458, +0x456914 · PDN и EIF
+tools/usb/bl8000/alpine/mobile/bl_radio.c	radio-access.rst	EEA +0x151a70, +0x1f741c, +0x314418, +0x32c048, +0x345848, +0x345a58 · каналы, регистрация и сигнал
 tools/usb/bl8000/alpine/mobile/bl_sms.c	sms.rst	Служба SMS и стандартные форматы сообщений в Alpine
 tools/usb/bl8000/alpine/mobile/bl_voice.c	md-voice.rst	HAL +0x1104b4 · сообщения SpeechOn/Off, mute, Alive, EPOF и подтверждения
 tools/usb/bl8000/alpine/mobile/client.c	radio.rst	Локальная служба CMUX и протокол управления радиомодемом
-tools/usb/bl8000/alpine/mobile/data.c	mobile-data.rst	Сеансы PDN, EPDN и EIF через CCMNI в Alpine
-tools/usb/bl8000/alpine/mobile/handset.c	md-voice.rst	сеанс обычного вызова, контроль ALSA и актуального индекса
-tools/usb/bl8000/alpine/mobile/messages.c	sms.rst	Служба SMS и стандартные форматы сообщений в Alpine
+tools/usb/bl8000/alpine/mobile/data.c	pdn.rst	EEA +0x367980…+0x367a88 · общий интерфейс двух контекстов, отдельное владение AID
+tools/usb/bl8000/alpine/mobile/handset.c	md-voice.rst	HAL EEA +0x13a888, +0x13ae54 · проверка состава, типа вызова и голосового пути
+tools/usb/bl8000/alpine/mobile/messages.c	sms.rst	EEA +0x417948 · ёмкость SM, прямые SMS и статусы доставки
 tools/usb/bl8000/alpine/mobile/modem.c	md1.rst	Управление этапами MD1 в Alpine
-tools/usb/bl8000/alpine/mobile/radio.c	radio.rst	Локальная служба CMUX и протокол управления радиомодемом
+tools/usb/bl8000/alpine/mobile/radio.c	radio.rst	EEA +0x15d2cb, +0x309c78, +0x313c24, +0x32e6e8, +0x420884 · выбор сети, сигнал, разговоры и IMS
 tools/usb/bl8000/alpine/mobile/resolver.c	mobile-data.rst	Временное владение DNS в Alpine для CCMNI и Wi-Fi
-tools/usb/bl8000/alpine/mobile/session.c	radio.rst	Локальная служба CMUX и протокол управления радиомодемом
+tools/usb/bl8000/alpine/mobile/session.c	ims.rst	EEA +0x31f860, +0x39e310, +0x39e3b0, +0x422a0c · уведомления, DATA2 и разделение слотов
+tools/usb/bl8000/alpine/mobile/ussd.c	supplementary.rst	Дополнительные услуги EEA · libmtk-ril +0x3c7dc0, +0x3c7188, +0x3c7500 · проверка FDN и отдельный контекст SIM
 tools/usb/bl8000/alpine/monitor.c	release-0.6.rst	единая заявка PM QoS при подтверждённой развёртке, журнал питания, частоты и сенсора
 tools/usb/bl8000/alpine/peripherals.c	release-0.5.1.rst	команды для батареи, зарядки, MT6360, сенсора, evdev и SCP
-tools/usb/bl8000/alpine/phone.c	release-0.6.rst	локальные команды Alpine и выбор одноразовой пробы
+tools/usb/bl8000/alpine/phone.c	release-0.13.2.rst	локальные команды Alpine, отметки запуска USB и выбор одноразовой пробы
 tools/usb/bl8000/alpine/sleep.c	sleep-07.rst	политика Alpine, учёт пробуждений и защиты от повторного входа
-tools/usb/bl8000/alpine/supervise.c	release-0.4.rst	управление Alpine, службами USB, питанием и экраном
+tools/usb/bl8000/alpine/supervise.c	release-0.13.2.rst	управление Alpine, служба USB, обмен открытым ключом по ACM, питание и экран
 tools/usb/bl8000/alpine/test_press.c	release-0.4.rst	программные проверки Power, границы 3 с, переподключения и потери событий
+tools/usb/bl8000/alpine/tests/eea-data.c	pdn.rst	Тест без устройства · несколько AID и один transIntfId в EEA +0x367980…+0x367a88
+tools/usb/bl8000/alpine/tests/eea-radio.c	release-0.14.rst	Тест без устройства · фрагменты CMUX, DSDS, IMS, SMS, USSD, действия при изменении состояния
 tools/usb/bl8000/alpine/trial.c	release-0.6.rst	одноразовая проверка кабеля и регистрация признаков питания, развёртки, OTG и HID в RAM
-tools/usb/bl8000/alpine/wireless.c	wifi-wmt.rst	команды локальной службы Alpine по управлению станцией
+tools/usb/bl8000/alpine/wireless.c	wifi-roles.rst	Локальное управление Alpine, STA, AP и Wi-Fi Direct через nl80211
 tools/usb/bl8000/alpine/wlan/ipv4.c	wifi-alpine.rst	Клиент Alpine, стандартный интерфейс nl80211 и DHCP
+tools/usb/bl8000/alpine/wlan/lan/dhcp.c	wifi-roles.rst	Владелец Alpine, DHCP и фильтры IPv4 для AP и GO, локальная реализация
+tools/usb/bl8000/alpine/wlan/lan/filter.c	wifi-roles.rst	Владелец Alpine, DHCP и фильтры IPv4 для AP и GO, локальная реализация
+tools/usb/bl8000/alpine/wlan/lan/lan.c	wifi-roles.rst	Владелец Alpine, DHCP и фильтры IPv4 для AP и GO, локальная реализация
+tools/usb/bl8000/alpine/wlan/lan/mobile.c	wifi-roles.rst	Владелец Alpine, DHCP и фильтры IPv4 для AP и GO, локальная реализация
+tools/usb/bl8000/alpine/wlan/lan/nft.c	wifi-roles.rst	Владелец Alpine, DHCP и фильтры IPv4 для AP и GO, локальная реализация
 tools/usb/bl8000/alpine/wlan/lease.c	wifi-alpine.rst	Клиент Alpine, стандартный интерфейс nl80211 и DHCP
-tools/usb/bl8000/alpine/wlan/station.c	wifi-alpine.rst	Клиент Alpine, стандартный интерфейс nl80211 и DHCP
+tools/usb/bl8000/alpine/wlan/progress.c	wifi-alpine.rst	Разбор состояния и событий Wi-Fi без записи имени сети, ключей и адресов
+tools/usb/bl8000/alpine/wlan/station.c	wifi-roles.rst	Локальное управление Alpine, STA, AP и Wi-Fi Direct через nl80211
+tools/usb/bl8000/cell-panel/actions.c	release-0.14.rst	Новый клиент Weston для Alpine · выбор действия и подтверждение
+tools/usb/bl8000/cell-panel/backend.c	release-0.14.rst	Новый клиент Weston для Alpine · закрытый набор команд phone
+tools/usb/bl8000/cell-panel/check.c	release-0.14.rst	Новый клиент Weston для Alpine · проверка модели и интерфейсов без устройства
+tools/usb/bl8000/cell-panel/entry.c	release-0.14.rst	Новый клиент Weston для Alpine · ввод через отдельный локальный терминал
+tools/usb/bl8000/cell-panel/keys.c	release-0.14.rst	Новый клиент Weston для Alpine · раскладки и проверка ввода
+tools/usb/bl8000/cell-panel/model.c	release-0.14.rst	Новый клиент Weston для Alpine · обработка состояния служб
+tools/usb/bl8000/cell-panel/panel.c	release-0.14.rst	Новый клиент Weston для Alpine · полноэкранное окно Wayland и касания
+tools/usb/bl8000/cell-panel/view.c	release-0.14.rst	Новый клиент Weston для Alpine · отрисовка Cairo
+tools/usb/bl8000/graphics/egl-probe.c	gl-016.rst	Клиент Alpine · GLES2, контроль RGBA и пяти кадров через GBM
+tools/usb/bl8000/graphics/frames.c	gl-016.rst	Клиент Wayland · восемь обновлений wl_shm с отдельным подтверждением
+tools/usb/bl8000/graphics/mesa/bl_jm.c	gl-016.rst	Новый клиент JM 11.38 · ABI Kbase, заводские точки Image по tests/test_jm.py
+tools/usb/bl8000/graphics/mesa/bl_kmod.c	gl-016.rst	Связь Panfrost Mesa 24.3.4 с Kbase и KMS в Alpine · новая реализация
 tools/usb/bl8000/init.c	acm-console.rst	новая программа Linux для изолированной консоли
+tools/usb/bl8000/validation/eea_mux.c	radio.rst	Локальная пара сокетов · GSM 07.10, 24 канала и таблица FCS gsm0710muxd EEA +0x5030
+tools/usb/bl8000/weston/touch-client.c	touch-wake.rst	Клиент Wayland · основной Ilitek через libinput и wl_touch

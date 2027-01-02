@@ -279,6 +279,7 @@ struct BSS_INFO {
 
 	/* Current Operation Mode - Infra/IBSS */
 	enum ENUM_OP_MODE eCurrentOPMode;
+	enum ENUM_OP_MODE eIntendOPMode;
 
 	u_int8_t fgIsSwitchingChnl;
 	u_int8_t fgIsInUse;	/* For CNM to assign BSS_INFO */
@@ -289,6 +290,9 @@ struct BSS_INFO {
 	uint8_t ucReasonOfDisconnect;	/* Used by media state indication */
 
 	uint8_t ucSSIDLen;	/* Length of SSID */
+
+	/* For Hidden SSID usage. */
+	enum ENUM_HIDDEN_SSID_TYPE eHiddenSsidType;
 
 	uint8_t aucSSID[ELEM_MAX_LEN_SSID];	/* SSID used in this BSS */
 
@@ -727,6 +731,17 @@ struct WIFI_VAR {
 
 	struct AIS_SPECIFIC_BSS_INFO rAisSpecificBssInfo[KAL_AIS_NUM];
 
+	struct P2P_CONNECTION_SETTINGS *prP2PConnSettings[BSS_P2P_NUM];
+
+	struct P2P_SPECIFIC_BSS_INFO *prP2pSpecificBssInfo[BSS_P2P_NUM];
+
+/* P_P2P_FSM_INFO_T prP2pFsmInfo; */
+
+	struct P2P_DEV_FSM_INFO *prP2pDevFsmInfo;
+
+	/* Currently we only support 2 p2p interface. */
+	struct P2P_ROLE_FSM_INFO *aprP2pRoleFsmInfo[BSS_P2P_NUM];
+
 	struct WLAN_TABLE arWtbl[WTBL_SIZE];
 
 	struct DEAUTH_INFO arDeauthInfo[MAX_DEAUTH_INFO_COUNT];
@@ -1020,7 +1035,7 @@ struct WIFI_VAR {
 
 	uint32_t u4DiscoverTimeout;
 	uint32_t u4InactiveTimeout;
-#if ARP_MONITER_ENABLE
+#if defined(ARP_MONITER_ENABLE) && ARP_MONITER_ENABLE
 	uint32_t uArpMonitorNumber;
 	uint32_t uArpMonitorRxPktNum;
 #endif /* ARP_MONITER_ENABLE */
@@ -1098,6 +1113,23 @@ struct WIFI_VER_INFO {
 	/* Patch header */
 	struct PATCH_FORMAT_T rPatchHeader;
 	u_int8_t fgPatchIsDlByDrv;
+};
+
+/*
+ * p2p function pointer structure
+ */
+
+struct P2P_FUNCTION_LINKER {
+	P2P_REMOVE prP2pRemove;
+
+	P2P_GENERATE_P2P_IE prP2pGenerateWSC_IEForBeacon;
+
+	P2P_NET_REGISTER prP2pNetRegister;
+	P2P_NET_UNREGISTER prP2pNetUnregister;
+	/* All IEs generated from supplicant. */
+	P2P_CALCULATE_P2P_IE_LEN prP2pCalculateP2p_IELenForAssocReq;
+	/* All IEs generated from supplicant. */
+	P2P_GENERATE_P2P_IE prP2pGenerateP2p_IEForAssocReq;
 };
 
 struct CFG_SCAN_CHNL {
@@ -1321,6 +1353,15 @@ struct ADAPTER {
 
 	/* WLAN Info for DRIVER_CORE OID query */
 	struct WLAN_INFO rWlanInfo;
+
+	uint8_t u4P2pMode;
+	u_int8_t fgIsP2PRegistered;
+	/* flag to report all networks in p2p scan */
+	u_int8_t p2p_scan_report_all_bss;
+	enum ENUM_NET_REG_STATE rP2PNetRegState;
+	enum ENUM_P2P_REG_STATE rP2PRegState;
+	/* BOOLEAN             fgIsWlanLaunched; */
+	struct P2P_INFO *prP2pInfo;
 
 	/* Online Scan Option */
 	u_int8_t fgEnOnlineScan;

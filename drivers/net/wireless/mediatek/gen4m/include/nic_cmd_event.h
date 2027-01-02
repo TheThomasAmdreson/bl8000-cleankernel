@@ -463,6 +463,8 @@ struct EVENT_CONNECTION_STATUS {
 	uint8_t aucReserved[1];
 	uint32_t u4FreqInKHz;
 
+	uint8_t aucInterfaceAddr[PARAM_MAC_ADDR_LEN];
+
 };
 
 /* EVENT_NIC_CAPABILITY */
@@ -2362,7 +2364,7 @@ void tputEventFactorHandler(IN struct ADAPTER *prAdapter,
 uint32_t nicCfgChipPseRxQuota(IN struct ADAPTER *prAdapter,
 				IN uint8_t *pucEventBuf);
 
-#if (CONFIG_WLAN_SERVICE == 1)
+#if defined(CONFIG_WLAN_SERVICE) && (CONFIG_WLAN_SERVICE == 1)
 void nicCmdEventListmode(IN struct ADAPTER
 				  *prAdapter, IN struct CMD_INFO *prCmdInfo,
 				  IN uint8_t *pucEventBuf);

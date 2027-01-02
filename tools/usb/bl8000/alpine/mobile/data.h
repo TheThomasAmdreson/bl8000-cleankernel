@@ -10,6 +10,7 @@ void data_service(struct session *s);
 bool data_busy(struct session *s);
 bool data_can_write(struct session *s, unsigned int slot, int role);
 int data_finish(struct session *s);
+int data_cached(struct session *s, struct response *out);
 int data_dispatch(struct session *s, const struct request *r, struct response *out);
 int data_command(int argc, char **argv);
 

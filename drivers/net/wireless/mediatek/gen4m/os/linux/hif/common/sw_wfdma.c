@@ -60,7 +60,7 @@ void halSwWfdmaInit(struct GLUE_INFO *glue)
 	struct SW_WFDMA_INFO *sw = bl_sw(glue);
 	void __iomem *window = NULL;
 	unsigned long flags;
-	u32 addr = ~0U, bus;
+	u32 addr = ~0U, bus, offset;
 	int ret = -EINVAL;
 
 	BUILD_BUG_ON(sizeof(struct SW_WFDMAD) != 6408);
@@ -75,6 +75,8 @@ void halSwWfdmaInit(struct GLUE_INFO *glue)
 	WRITE_ONCE(bl_sw_error, 0);
 	if (!sw->fgIsEnSwWfdma || !bl8000_wlan_owns_power() ||
 	    sw->u4EmiOffsetAddr != BL_SW_SOURCE || sw->u4MaxCnt != TX_RING_SIZE ||
+	    sw->u4EmiOffsetBase || sw->u4EmiOffsetMask != 0xffffff ||
+	    sw->u4EmiOffset != BL_SW_OFFSET ||
 	    !sw->rOps.triggerInt)
 		goto failed;
 	if (!halChipToStaticMapBusAddr(glue->prAdapter->chip_info, BL_SW_SOURCE, &bus) ||
@@ -83,20 +85,23 @@ void halSwWfdmaInit(struct GLUE_INFO *glue)
 		ret = -EIO;
 		goto failed;
 	}
-	/* Factory fallback applies only to a successful zero read. */
-	addr &= 0xffffff;
-	if (addr && addr != BL_SW_OFFSET) {
-		ret = -ERANGE;
-		goto failed;
-	}
-	ret = conninfra_wlan_cmd_window(BL_SW_OFFSET, SW_WFDMA_EMI_SIZE, &window);
+	/* Factory masks the LK-published offset and keeps the configured default
+	 * only when that masked value is zero. conninfra bounds and reserves the
+	 * resulting window inside its validated EMI aperture.
+	 */
+	offset = (addr & sw->u4EmiOffsetMask) | sw->u4EmiOffsetBase;
+	if (!offset)
+		offset = sw->u4EmiOffset;
+	pr_info("BL8000 Wi-Fi SW-WFDMA window: register=%#x offset=%#x size=%#x\n",
+		addr, offset, SW_WFDMA_EMI_SIZE);
+	ret = conninfra_wlan_cmd_window(offset, SW_WFDMA_EMI_SIZE, &window);
 	if (ret || !window) {
 		ret = ret ?: -ENXIO;
 		goto failed;
 	}
 	spin_lock_irqsave(&bl_sw_lock, flags);
 	sw->u4PortIdx = TX_RING_CMD_IDX_3;
-	sw->u4EmiOffset = BL_SW_OFFSET;
+	WRITE_ONCE(sw->u4EmiOffset, offset);
 	sw->pucIoremapAddr = (void __force *)window;
 	sw->prDmad = (struct SW_WFDMAD __force *)window;
 	bl_backup_valid = false;
@@ -116,6 +121,9 @@ void halSwWfdmaUninit(struct GLUE_INFO *glue)
 	spin_lock_irqsave(&bl_sw_lock, flags);
 	sw->pucIoremapAddr = NULL;
 	sw->prDmad = NULL;
+	/* The live offset belongs to this session. On restart read the
+	 * peer again, retaining the factory fallback only for zero. */
+	WRITE_ONCE(sw->u4EmiOffset, BL_SW_OFFSET);
 	bl_backup_valid = false;
 	memzero_explicit(&sw->rBackup, sizeof(sw->rBackup));
 	spin_unlock_irqrestore(&bl_sw_lock, flags);

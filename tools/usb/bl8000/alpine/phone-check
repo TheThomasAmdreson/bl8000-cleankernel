@@ -1,0 +1,1068 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# BL8000 / Alpine. One explicit operation, one versioned RAM evidence set.
+set +x
+set +a
+set -eu
+umask 077
+unset bl_target
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin LC_ALL=C
+unset ENV BASH_ENV CDPATH LD_PRELOAD LD_LIBRARY_PATH TAR_OPTIONS GZIP
+fail() { printf '%s\n' "phone-check: $*" >&2; exit 1; }
+usage() { echo 'Usage: phone-check [snapshot|native|gpu|gpu-frame|gpu-prime|wifi-cal|wifi|wifi-profile|wifi-wpa2|wifi-wpa3|wifi-wpa2-group-tkip|dma|nvdata|md-power|ccif|cell|meter|pack]'; }
+[ "$#" -le 1 ] || { usage; exit 2; }
+mode=${1:-snapshot}
+case "$mode" in
+    snapshot|native|gpu|gpu-frame|gpu-prime|wifi-cal|wifi|wifi-profile|wifi-wpa2|wifi-wpa3|wifi-wpa2-group-tkip|dma|nvdata|md-power|ccif|cell|meter|pack) ;;
+    -h|--help|help) usage; exit 0 ;;
+    *) usage; exit 2 ;;
+esac
+[ "$(id -u)" = 0 ] || fail 'Use the trusted local root console.'
+[ "$(uname -m)" = aarch64 ] || fail 'Expected AArch64.'
+kernel=$(uname -r)
+cell_stack=no
+case "$kernel" in 4.19.191-bl8000-0.14|4.19.191-bl8000-0.15|4.19.191-bl8000-0.16) cell_stack=yes ;; esac
+if [ "$mode" = cell ]; then
+    [ "$cell_stack" = yes ] && [ "4.19.191-bl8000-$(/sbin/phone release)" = "$kernel" ] ||
+        fail 'cell needs the matching 0.14, 0.15 or 0.16 Alpine RAM image.'
+fi
+case "$mode" in
+    native|gpu-prime)
+        case "$kernel" in
+            4.19.191-bl8000-0.15|4.19.191-bl8000-0.16) ;;
+            *) fail 'Use an ordinary 0.15 or 0.16 NCM USB2 native image.' ;;
+        esac
+        [ "4.19.191-bl8000-$(/sbin/phone release)" = "$kernel" ] ||
+            fail 'The kernel and phone utility do not match.' ;;
+esac
+station_v2=no
+case "$kernel" in 4.19.191-bl8000-0.13.11|4.19.191-bl8000-0.13.12|4.19.191-bl8000-0.14|4.19.191-bl8000-0.15|4.19.191-bl8000-0.16) station_v2=yes ;; esac
+join=
+profile_only=no
+profile_raised=no
+tty_saved=
+case "$mode" in
+    wifi-wpa2|wifi-wpa3|wifi-wpa2-group-tkip|wifi-profile)
+        case "$kernel/$mode" in
+            4.19.191-bl8000-0.13.11/*|4.19.191-bl8000-0.13.12/*|4.19.191-bl8000-0.14/*|4.19.191-bl8000-0.15/*|4.19.191-bl8000-0.16/*) ;;
+            */wifi-wpa2-group-tkip) fail 'Group TKIP requires 0.13.11, 0.13.12, 0.14, 0.15 or 0.16, no fallback.' ;;
+            4.19.191-bl8000-0.13.10/*) ;;
+            *) fail 'Use the matching 0.13.10 through 0.16 RAM profile.' ;;
+        esac
+        [ "4.19.191-bl8000-$(/sbin/phone release)" = "$kernel" ] ||
+            fail 'The kernel and phone utility do not match.'
+        [ -t 0 ] && [ -t 2 ] || fail 'Use a private interactive terminal. No piped input.'
+        if [ "$mode" = wifi-profile ]; then profile_only=yes; else join=${mode#wifi-}; fi ;;
+esac
+case "$kernel" in
+    4.19.191-bl8000-0.13|4.19.191-bl8000-0.13.[123456789]|4.19.191-bl8000-0.13.10|4.19.191-bl8000-0.13.11|4.19.191-bl8000-0.13.12|4.19.191-bl8000-0.14|4.19.191-bl8000-0.15|4.19.191-bl8000-0.16) ;;
+    *) fail 'Use a normal BL8000 0.13 through 0.16 build.' ;;
+esac
+wifi_emi=no
+wifi_pool=no
+wifi_caps=no
+case "$kernel" in
+    4.19.191-bl8000-0.13.7) wifi_emi=yes ;;
+    4.19.191-bl8000-0.13.8) wifi_emi=yes; wifi_pool=yes ;;
+    4.19.191-bl8000-0.13.9|4.19.191-bl8000-0.13.10|4.19.191-bl8000-0.13.11|4.19.191-bl8000-0.13.12|4.19.191-bl8000-0.14|4.19.191-bl8000-0.15|4.19.191-bl8000-0.16) wifi_emi=yes; wifi_pool=yes; wifi_caps=yes ;;
+esac
+case "$mode/$kernel" in
+    */4.19.191-bl8000-0.13.[56789]|*/4.19.191-bl8000-0.13.10|*/4.19.191-bl8000-0.13.11|*/4.19.191-bl8000-0.13.12|*/4.19.191-bl8000-0.14|*/4.19.191-bl8000-0.15|*/4.19.191-bl8000-0.16|gpu-frame/4.19.191-bl8000-0.13.[34]) ;;
+    md-power/4.19.191-bl8000-0.13.4|wifi-cal/4.19.191-bl8000-0.13.4) ;;
+    gpu-frame/*) fail 'The visible Mali test needs 0.13.3 through 0.16.' ;;
+    ccif/*|md-power/*|wifi-cal/*|wifi/*)
+        fail 'Use an ordinary 0.13.5 to 0.16 build with MD1 and Wi-Fi fixes.' ;;
+esac
+[ -x /sbin/phone ] && [ -x /sbin/phone-collect ] && [ -d /run/bl8000 ] ||
+    fail 'Missing native Alpine tools.'
+[ ! -L /run ] && [ "$(stat -c '%u:%a' /run)" = 0:755 ] &&
+    awk '$2=="/run" { n++; ram=($3=="tmpfs") } END { exit !(n==1 && ram) }' /proc/mounts ||
+    fail '/run must be a trusted tmpfs.'
+root=/run/bl8000-check
+if [ ! -d "$root" ]; then mkdir -m 700 "$root" || fail 'Cannot create the RAM workspace.'; fi
+[ ! -L "$root" ] && [ "$(stat -c '%u:%a' "$root")" = 0:700 ] ||
+    fail 'Unexpected check directory.'
+# Held by the parent only. Do not leave a file descriptor in a service.
+exec 9>"$root/lock"
+flock -n 9 || fail 'Another check is running.'
+
+publish() {
+    # Only root-created run directories are included, never /run as a whole.
+    [ -d "$root" ] || return 1
+    tmp=$(mktemp /run/bl8000-diag.XXXXXX) || return 1
+    archive=$tmp.tar.gz
+    [ ! -e "$archive" ] && [ ! -L "$archive" ] || return 1
+    (cd "$root" && set -- run.?????? && [ -d "$1" ] &&
+        tar -czf "$tmp" "$@" 9>&-) || return 1
+    chgrp 2200 "$tmp" && chmod 0640 "$tmp" && mv "$tmp" "$archive" || return 1
+    sha256sum "$archive" || return 1
+    printf 'SFTP: get %s %s\n' "$archive" "${archive##*/}"
+}
+if [ "$mode" = pack ]; then
+    set -- "$root"/run.??????
+    [ -d "$1" ] || fail 'There are no previous runs in this boot.'
+    publish || fail 'No previous checks or cannot archive. Existing logs remain in RAM.'
+    exit 0
+fi
+
+dir=$(mktemp -d "$root/run.XXXXXX") || fail 'Cannot create the run directory.'
+log=$dir/steps.log
+owner=none
+trace_saved=no
+interrupted=0
+phase=initial
+finished=0
+stamp() {
+    read -r uptime unused < /proc/uptime || uptime=unknown
+    printf '%s' "$uptime"
+}
+printf 'BL8000 diagnostics v1\nkernel=%s mode=%s uptime_s=%s\n' "$kernel" "$mode" "$(stamp)" >"$log"
+# Keep the real operation in steps.log. A manual join shares *all*
+# preflight, memory, trace and teardown checks with an ordinary start.
+if [ -n "$join" ] || [ "$profile_only" = yes ]; then mode=wifi; fi
+printf 'RAM directory %s\n' "$dir"
+
+# A single line with the selected first field, no duplicate keys. Match
+# literal tokens only. Never source text produced by phone or a log.
+matches() {
+    awk -v start="$2" -v want="$3" '
+        index($0,start)==1 {
+            rows++
+            for (i=1; i<=NF; i++) {
+                if (split($i,a,"=")!=2 || a[1] in seen) bad=1
+                seen[a[1]]=1
+                pair[$i]=1
+            }
+        }
+        END {
+            n=split(want,a," ")
+            for (i=1;i<=n;i++) if (!(a[i] in pair)) bad=1
+            exit !(rows==1 && !bad)
+        }' "$dir/$1.log"
+}
+
+# A secondary-high label has no special meaning without the new
+# provider's affirmative result for this exact observation.
+pg_off() {
+    matches "$1" md_power= "$2=off $3=off" ||
+        matches "$1" md_power= "$2=p0s1r0 $3=isolated"
+}
+
+pg_idle() {
+    if [ "$kernel" = 4.19.191-bl8000-0.13.4 ]; then
+        matches "$1" md_power= 'adopted=0 pg_now=on' ||
+            matches "$1" md_power= 'adopted=1 pg_now=off'
+        return
+    fi
+    matches "$1" md_power= 'adopted=0 pg_now=on now_proof=on' ||
+        { matches "$1" md_power= 'adopted=1' && pg_off "$1" pg_now now_proof; }
+}
+
+pg_cycle() {
+    if [ "$cell_stack" = yes ]; then
+        matches md-power-after md_power= 'boot_reply=readback-0' ||
+            matches md-power-after md_power= 'boot_reply=readback-1' || return 1
+    fi
+    matches md-power-after md_power= 'md_power=bound path=running step=post-release first_error=0 undo=complete undo_error=0 cleanup=0 pg_fault=none pg_step=stop-pg last_error=0 now_error=0 active=0 held=0 uncertain=0 rails_dirty=0 top_owned=0 flight_owned=0 adopted=1 handoff_checked=0 release_sent=1 handoff_error=0 fault_proof=none' &&
+        grep -Eq '^md_power=.* last_reads=([2-9]|1[0-9]|2[0-4]) ' "$dir/md-power-after.log" &&
+        pg_off md-power-after last_end last_proof &&
+        pg_off md-power-after pg_now now_proof || return 1
+    if matches md-power-before md_power= 'adopted=0'; then
+        pg_off md-power-after handoff_pg handoff_proof &&
+            grep -Eq '^md_power=.* handoff_reads=([2-9]|1[0-9]|2[0-4]) ' "$dir/md-power-after.log"
+    else
+        matches md-power-before md_power= 'adopted=1' &&
+            matches md-power-after md_power= 'handoff_pg=none handoff_proof=none handoff_reads=0'
+    fi
+}
+
+handshake_complete() {
+    if [ "$cell_stack" = yes ]; then
+        matches "$1" lk= 'hs1_missing=-1 dma_mode=none' || return 1
+    fi
+    matches "$1" lk= 'probe_hs1=1 probe_reply=1 probe_hs2=1 hif_wake_error=0' || return 1
+    for mask in 0 1 2 3; do
+        if matches "$1" lk= "early_sys=$mask sys_sent=$mask"; then
+            [ "$1" = ccif-run ] || matches ccif-run lk= "early_sys=$mask sys_sent=$mask"
+            return
+        fi
+    done
+    return 1
+}
+
+# Only compare short, validated categories and the attempt counter.
+# The record is never copied to userspace. A check does not arm WMT.
+wifi_shape() {
+    if [ "$kernel" = 4.19.191-bl8000-0.13.4 ]; then
+        grep -Eq '^state=.* cal_path=(plain|range|tail|both)$' "$dir/$1.log"
+    else
+        grep -Eq '^state=.* cal_path=((plain|range) cal_tail=none|(tail|both) cal_tail=(marker|records))$' "$dir/$1.log"
+    fi
+}
+
+# The check and start are distinct accepted WMT requests. Later status
+# reads and stop must still refer to the same request.
+wifi_receipt() {
+    wifi_shape "$2" || return 1
+    awk -v edge="$3" '
+        /^state=/ {
+            n++
+            for (i=1;i<=NF;i++) {
+                if (split($i,a,"=")!=2 || seen[n,a[1]]++) bad=1
+                if (a[1]=="attempt") attempt[n]=a[2]
+                if (a[1]=="cal_path") path[n]=a[2]
+                if (a[1]=="cal_tail") tail[n]=a[2]
+            }
+        }
+        END {
+            if (bad || n!=2 || attempt[1] !~ /^[0-9]+$/ || attempt[2] !~ /^[0-9]+$/ ||
+                attempt[1]+0>4294967295 || attempt[2]+0>4294967295 || attempt[2]+0<1) exit 1
+            want=attempt[1]+0
+            if (edge!="same") want=(want==4294967295 ? 1 : want+1)
+            if (attempt[2]+0 != want) exit 1
+            if (edge!="check" && (path[1]!=path[2] || tail[1]!=tail[2])) exit 1
+        }' "$dir/$1.log" "$dir/$2.log"
+}
+
+# No monitor reads here. Compare two cached receipts across one explicit
+# start. The mapping survives the WMT stop and is never rewritten there.
+wifi_memory_ok() {
+    awk -v pool="$wifi_pool" '
+        /^wlan_emi=/ {
+            n++
+            if (NF!=(pool=="yes" ? 11 : 9)) bad=1
+            for (i=1;i<=NF;i++) {
+                if (split($i,a,"=")!=2 || seen[n,a[1]]++) bad=1
+                m[n,a[1]]=a[2]
+            }
+            if (m[n,"error"]!="0" || m[n,"fault"]!="0" ||
+                m[n,"checks"] !~ /^[0-9]+$/ || m[n,"checks"]+0>4294967295) bad=1
+            if (n==1 && m[n,"wlan_emi"]=="idle") {
+                if (pool=="yes" && (m[n,"pool"]!="none" || m[n,"chunks"]!="0")) bad=1
+                if (m[n,"origin"]!="none" || m[n,"ack"]!="0" || m[n,"lock"]!="none" ||
+                    m[n,"checks"]!="0" || m[n,"action"]!="none" || m[n,"detail"]!="none") bad=1
+            } else {
+                if (pool=="yes" && (m[n,"pool"] !~ /^(platform|driver)$/ || m[n,"chunks"]!="5")) bad=1
+                if (m[n,"wlan_emi"]!="ready" || m[n,"detail"]!="ok" ||
+                    (m[n,"action"]!="verify" && !(n==1 && m[n,"action"]=="bind"))) bad=1
+                if (!(m[n,"origin"]=="driver" && m[n,"ack"]=="3" &&
+                      m[n,"lock"] ~ /^(visible|requested)$/) &&
+                    !(m[n,"origin"]=="existing" && m[n,"ack"]=="0" && m[n,"lock"]=="visible")) bad=1
+            }
+            next
+        }
+        { bad=1 }
+        END {
+            if (m[1,"wlan_emi"]=="ready" && (m[1,"origin"]!=m[2,"origin"] ||
+                (pool=="yes" && m[1,"pool"]!=m[2,"pool"]) ||
+                (m[1,"lock"]=="visible" && m[2,"lock"]!="visible"))) bad=1
+            exit !(n==2 && !bad && m[2,"checks"]+0==m[1,"checks"]+1)
+        }' "$dir/wifi-memory-before.log" "$dir/wifi-memory-after.log"
+}
+
+# Match the cached layout and complete queue admission to the same WMT
+# request. No SSID, calibration bytes, country code or MAC address.
+wifi_caps_ok() {
+    matches wifi-caps wlan_caps= 'wlan_caps=ready phy=1 mac=1 domain=queued' || return 1
+    awk '
+        /^state=/ {
+            state++
+            for (i=1;i<=NF;i++) if ($i ~ /^attempt=[0-9]+$/) {
+                split($i,a,"="); attempt=a[2]
+            }
+            next
+        }
+        /^wlan_caps=/ {
+            caps++
+            if (NF!=14) bad=1
+            for (i=1;i<=NF;i++) {
+                if (split($i,a,"=")!=2 || seen[a[1]]++) bad=1
+                v[a[1]]=a[2]
+            }
+            next
+        }
+        { bad=1 }
+        END {
+            if (state!=1 || caps!=1 || bad || attempt+0<1 || attempt+0>4294967295 ||
+                v["attempt"] !~ /^[0-9]+$/ || v["attempt"]!=attempt ||
+                v["firmware"] !~ /^(v10|eea)$/ ||
+                v["ch2"] !~ /^[0-9]+$/ || v["ch5"] !~ /^[0-9]+$/ ||
+                v["ch2"]+0>14 || v["ch5"]+0>25 || v["ch2"]+v["ch5"]<1) exit 1
+            if (v["profile"]=="n9")
+                exit !(v["count"]=="20" && v["bytes"]=="476" && v["mismatch"]=="0" &&
+                       v["sku"]=="0" && v["queued"]=="5")
+            exit !(v["profile"]=="sku" && v["sku"]=="1" && v["queued"]=="1")
+        }' "$dir/wifi-after.log" "$dir/wifi-caps.log"
+}
+
+# A stale last line from another run must never count as a reply. Only
+# fixed fields between matching kernel markers go into the shared archive.
+wifi_trace() {
+    number=$(awk '
+        /^state=/ {
+            n++
+            for (i=1;i<=NF;i++) if ($i ~ /^attempt=[0-9]+$/) {
+                split($i,a,"="); id[n]=a[2]; count++
+            }
+        }
+        END {
+            if (n!=2 || count!=2 || id[1]=="" || id[2]=="" || id[1]+0>4294967295 ||
+                id[2]+0!=(id[1]+0==4294967295 ? 1 : id[1]+1)) exit 1
+            print id[2]
+        }' "$dir/wifi-before.log" "$dir/wifi-start.log") || return 1
+    : >"$dir/wifi-tx.log" && : >"$dir/wifi-window.log" && : >"$dir/wifi-reset.log" || return 1
+    dmesg 2>/dev/null | awk -v id="$number" -v dir="$dir" '
+        BEGIN { tx=dir "/wifi-tx.log"; win=dir "/wifi-window.log"; rst=dir "/wifi-reset.log" }
+        /BL8000 Wi-Fi WMT (begin|end)=/ {
+            sub(/^.*BL8000 Wi-Fi WMT /,"")
+            if ($0=="begin=" id) { starts++; live=1; print "attempt=" id > tx }
+            else if ($0=="end=" id && live) { ends++; live=0 }
+            else if (live) bad=1
+            next
+        }
+        !live { next }
+        /BL8000 Wi-Fi DMA: / {
+            sub(/^.*BL8000 Wi-Fi DMA: /,"")
+            if (++rows>8 || length($0)>190 ||
+                $0 !~ /^point=(published|reply|timeout|fault) seq=[0-9]+ set_query=[01] port=[0-9]+ cidx=(-1|[0-9]+) didx=(-1|[0-9]+) idx=(-1|[0-9]+) done=(-1|[01]) base_match=(-1|[01]) count_match=(-1|[01]) bus_failed=[01]$/) bad=1
+            else print > tx
+        }
+        /BL8000 Wi-Fi SW-WFDMA window: / {
+            sub(/^.*BL8000 Wi-Fi SW-WFDMA window: /,"")
+            if (++windows>1 || length($0)>65 ||
+                $0 !~ /^register=(0|0x[0-9a-f]+) offset=0x[0-9a-f]+ size=0x1908$/) bad=1
+            else print "BL8000 Wi-Fi SW-WFDMA window: " $0 > win
+        }
+        /BL8000 Wi-Fi reset before ready: / {
+            sub(/^.*BL8000 Wi-Fi reset before ready: /,"")
+            if (++resets>4 || length($0)>64 ||
+                $0 !~ /^flags=(0|0x[0-9a-f]+) line=[0-9]+ reason=[0-9]+$/) bad=1
+            else print > rst
+        }
+        END { exit !(starts==1 && ends==1 && !live && !bad) }'
+}
+
+# No generic command line is accepted. Every invocation is a literal below.
+probe() {
+    key=$1
+    shift
+    if [ "$finished" = 0 ]; then
+        [ "$interrupted" = 0 ] || return 1
+        phase=$key
+    fi
+    printf 'begin=%s uptime_s=%s\n' "$key" "$(stamp)" >>"$log" || return 1
+    status=0
+    /sbin/phone "$@" 9>&- </dev/null >"$dir/$key.log" 2>&1 || status=$?
+    case "$key/$status" in
+        gpu-start/0) owner=gpu ;;
+        wifi-start/0|wifi-start/3) owner=wifi ;;
+    esac
+    printf 'end=%s rc=%s uptime_s=%s\n' "$key" "$status" "$(stamp)" >>"$log" || return 1
+    printf '%s rc=%s\n' "$key" "$status"
+    case "$key" in
+        gpu-start|wifi-start|wifi-memory-before|wifi-memory-after|wifi-caps|wifi-cal|wifi-join|wifi-link|md-dma|md-nv|ccif-run|gpu-frame|gpu-prime|kms-path|kms-irq|kms-probe|kms-bars|kms-flip|md-power-before|md-power-after)
+            cat "$dir/$key.log" || return 1 ;;
+    esac
+    [ "$status" = 0 ]
+}
+
+# Only the SSID, never a password. Read it with WMT still off. Keep it out
+# of the environment, child arguments, log files and diagnostic messages.
+profile_name() {
+    phase=wifi-name
+    [ "$interrupted" = 0 ] && [ -t 0 ] && [ -t 2 ] || return 1
+    [ "$(command -v printf)" = printf ] || return 1
+    [ -x /usr/sbin/iw ] && [ -x /usr/bin/timeout ] && [ -x /sbin/ip ] || return 1
+    ulimit -c 0 || return 1
+    tty_saved=$(/bin/stty -g) || return 1
+    /bin/stty icanon isig icrnl -inlcr -igncr -echo -echonl || return 1
+    printf 'Your visible SSID only (hidden, no password) > ' >&2
+    read_ok=no
+    if IFS= read -r -t 60 bl_target; then read_ok=yes; fi
+    /bin/stty "$tty_saved" || return 1
+    tty_saved=
+    printf '\n' >&2
+    [ "$interrupted" = 0 ] && [ "$read_ok" = yes ] && [ -n "$bl_target" ] &&
+        [ "${#bl_target}" -le 32 ] || return 1
+    case "$bl_target" in *[[:cntrl:]]*) return 1 ;; esac
+}
+
+# The test build exposes one STA. Refuse to borrow a raised link or
+# change another device that appeared under the same interface name.
+profile_identity() {
+    sys=/sys/class/net/wlan0
+    [ -n "$profile_idx" ] && [ "$(cat "$sys/ifindex")" = "$profile_idx" ] &&
+        [ "$(readlink "$sys/device/driver" | awk -F/ '{print $NF}')" = wlan ] &&
+        [ "$(readlink "$sys/device/of_node" | awk -F/ '{print $NF}')" = 'wifi@18000000' ] &&
+        [ "$(tr -d '\000' <"$sys/device/of_node/compatible")" = 'mediatek,wifi' ] &&
+        [ "$(cat "$sys/ifindex")" = "$profile_idx" ]
+}
+
+profile_down() {
+    [ "$profile_raised" = yes ] || return 0
+    profile_identity || return 1
+    /sbin/ip link set dev wlan0 down 9>&- </dev/null >/dev/null 2>&1 || return 1
+    profile_identity && grep -Eq '^0x[0-9a-fA-F]*[02468aAcCeE]$' "$sys/flags" || return 1
+    profile_raised=no
+}
+
+# Match the one explicit trigger using the new WMT/netdev window.
+# iw's combined scan command can report a cancelled scan as success.
+profile_poll() {
+    tick=0
+    while [ "$tick" -lt 19 ] && [ "$interrupted" = 0 ]; do
+        counters=$(/sbin/phone wifi join 9>&- </dev/null 2>/dev/null) || return 1
+        rc=0
+        printf '%s\n' "$counters" | awk -v expected="$profile_id" '
+            /^wlan_join=/ {
+                n++
+                for (i=1;i<=NF;i++) {
+                    if (split($i,x,"=")!=2 || x[1] in v) bad=1
+                    v[x[1]]=x[2]
+                }
+            }
+            END {
+                if (n!=1 || bad || v["attempt"]!=expected || v["error"]!="0" ||
+                    v["first"]!="none" || v["open"]!="1" || v["down"]!="0" ||
+                    v["connect"]!="0" || v["scan"]!="1" || v["scan_ok"]!="1" ||
+                    v["aborted"]!="0" || v["scan_err"]!="0") exit 1
+                if (v["scan_done"]=="1") exit 0
+                exit (v["scan_done"]=="0" ? 2 : 1)
+            }' || rc=$?
+        case "$rc" in 0) return 0 ;; 2) ;; *) return 1 ;; esac
+        tick=$((tick + 1))
+        if [ "$tick" -lt 19 ]; then sleep 1 || return 1; fi
+    done
+    return 1
+}
+
+# iw 6.17 renders printable middle spaces as-is, backslashes, edge
+# spaces and non-printing bytes as \xhh. Compare strings, not AWK
+# number-like values, regexps or partial SSIDs. Only count the target.
+profile_decode() {
+    awk -v id="$profile_id" -v v2="${station_v2:-no}" '
+        function reset_bss() {
+            band=ssid=matched=rsns=rsn=version=groups=pairs=auth=0
+            ccmp=tkip=pair=psk=sae=pmf=invalid=0
+        }
+        function finish_bss() {
+            if (!active || !matched) return
+            hits++
+            if (band==2) two++
+            if (band==5) five++
+            if (ssid!=1 || rsns!=1 || !version || !band || invalid ||
+                groups!=1 || pairs!=1 || auth!=1) { unclear++; return }
+            valid++
+            g_ccmp+=ccmp; g_tkip+=tkip; p_ccmp+=pair
+            a_psk+=psk; a_sae+=sae; a_pmf+=pmf
+            # Never combine the suites of two APs with the same SSID.
+            if (ccmp && pair && psk) wpa2++
+            if (tkip && pair && psk) mixed++
+            if (ccmp && pair && sae && pmf) wpa3++
+        }
+        NR==1 {
+            if (!length($0) || length($0)>32) { bad=1; next }
+            for (i=1;i<256;i++) byte[sprintf("%c",i)]=i
+            wanted="x"
+            for (i=1;i<=length($0);i++) {
+                ch=substr($0,i,1)
+                if (!(ch in byte)) { bad=1; next }
+                n=byte[ch]
+                if (n<32 || n==127) { bad=1; next }
+                if (n>126 || n==92 || (n==32 && (i==1 || i==length($0))))
+                    wanted=wanted sprintf("\\x%02x",n)
+                else wanted=wanted ch
+            }
+            next
+        }
+        /^BSS / {
+            finish_bss()
+            reset_bss()
+            active=1
+            if (++blocks>4096 || length($2)<17 || substr($2,1,17) !~ /^[0-9A-Fa-f:]+$/ ||
+                (length($0)!=21 && substr($0,22)!="(on wlan0)")) bad=1
+            next
+        }
+        !active { next }
+        /^\tfreq: / {
+            if (band || $2 !~ /^[0-9]+([.]0+)?$/) invalid=1
+            else if ($2>=2412 && $2<=2484) band=2
+            else if ($2>=5000 && $2<5900) band=5
+            next
+        }
+        /^\tSSID: / {
+            ssid++
+            if (("x" substr($0,8))==wanted) matched=1
+            rsn=0
+            next
+        }
+        /^\tRSN:/ {
+            rsns++
+            rsn=1
+            version=($0 ~ /^\tRSN:[ \t]+\* Version: 1$/)
+            next
+        }
+        rsn && /^\t\t \* / {
+            if ($2=="Group" && $3=="cipher:") {
+                if (NF!=4) invalid=1
+                groups++; ccmp=($4=="CCMP"); tkip=($4=="TKIP")
+            } else if ($2=="Pairwise" && $3=="ciphers:") {
+                pairs++
+                if (NF<4) invalid=1
+                for (i=4;i<=NF;i++) if ($i=="CCMP") pair=1
+            } else if ($2=="Authentication" && $3=="suites:") {
+                auth++
+                if (NF<4) invalid=1
+                for (i=4;i<=NF;i++) {
+                    if ($i=="PSK") psk=1
+                    if ($i=="SAE") sae=1
+                }
+            } else if ($2=="Capabilities:") {
+                for (i=3;i<=NF;i++) if ($i=="MFP-capable") pmf=1
+            }
+            next
+        }
+        { rsn=0 }
+        END {
+            finish_bss()
+            if (bad || !blocks) exit 1
+            printf "wifi_profile=%d attempt=%s hits=%d two=%d five=%d rsn=%d group_ccmp=%d group_tkip=%d pair_ccmp=%d psk=%d sae=%d pmf=%d wpa2=%d wpa3=%d unclear=%d",
+                (v2=="yes" ? 2 : 1),id,hits,two,five,valid,g_ccmp,g_tkip,p_ccmp,a_psk,a_sae,a_pmf,wpa2,wpa3,unclear
+            if (v2=="yes") printf " mixed=%d",mixed
+            printf "\n"
+        }'
+}
+
+profile_run() {
+    phase=wifi-profile
+    profile_id=$(awk '/^state=/ { for(i=1;i<=NF;i++)
+        if ($i ~ /^attempt=[1-9][0-9]*$/) { n++; split($i,a,"="); id=a[2] }
+    } END { if (n!=1 || id+0>4294967295) exit 1; print id }' "$dir/wifi-start.log") || return 1
+    matches wifi-join-before wlan_join= "attempt=$profile_id scan=0 bss=0 connect=0" || return 1
+    matches wifi-running state= 'parked=0' || return 1
+    [ "$interrupted" = 0 ] || return 1
+    profile_idx=$(cat /sys/class/net/wlan0/ifindex) || return 1
+    case "$profile_idx" in ''|*[!0-9]*|0) return 1 ;; esac
+    profile_identity && grep -Eq '^0x[0-9a-fA-F]*[02468aAcCeE]$' "$sys/flags" || return 1
+    profile_raised=yes
+    /sbin/ip link set dev wlan0 up 9>&- </dev/null >/dev/null 2>&1 || return 1
+    profile_identity && [ "$interrupted" = 0 ] || return 1
+    /usr/bin/timeout -k 2 5 /usr/sbin/iw dev wlan0 scan trigger passive \
+        9>&- </dev/null >/dev/null 2>&1 || return 1
+    profile_poll && profile_identity && [ "$interrupted" = 0 ] || return 1
+    # Stdout from iw has only one consumer. Failure of either process
+    # rejects the result. Only a fixed numeric summary may reach the archive.
+    answer=$(
+        set -o pipefail || exit 1
+        {
+            printf '%s\n' "$bl_target" || exit 1
+            /usr/bin/timeout -k 2 5 /usr/sbin/iw dev wlan0 scan dump 9>&- </dev/null
+        } 2>/dev/null | profile_decode 2>/dev/null
+    ) 2>/dev/null || return 1
+    unset bl_target
+    profile_down || return 1
+    profile_identity && [ "$interrupted" = 0 ] || return 1
+    live=$(/sbin/phone wifi status 9>&- </dev/null 2>/dev/null) || return 1
+    [ "$live" = "$(cat "$dir/wifi-running.log")" ] || return 1
+    # Fail closed even if a different formatter unexpectedly prints text.
+    printf '%s\n' "$answer" | awk -v id="$profile_id" -v v2="$station_v2" '
+        BEGIN { n=split("wifi_profile attempt hits two five rsn group_ccmp group_tkip pair_ccmp psk sae pmf wpa2 wpa3 unclear",k," "); if (v2=="yes") k[++n]="mixed" }
+        {
+            if (NF!=n || $1!=(v2=="yes" ? "wifi_profile=2" : "wifi_profile=1") || $2!="attempt=" id) bad=1
+            for(i=1;i<=NF;i++)
+                if (split($i,a,"=")!=2 || a[1]!=k[i] || a[2] !~ /^[0-9]+$/ ||
+                    (i>2 && a[2]+0>4096)) bad=1
+        }
+        END { exit !(NR==1 && !bad) }' || return 1
+    printf '%s\n' "$answer" >"$dir/wifi-profile.log" || return 1
+    printf '%s\n' "$answer"
+}
+
+profile_probe() {
+    phase=wifi-profile
+    printf 'begin=wifi-profile uptime_s=%s\n' "$(stamp)" >>"$log" || return 1
+    profile_rc=0
+    profile_run || profile_rc=$?
+    unset bl_target
+    printf 'end=wifi-profile rc=%s uptime_s=%s\n' "$profile_rc" "$(stamp)" >>"$log" || return 1
+    [ "$profile_rc" = 0 ]
+}
+
+# For connection modes the trusted client alone reads the tty. Its
+# prompts and stderr stay on that tty. The shell never takes a password.
+wifi_session() {
+    [ "$interrupted" = 0 ] && [ -t 0 ] && [ -t 2 ] || return 1
+    # The WMT end marker is emitted before start-nvdata returns. Preserve
+    # that bounded interval before waiting for input or starting a session.
+    phase=wifi-start
+    wifi_trace || return 1
+    trace_saved=yes
+    [ -s "$dir/wifi-window.log" ] && [ ! -s "$dir/wifi-reset.log" ] &&
+        [ "$(grep -c '^point=reply ' "$dir/wifi-tx.log")" = 2 ] &&
+        [ "$(grep -c '^point=published ' "$dir/wifi-tx.log")" = 2 ] || return 1
+    probe wifi-join-before wifi join || return 1
+    matches wifi-join-before wlan_join= 'wlan_join=1 first=none error=0 open=0 connect=0' ||
+        return 1
+    [ "$interrupted" = 0 ] || return 1
+    if [ "$profile_only" = yes ]; then
+        profile_probe
+        return $?
+    fi
+    phase=wifi-client
+    printf 'begin=wifi-client uptime_s=%s\n' "$(stamp)" >>"$log" || return 1
+    status=0
+    /sbin/phone wifi connect "$join" 9>&- >"$dir/wifi-client.log" || status=$?
+    printf 'end=wifi-client rc=%s uptime_s=%s\n' "$status" "$(stamp)" >>"$log" || return 1
+    cat "$dir/wifi-client.log" || return 1
+    [ "$status" = 0 ] && [ "$interrupted" = 0 ] || return 1
+    matches wifi-client wlan= "wlan=online profile=$join internet=0 up=1 associated=1 dhcp=1 address=1 subnet=1 default=0 error=0 cleanup=0" &&
+        matches wifi-client wlan_attempt= "mode=$join phase=online selected=1 peak=COMPLETED carrier=1 associated=1 dhcp=1 address=1" ||
+        return 1
+    probe wifi-link wifi link || return 1
+    if [ "$station_v2" = yes ]; then
+        group=ccmp
+        if [ "$join" = wpa2-group-tkip ]; then group=tkip; fi
+        matches wifi-client wlan_security= "wlan_security=verified pairwise=ccmp group=$group" &&
+            matches wifi-link wlan_security= "wlan_security=verified pairwise=ccmp group=$group" || return 1
+    fi
+    matches wifi-link wlan= "wlan=online profile=$join internet=0 up=1 associated=1 dhcp=1 address=1 subnet=1 default=0 error=0 cleanup=0"
+}
+
+collect() {
+    name=$1
+    shift
+    phase=$name
+    [ "$interrupted" = 0 ] || return 1
+    msg=$(/sbin/phone-collect "$@" 9>&- </dev/null 2>&1) || return 1
+    src=$(printf '%s\n' "$msg" | awk '$1=="RAM" && $2=="report" { n++; p=$3 } END { if (n==1) print p }')
+    case "$src" in /run/bl8000-report.??????) ;; *) return 1 ;; esac
+    [ -f "$src" ] && [ ! -L "$src" ] && [ "$(stat -c '%u:%g:%a' "$src")" = 0:2200:640 ] || return 1
+    cp "$src" "$dir/$name.txt" || return 1
+    awk -v ver="$kernel" '
+        NR==1 && $0=="BL8000 snapshot v1" {head=1}
+        NR==2 && $0=="kernel=" ver {kernel=1}
+        END {exit !(head && kernel && $0 ~ /^end missing_sections=[0-9]+$/)}' "$dir/$name.txt" ||
+        return 1
+    printf 'snapshot=%s uptime_s=%s\n' "$name" "$(stamp)" >>"$log"
+}
+
+# Stop must remain possible even if the evidence volume just filled.
+stop_owned() {
+    op_rc=0
+    op_result=$(/sbin/phone "$owner" stop 9>&- </dev/null 2>&1) || op_rc=$?
+    printf '%s\n' "$op_result" >"$dir/$owner-stop.log" || return 1
+    printf 'end=%s-stop rc=%s uptime_s=%s\n' "$owner" "$op_rc" "$(stamp)" >>"$log" || return 1
+    [ "$op_rc" = 0 ]
+}
+
+release_own() {
+    case "$owner" in
+        gpu)
+            stop_owned || return 1
+            probe gpu-final gpu status || return 1
+            matches gpu-final state= 'state=off clients=0 cleanup_error=0' || return 1 ;;
+        wifi)
+            stop_owned || return 1
+            probe wifi-final wifi status || return 1
+            matches wifi-final state= 'state=off grant=0 power=0 cleanup=0' || return 1 ;;
+    esac
+    owner=none
+}
+
+finish() {
+    code=$?
+    trap - 0
+    trap '' HUP INT TERM
+    set +e
+    finished=1
+    clean=0
+    unset bl_target
+    if [ -n "${tty_saved:-}" ]; then /bin/stty "$tty_saved" || code=1; fi
+    if [ "${profile_raised:-no}" = yes ]; then
+        profile_down || { echo 'Could not confirm the temporary link went down.' >&2; code=1; }
+    fi
+    # release_own clears owner on successful stop. The cached receipt
+    # still belongs to this invocation, including a failed client join.
+    finishing_owner=$owner
+    release_own || clean=1
+    if [ "$clean" != 0 ]; then
+        echo "STOP. Unconfirmed $owner shutdown. Do not start another check." >&2
+        code=1
+    fi
+    [ "$interrupted" = 0 ] || code=$interrupted
+    case "$mode" in
+        native)
+            probe frame-after display || code=1 ;;
+        gpu|gpu-frame|gpu-prime)
+            probe gpu-after gpu status || code=1
+            probe rails-after power || code=1
+            if [ "$mode" = gpu-frame ] || [ "$mode" = gpu-prime ]; then
+                probe frame-after display || code=1
+            fi ;;
+        wifi|wifi-cal)
+            probe wifi-after wifi status || code=1
+            if [ "${profile_only:-no}" = yes ] && [ "$finishing_owner" = wifi ]; then
+                probe wifi-join wifi join || code=1
+                if [ "$code" = 0 ]; then
+                    matches wifi-join wlan_join= "wlan_join=1 attempt=$profile_id first=none error=0 open=1 down=1 scan=1 scan_ok=1 scan_done=1 scan_err=0 aborted=0 connect=0" || code=1
+                fi
+            elif [ -n "$join" ] && [ "$finishing_owner" = wifi ]; then
+                probe wifi-join wifi join || code=1
+                if [ "$code" = 0 ]; then
+                    awk -v profile="$join" -v v2="${station_v2:-no}" '
+                        /^state=/ { for(i=1;i<=NF;i++) if ($i ~ /^attempt=[1-9][0-9]*$/) {
+                            split($i,x,"="); n++; id=x[2]
+                        }}
+                        /^wlan_join=/ {
+                            if ($2!="attempt=" id) bad=1
+                            j++
+                            if (j==2) for(i=1;i<=NF;i++) {
+                                split($i,x,"="); value[x[1]]=x[2]+0
+                            }
+                        }
+                        /^wlan_attempt=/ { if ($1!="wlan_attempt=" id || $2!="mode=" profile) bad=1; c++ }
+                        END {exit !(n==1 && j==2 && c==2 && !bad &&
+                            value["connect"] && value["submitted"] && value["grant"] &&
+                            value["media"] && value["eapol_rx"] && value["eapol_tx"] &&
+                            (profile!="wpa3" || (value["external"] && value["ext_reply"])) &&
+                            (v2!="yes" || (!value["gtk_mic"] &&
+                              ((profile=="wpa2-group-tkip" && value["gtk_tkip"] && !value["gtk_ccmp"]) ||
+                               (profile!="wpa2-group-tkip" && value["gtk_ccmp"] && !value["gtk_tkip"])))) &&
+                            value["key"] && value["down"]==value["open"] && value["open"]>0)}' \
+                        "$dir/wifi-start.log" "$dir/wifi-join-before.log" "$dir/wifi-client.log" \
+                        "$dir/wifi-link.log" "$dir/wifi-join.log" || code=1
+                fi
+            fi
+            if [ "$mode" = wifi ] && [ "$wifi_emi" = yes ]; then
+                # No start means no new memory or capability receipt.
+                # The cached rows would describe a previous WMT operation.
+                if [ -f "$dir/wifi-start.log" ]; then
+                    probe wifi-memory-after wifi memory || code=1
+                    if [ "$wifi_caps" = yes ]; then
+                        probe wifi-caps wifi caps || code=1
+                        if [ "$code" = 0 ] && ! wifi_caps_ok; then
+                            echo 'STOP. Missing V2 or domain queue evidence for this attempt.' >&2
+                            code=1
+                        fi
+                    fi
+                    [ "$trace_saved" = yes ] || wifi_trace ||
+                        { echo 'Incomplete WMT trace for this attempt.' >&2; code=1; }
+                    if ! wifi_memory_ok; then
+                        echo 'STOP. WLAN memory check not confirmed for this attempt.' >&2
+                        code=1
+                    elif [ "$code" = 0 ] && { [ ! -s "$dir/wifi-window.log" ] ||
+                            [ -s "$dir/wifi-reset.log" ] ||
+                            [ "$(grep -c '^point=reply ' "$dir/wifi-tx.log")" != 2 ] ||
+                            [ "$(grep -c '^point=published ' "$dir/wifi-tx.log")" != 2 ]; }; then
+                        echo 'STOP. Missing two in-band replies or a reset preceded readiness.' >&2
+                        code=1
+                    fi
+                fi
+            fi
+            if ! matches wifi-after state= 'state=off grant=0 power=0 parked=0 cleanup=0'; then
+                echo 'STOP. WMT idle state not confirmed. No further checks.' >&2
+                clean=1
+                code=1
+            elif [ "$code" = 0 ]; then
+                if [ "$mode" = wifi-cal ]; then
+                    wifi_receipt wifi-cal wifi-after same || code=1
+                else
+                    wifi_receipt wifi-start wifi-stop same &&
+                        wifi_receipt wifi-start wifi-final same &&
+                        wifi_receipt wifi-start wifi-after same || code=1
+                fi
+                matches wifi-after state= 'cal_check=ok cal_detail=ok first_error=0 nv_error=0 error=0 driver_error=0' || code=1
+            fi ;;
+        nvdata|dma|ccif|md-power|cell)
+            probe md-after modem status || code=1
+            if [ "$kernel" = 4.19.191-bl8000-0.13.4 ] ||
+               [ "$kernel" = 4.19.191-bl8000-0.13.5 ] ||
+               [ "$kernel" = 4.19.191-bl8000-0.13.6 ] ||
+               [ "$wifi_emi" = yes ]; then
+                probe md-power-after modem power-status || code=1
+            fi
+            if [ "$mode" = ccif ] && [ -f "$dir/ccif-run.log" ]; then
+                if ! matches md-after lk= 'ready=0 prepared=0 fs=0 grant=0 power=0 power_error=0 cleanup=0 ccif_probe=0 ccif_only=0'; then
+                    echo 'STOP. MD1 release not confirmed. Keep the status line.' >&2
+                    clean=1
+                    code=1
+                elif [ "$code" = 0 ] && ! pg_cycle; then
+                    echo 'STOP. Missing confirmation of the MD1 power cycle.' >&2
+                    clean=1
+                    code=1
+                elif [ "$code" = 0 ] && { ! matches md-after lk= 'stage=stopped failed_at=none error=0' ||
+                       ! handshake_complete md-after; }; then
+                    echo 'STOP. MD1 status changed after the probe. Keep both readings.' >&2
+                    code=1
+                fi
+            elif [ "$mode" = md-power ] && ! matches md-after lk= 'grant=0 power=0 cleanup=0'; then
+                echo 'STOP. MD1 is not idle. This snapshot did not change its state.' >&2
+                clean=1
+                code=1
+            elif [ "$mode" = md-power ] && ! matches md-power-after md_power= 'md_power=unprobed'; then
+                if ! matches md-power-after md_power= 'md_power=bound active=0 cleanup=0 held=0 uncertain=0 now_error=0 flight_owned=0 top_owned=0 rails_dirty=0 handoff_checked=0' ||
+                   ! pg_idle md-power-after; then
+                    echo 'STOP. PG_MD is not consistent with the handoff. Keep the archive.' >&2
+                    code=1
+                fi
+            fi ;;
+    esac
+    case "$mode" in
+        native|gpu-prime)
+            if ! grep -Eq '^native +profile=native .* cleanup=0 .* owner=console .* irq=0 .* buffers=0 ' "$dir/frame-after.log" ||
+               ! grep -Eq '^display +stage=active result=0 link=0 .* kms_front=0 kms_copies=0 kms_error=0 preview=0 ' "$dir/frame-after.log"; then
+                echo 'STOP. Console or native display release not confirmed.' >&2
+                clean=1
+                code=1
+            fi ;;
+    esac
+    if [ "$mode" != snapshot ] && [ "$mode" != md-power ] && [ "$mode" != cell ]; then
+        probe heat-after heat || code=1
+    fi
+    # The baseline precedes the attempt. Record the boot-wide counters
+    # after it as well, without exporting kernel messages or re-reading UFS.
+    case "$mode" in
+        wifi|wifi-cal|nvdata|ccif)
+            dmesg 2>/dev/null | awk '
+                /BL8000 LU2: ready after reset attention/ { tur++ }
+                /BL8000 LU2: LK GPT layout verified without MBR/ { mbr++ }
+                /BL8000 LU2: both GPT copies and slot A verified without DiskGUID/ { guid++ }
+                /BL8000 LU2: displaced backup GPT array verified/ { sgpt++ }
+                /BL8000 LU2: EEA misc layout verified/ { misc++ }
+                END { if (NR) printf "ufs_after=1 lu2_ready_after_reset=%u lu2_lk_gpt=%u lu2_no_disk_guid=%u lu2_sgpt=%u lu2_misc=%u\n", tur,mbr,guid,sgpt,misc }' >>"$log" || code=1 ;;
+    esac
+    if [ "$mode" = nvdata ] && [ -f "$dir/md-nv.log" ] &&
+        grep -Eq '^nv_indexed=.* nv_step=gpt_select nv_detail=entry_range ' "$dir/md-nv.log"; then
+        dmesg 2>/dev/null | awk '
+            /BL8000 LU2 GPT range:/ {
+                sub(/^.*BL8000 LU2 GPT range: /, "")
+                if (length($0) < 222 && /^index=[0-9]+ nvdata=[01] start=[0-9]+ end=[0-9]+ first=[0-9]+ last=[0-9]+ disk_last=[0-9]+ extended=[01]$/)
+                    last=$0
+            }
+            END { if (length(last)) print last }' >"$dir/gpt-range.log" || code=1
+    fi
+    printf 'last=%s result=%s cleanup_failed=%s signal=%s uptime_s=%s\n' \
+        "$phase" "$code" "$clean" "$interrupted" "$(stamp)" >>"$log"
+    if [ "$code" != 0 ]; then echo "STOP. Check $phase and the logs before continuing." >&2; fi
+    (cd "$dir" || exit 1
+        set -- ./*.log
+        if [ -f baseline.txt ]; then set -- "$@" baseline.txt; fi
+        if [ -f meter.txt ]; then set -- "$@" meter.txt; fi
+        sha256sum "$@" >SHA256SUMS
+    ) || code=1
+    publish || { echo "Archive unavailable. Keep $dir in RAM." >&2; code=1; }
+    exit "$code"
+}
+trap finish 0
+trap 'interrupted=129' HUP
+trap 'interrupted=130' INT
+trap 'interrupted=143' TERM
+
+# Snapshot uses the trusted built-in passive collector, including
+# regulators, UFS controller state and boot counters. No raw dmesg.
+collect baseline || fail 'Cannot save the embedded collector output.'
+case "$mode" in
+    snapshot|md-power) exit 0 ;;
+    cell)
+        # No call list, APN, operator, message, phone number or USSD body.
+        # Inspect a single cached radio snapshot and only numeric counters
+        # from the last ordinary FS daemon. Never copy its input tree.
+        probe md-before modem status || fail 'Missing modem state.'
+        probe cell-service radio report || fail 'Radio service unavailable or busy.'
+        fs=/run/bl8000/md-fs.status
+        if [ ! -e "$fs" ] && [ ! -L "$fs" ]; then
+            echo 'fs_snapshot=none' >"$dir/cell-fs.log"
+        else
+            [ -f "$fs" ] && [ ! -L "$fs" ] && [ "$(stat -c '%u:%a:%h' "$fs")" = 0:600:1 ] &&
+                [ "$(stat -c %s "$fs")" -lt 768 ] || fail 'Invalid FS snapshot owner or size.'
+            awk '
+                BEGIN {
+                    n=split("fs_error requests replies missing denied unsupported nv_indexed nv_fetched nv_write_ops protect_ops protect_write_ops first_failed_op first_failed_result",keys," ")
+                    for (i=1; i<=n; i++) needed[keys[i]]=1
+                }
+                {
+                    for (i=1; i<=NF; i++) {
+                        if (split($i,a,"=")!=2 || !(a[1] in needed)) continue
+                        if (a[1] in found || a[2] !~ /^-?[0-9]+$/ || length(a[2])>20) bad=1
+                        found[a[1]]=a[2]
+                    }
+                }
+                END {
+                    for (i=1; i<=n; i++) if (!(keys[i] in found)) bad=1
+                    if (NR!=1 || bad) exit 1
+                    printf "fs_snapshot=last"
+                    for (i=1; i<=n; i++) printf " %s=%s",keys[i],found[keys[i]]
+                    print ""
+                }' "$fs" >"$dir/cell-fs.log" || fail 'Incomplete FS snapshot.'
+        fi
+        exit 0 ;;
+esac
+phase=preflight
+grep -qx 'end missing_sections=0' "$dir/baseline.txt" || fail 'Incomplete baseline. Keep the report.'
+grep -Eq '^log_rows=[1-9][0-9]* .* severe=0$' "$dir/baseline.txt" ||
+    fail 'Inspect the baseline before an active operation.'
+probe gpu-before gpu status
+matches gpu-before state= 'state=off clients=0 cleanup_error=0' || fail 'GPU is busy or not clean.'
+probe wifi-before wifi status
+matches wifi-before state= 'state=off grant=0 power=0 parked=0 cleanup=0' || fail 'Wi-Fi is busy or not clean.'
+# Read with WMT off, before taking the live power and temperature samples.
+if [ "$profile_only" = yes ] &&
+    matches wifi-before state= 'cal_mode=check cal_check=ok cal_detail=ok error=0 first_error=0 nv_error=0 driver_error=0' &&
+    wifi_shape wifi-before; then
+    profile_name || fail 'SSID entry cancelled or unsupported. No radio started.'
+fi
+probe md-before modem status
+if [ "$mode" = ccif ]; then
+    probe md-power-before modem power-status
+    matches md-power-before md_power= 'md_power=bound active=0 held=0 uncertain=0 cleanup=0 first_error=0 undo_error=0 flight_owned=0 top_owned=0 rails_dirty=0 handoff_checked=0 now_error=0' ||
+        fail 'No clean MD1 power baseline. Check the nvdata report before this probe.'
+    pg_idle md-power-before ||
+        fail 'MD1 handoff disagrees with PG_MD. No start.'
+fi
+matches md-before lk= 'ready=0 prepared=0 grant=0 fs=0 power=0 cleanup=0' || fail 'MD1 is busy or not clean.'
+probe power-before charger
+matches power-before state= 'thermal_regulation=0 timer_flag=0 vbus_overvoltage=0' &&
+    matches power-before device= 'device=sc8541 enabled=0' &&
+    ! grep -q '^state=fault ' "$dir/power-before.log" || fail 'Power protection state is not clear.'
+probe charge-before charge
+matches charge-before lab= 'lab=0 owner=none active=0 blocked=0 busy=0 off_unknown=0 wdt_inhibit=0 sourcing=0 cleanup=0 error=0' ||
+    fail 'Charging session active or protection unavailable.'
+probe gpu-limits gpu limits
+matches gpu-limits thermal_valid= 'thermal_valid=1 inhibit=0 error=0' || fail 'Thermal state unavailable.'
+case "$mode" in
+    native|gpu-prime)
+        probe frame-before display
+        grep -Eq '^bl_power +0$' "$dir/frame-before.log" &&
+            grep -Eq '^actual +[1-9][0-9]*$' "$dir/frame-before.log" &&
+            grep -Eq '^display +stage=active result=0 link=0 .* kms_front=0 kms_copies=0 kms_error=0 preview=0 .* first=1 ' "$dir/frame-before.log" &&
+            grep -Eq '^native +profile=native .* error=0 cleanup=0 .* owner=console .* irq=0 .* failures=0 .* cancelled=0 .* buffers=0 ' "$dir/frame-before.log" ||
+            fail 'Native display unavailable, blank, busy, or previous error. Save frame-before.log.'
+        if [ "$mode" = gpu-prime ]; then
+            grep -Eq '^native +profile=native stage=console .* qualified=1 .* restores=[1-9][0-9]* .* delivered=([4-9]|[1-9][0-9]+) ' "$dir/frame-before.log" ||
+                fail 'Complete the direct KMS test first. GPU remains off.'
+        fi ;;
+esac
+case "$mode" in
+    native)
+        echo 'Watch the main panel. Stop on any flicker or heat. No GPU or radio will start.'
+        probe kms-path kms path && matches kms-path kms_probe= 'kms_probe=ok test=path stage=route-ok qualified=0 owner=console result=0' ||
+            fail 'The inherited display route was not confirmed.'
+        probe kms-irq kms irq && matches kms-irq kms_probe= 'kms_probe=ok test=irq stage=irq-ok qualified=0 owner=console result=0' ||
+            fail 'No confirmed DSI interrupt stream.'
+        probe kms-probe kms probe && matches kms-probe kms_probe= 'kms_probe=ok test=probe stage=qualified qualified=1 owner=console result=0' ||
+            fail 'GCE and DSI did not qualify together.'
+        probe kms-bars kms bars && matches kms-bars native_test= 'native_test=ok kind=bars stage=console result=0 done=0 expected=0 copies=0 release=0 cleanup=0' ||
+            fail 'The single-buffer test failed.'
+        probe kms-flip kms flip && matches kms-flip native_test= 'native_test=ok kind=flip stage=console result=0 done=4 expected=4 copies=0 release=0 cleanup=0' ||
+            fail 'No complete sequence of four direct flips.' ;;
+    gpu|gpu-frame|gpu-prime)
+        if [ "$mode" = gpu-frame ]; then
+            probe frame-before display
+            grep -Eq '^bl_power +0$' "$dir/frame-before.log" &&
+                grep -Eq '^actual +[1-9][0-9]*$' "$dir/frame-before.log" ||
+                fail 'Screen is off. No GPU started. Use phone screen on before this test.'
+            grep -Eq '^display +stage=active result=0 link=0 .* kms_front=0 .* kms_error=0 preview=0 ' "$dir/frame-before.log" &&
+                grep -Eq '^planes +stage=(linux|single) err=0 status=live .* slots=[14] .* motion=1 route=9 rdma=1 dim=1080,2460 ' "$dir/frame-before.log" ||
+                fail 'No confirmed console handoff, or another display owner. Keep frame-before.log.'
+            echo 'Watch the main screen for G68 and color bars. Do not change display modes.'
+        fi
+        probe gpu-start gpu start
+        matches gpu-start state= 'state=armed mode=min clients=0 error=0 cleanup_error=0 power_step=ready' ||
+            fail 'GPU did not arm. Skipping JM.'
+        probe gpu-info gpu info
+        matches gpu-info jm= 'jm=ok abi=11.38 submit=disabled rendering=untested' ||
+            fail 'GPU identity check failed.'
+        if [ "$mode" = gpu-frame ]; then
+            probe gpu-frame gpu frame
+            matches gpu-frame gpu_frame= 'gpu_frame=ok stage=verified renderer=jm-fragment result=0 event=1 pending=0 pixels=1 guards=1 shown=1 released=1 cleanup=0' ||
+                fail 'No complete GPU frame and preview result. Keep gpu-frame.log.'
+        fi
+        if [ "$mode" = gpu-prime ]; then
+            echo 'Watch the main panel. Testing G68 into a shared DRM buffer.'
+            probe gpu-prime kms mali &&
+                matches gpu-prime gpu_prime= 'gpu_prime=ok stage=verified result=0 renderer=jm-fragment imported=1 planned=93 submitted=93 completed=93 event=1 pending=0 fence=1 guards=1 detached=1 pixels=1 cleanup=0' &&
+                matches gpu-prime native_test= 'native_test=ok kind=mali stage=console result=0 done=1 expected=1 copies=0 release=0 cleanup=0' ||
+                fail 'No complete G68 + DMA-BUF + display receipt.'
+        fi
+        probe gpu-running gpu status
+        matches gpu-running state= 'state=armed clients=0 mode=min error=0 cleanup_error=0' ||
+            fail 'GPU did not return to idle after JM.' ;;
+    wifi-cal)
+        probe wifi-cal wifi check-nvdata
+        matches wifi-cal state= 'state=off bound=1 driver=1 grant=0 power=0 parked=0 cleanup=0 driver_error=0 error=0 first_error=0 nv_error=0 cal_mode=check cal_check=ok cal_detail=ok' &&
+            wifi_receipt wifi-before wifi-cal check ||
+            fail 'No confirmed calibration check with WMT off.' ;;
+    wifi)
+        phase=wifi-preflight
+        matches wifi-before state= 'cal_mode=check cal_check=ok cal_detail=ok error=0 first_error=0 nv_error=0 driver_error=0' &&
+            wifi_shape wifi-before ||
+            fail 'No radio started. A new start requires a fresh, successful wifi-cal in this boot.'
+        if [ "$wifi_emi" = yes ]; then
+            probe wifi-memory-before wifi memory
+            matches wifi-memory-before wlan_emi= 'error=0 fault=0' &&
+                grep -Eq '^wlan_emi=(idle|ready) ' "$dir/wifi-memory-before.log" ||
+                fail 'Previous WLAN memory fault. Keep the report and stop.'
+            if [ "$wifi_pool" = yes ]; then
+                grep -Eq '^wlan_emi=(idle .* pool=none chunks=0|ready .* pool=(platform|driver) chunks=5)$' \
+                    "$dir/wifi-memory-before.log" || fail 'Unexpected AXI pool before start.'
+            fi
+        fi
+        if [ "$profile_only" = yes ]; then
+            phase=wifi-preflight
+            [ -n "${bl_target:-}" ] && [ "$interrupted" = 0 ] &&
+                [ "$(/sbin/phone wifi status 9>&- </dev/null)" = "$(cat "$dir/wifi-before.log")" ] ||
+                fail 'WMT state changed before the scan. No radio started.'
+        fi
+        probe wifi-start wifi start-nvdata || fail 'Wi-Fi start failed. Saving the attempt and memory status.'
+        matches wifi-start state= 'state=on bound=1 driver=1 registered=1 grant=1 power=1 driver_error=0 error=0 cleanup=0 first_error=0 nv_error=0 cal_mode=start cal_check=ok cal_detail=ok' &&
+            wifi_receipt wifi-before wifi-start start ||
+            fail 'No confirmed WMT session.'
+        probe wifi-running wifi status
+        matches wifi-running state= 'state=on bound=1 driver=1 registered=1 grant=1 power=1 driver_error=0 error=0 cleanup=0 first_error=0 nv_error=0 cal_mode=start cal_check=ok cal_detail=ok' &&
+            wifi_receipt wifi-start wifi-running same ||
+            fail 'Wi-Fi changed during the check.'
+        if [ "$profile_only" = yes ]; then
+            wifi_session || fail 'Profile check incomplete. Stopping Wi-Fi and saving the report.'
+        elif [ -n "$join" ]; then
+            wifi_session || fail 'Join not confirmed. Stopping this Wi-Fi session and saving the receipt.'
+        fi ;;
+    ccif)
+        # The foreground owner checks the index once, serves CCCI FS
+        # and stops before reporting. The kernel also bounds the probe.
+        matches md-before lk= 'lk=verified lk_error=0 lk_dpmaif=guarded ccif_probe=0 ccif_only=0 power_error=0 hif_wake_error=0' ||
+            fail 'No idle, verified CCIF probe endpoint.'
+        echo 'One MD1 handshake. No IP, AT session or persistent modem service.'
+        probe ccif-run modem check-ccif
+        matches ccif-run ccif_test= 'ccif_test=ok step=ready hs2=1 result=0 stop=0 released=1' &&
+            handshake_complete ccif-run &&
+            matches ccif-run lk= 'stage=stopped ready=0 prepared=0 fs=0 grant=0 power=0 power_error=0 failed_at=none error=0 cleanup=0 ccif_probe=0 ccif_only=0' ||
+            fail 'CCIF handshake or release not confirmed.' ;;
+    dma|nvdata)
+        matches md-before lk= 'lk=verified lk_error=0' || fail 'MD1 handoff was not verified.'
+        if [ "$mode" = dma ]; then
+            if ! probe md-dma modem check-dma; then
+                if matches md-dma lk= 'lk=verified lk_error=0 lk_dpmaif=guarded dma_check=emi-swlock-shape dma_error=-95 grant=0 power=0 cleanup=0'; then
+                    fail 'IP DMA denied. Readable rights match but locks are unconfirmed. Keep this log.'
+                fi
+                fail 'DMA check failed. Do not proceed to CCIF.'
+            fi
+            matches md-dma lk= 'lk_dpmaif=guarded dma_check=ok dma_error=0 grant=0 power=0' ||
+                fail 'DMA protection not confirmed.'
+        else
+            probe md-nv modem check-nvdata
+            matches md-nv nv_indexed= 'nv_fetched=0 scan=0 stop=0' &&
+                grep -Eq '^nv_indexed=[1-9][0-9]* ' "$dir/md-nv.log" ||
+                fail 'Index not confirmed.'
+            matches md-nv lk= 'grant=0 power=0 prepared=0 cleanup=0' ||
+                fail 'MD1 cleanup not confirmed.'
+        fi ;;
+    meter)
+        matches charge-before lab= 'online=1 attach=1 detected=1 sourcing=0' || fail 'No stable input.'
+        collect meter --meter || fail 'Cannot save meter snapshot.'
+        awk '/^--- / { a=($0=="--- phone usb-meter ---"); next }
+             a && /^stage=/ { print }
+             a && /^result=/ { print }' "$dir/meter.txt" >"$dir/meter.log"
+        matches meter stage= 'stage=ok error=0 blocked=0 online=1' &&
+            grep -qx 'result=ok' "$dir/meter.log" || fail 'No valid reading. Do not repeat.' ;;
+esac
+exit 0

@@ -18,9 +18,10 @@ fi
 [ "$(id -u)" = 0 ] || stop 'Use the trusted local ACM console.'
 [ "$(uname -m)" = aarch64 ] || stop 'Expected ARM64.'
 case "$(uname -r)" in
-    4.19.191-bl8000-0.12|4.19.191-bl8000-0.12-iram) ;;
-    *) stop 'Use the matching BL8000 0.12 build.' ;;
+    4.19.191-bl8000-0.16|4.19.191-bl8000-0.16-iram) ;;
+    *) stop 'Use the matching BL8000 0.16 build.' ;;
 esac
+[ "$(phone release)" = 0.16 ] || stop 'Different Alpine phone client.'
 [ -d "$dir" ] && [ ! -L "$dir" ] || stop 'No private runtime directory.'
 cd "$dir"
 [ "$(stat -c '%u:%a' .)" = "0:700" ] || stop 'The runtime must be owned privately by root.'
@@ -37,38 +38,48 @@ case "$(cat "$state")" in
     "stage=active result=0 link=0 "*"kms_front=0 "*"preview=0 "*"first=1 "*) ;;
     *) stop 'Framebuffer is not ready or busy.' ;;
 esac
+. ./receipt.sh
+kms_read_profile || stop 'Use phone kms path, irq and probe on the native image. Save phone display on failure.'
 echo 'Quick KMS check before the Wayland session.'
 phone kms flip || stop 'KMS flip did not complete. Save phone display.'
-copies() {
-    # All fields are fixed sysfs tokens, never execute their contents.
-    for field in $(cat "$state"); do
-        case "$field" in kms_copies=*) echo "$field"; return 0 ;; esac
-    done
-    return 1
-}
-before=$(copies) || stop 'No frame counter.'
+kms_before=$(kms_record) || stop 'Unexpected scanout state after the KMS check.'
 if [ "$mode" = touch ]; then
     . ./touch-seat.sh
-    trap 'touch_release' EXIT
-    trap 'exit 130' INT TERM HUP
-    touch_prepare || stop 'Main touch input unavailable or udev already present.'
+    . ./touch-proof.sh
+    touch_started=no
+    touch_step=preflight
+    touch_kms=unconfirmed
+    trap 'touch_finish "$?"' EXIT
+    trap 'touch_step=interrupted; exit 130' INT TERM HUP
+    touch_before=$(touch_sample) || stop 'Main input not idle, healthy and lit. Lift all fingers.'
+    touch_prepare >/dev/null || stop 'Main touch input unavailable or udev already present.'
+    [ ! -L client.log ] && [ ! -L session.log ] || stop 'Unsafe log target.'
+    : >client.log
+    touch_step=session
+    touch_started=yes
+    echo 'Wait for the grid, draw a line and lift your finger.'
 fi
-echo "Starting Weston in RAM. $before"
+echo "Starting Weston in RAM. $profile $kms_before"
 rc=0
-env -i PATH="$PATH" HOME=/root TERM=vt100 /usr/bin/timeout -k 8 30 /bin/sh ./show.sh "$mode" \
+env -i PATH="$PATH" HOME=/root TERM=vt100 /usr/bin/timeout -k 8 30 /bin/sh ./show.sh "$mode" "$profile" \
     </dev/null >session.log 2>&1 || rc=$?
 if [ "$mode" = touch ]; then
-    touch_release || stop 'Could not remove our temporary metadata.'
-    trap - EXIT INT TERM HUP
+    touch_step=kms
+else
+    tail -n 12 session.log
 fi
-tail -n 12 session.log
 echo "Weston exit status $rc"
-after=$(copies) || stop 'No frame counter after the session.'
+printf '%s\n' "$(cat "$kms_state")"
 printf '%s\n' "$(cat "$state")"
-[ "$rc" = 0 ] && [ "$after" != "$before" ] || stop 'Check session.log, weston.log, seat.log and client.log.'
+kms_returned || stop 'Display presentation or release not confirmed.'
 case "$(cat "$state")" in
     "stage=active result=0 link=0 "*"kms_front=0 "*"kms_error=0 preview=0 "*) ;;
     *) stop 'DRM did not return to the expected state.' ;;
 esac
 [ ! -e /run/seatd.sock ] || stop 'Seat socket still present. Do not start a second session.'
-echo 'Frame counter increased and KMS was released. Confirm that tty1 is visible.'
+if [ "$mode" = touch ]; then
+    touch_kms=returned
+    touch_step=complete
+fi
+[ "$rc" = 0 ] || stop 'Session incomplete. Check the receipt before another attempt.'
+echo "Weston $profile returned the display. Confirm that tty1 is visible."

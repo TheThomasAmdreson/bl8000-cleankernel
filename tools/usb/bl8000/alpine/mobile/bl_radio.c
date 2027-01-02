@@ -16,12 +16,13 @@
 
 /* Two-SIM basic muxd table +0x12050. libmtk-ril +0x159268 is indexed
  * by c_id. +0x20e9b8..0x20ea28 swaps the first 11 entries as a group.
+ * EEA table +0x151a70, switchMuxPath +0x1f73b0.
  */
 int bl_radio_slot_dlci(unsigned int slot, unsigned int major, int c_id)
 {
 	static const unsigned char pairs[11][2] = {
 		[0] = { 2, 7 }, [1] = { 3, 8 }, [2] = { 4, 9 },
-		[3] = { 5, 10 }, [4] = { 1, 6 },
+		[3] = { 5, 10 }, [4] = { 1, 6 }, [5] = { 26, 27 },
 		[6] = { 61, 57 }, [7] = { 60, 56 }, [8] = { 59, 55 },
 		[9] = { 58, 54 }, [10] = { 43, 42 },
 	};
@@ -53,6 +54,7 @@ int bl_radio_efun_mask(unsigned int major, unsigned int enabled,
 
 /* +0x333610..0x33372c, table +0x15d253. The preference for a regular
  * (non-GCF, non-test) SIM is conditional, independent of the mode.
+ * EEA +0x32c048..+0x32c18c and branch table +0x15d2cb.
  */
 int bl_radio_erat(unsigned int android_mode, bool ordinary_sim,
 		  struct bl_radio_rat *out)
@@ -315,21 +317,59 @@ static int capabilities(struct span s, struct bl_radio_reply *out)
 	return 0;
 }
 
+/* EEA MD1 +195f490/+194d37c and RIL +422a0c..+422a40. The
+ * extension is a hexadecimal capability bitmap, not a second status.
+ * Never parse or retain URIs from the separate EIMSREGURI message.
+ */
+static int ims_registration(const struct fields *f, struct bl_radio_reply *r)
+{
+	unsigned int i = r->solicited ? 1 : 0, n;
+	struct span value;
+	uint32_t mask = 0;
+
+	if ((i && (r->kind == BL_RADIO_CIREGU || !number(f, 0, 2, &r->mode))) ||
+	    !number(f, i, 1, &r->status) || f->count > i + 2)
+		return -EPROTO;
+	if (f->count == i + 1 || !f->v[i + 1].n)
+		return 0;
+	value = f->v[i + 1];
+	if (value.n > 8)
+		return -EPROTO;
+	for (n = 0; n < value.n; n++) {
+		unsigned char c = value.p[n];
+		int v;
+
+		if (c >= '0' && c <= '9')
+			v = c - '0';
+		else if (c >= 'A' && c <= 'F')
+			v = c - 'A' + 10;
+		else if (c >= 'a' && c <= 'f')
+			v = c - 'a' + 10;
+		else
+			return -EPROTO;
+		mask = (mask << 4) | (unsigned int)v;
+	}
+	r->ims_caps_valid = r->status == 1;
+	r->ims_caps = r->ims_caps_valid ? mask : 0;
+	return 0;
+}
+
 static int registration(const struct fields *f, struct bl_radio_reply *reply)
 {
 	unsigned int i = reply->solicited ? 1U : 0U;
+	/* EEA uses a vendor RAT value (including 0x8000) after the
+	 * two location fields. Only standard *REG use 27.007 AcT here. */
+	bool vendor = reply->kind == BL_RADIO_EREG || reply->kind == BL_RADIO_EGREG;
 
 	if (i && !number(f, 0, 9, &reply->mode))
 		return -EPROTO;
 	if (!number(f, i, 104, &reply->status))
 		return -EPROTO;
-	if (reply->kind == BL_RADIO_CIREG)
-		return 0;
 	if (f->count > i + 1 && f->count < i + 3)
 		return -EPROTO;
 	/* The two fields after stat are location data. Never export them. */
 	if (f->count > i + 3 && f->v[i + 3].n &&
-	    !number(f, i + 3, 255, &reply->act))
+	    !number(f, i + 3, vendor ? 65535 : 255, &reply->act))
 		return -EPROTO;
 	return 0;
 }
@@ -376,6 +416,8 @@ static const struct tag results[] = {
 static const struct tag tags[] = {
 	{ "+CME ERROR:", BL_RADIO_CME }, { "+CMS ERROR:", BL_RADIO_CMS },
 	{ "+EMDVER:", BL_RADIO_FEATURE },
+	{ "+EAPPROVE:", BL_RADIO_APPROVE }, { "+CPMS:", BL_RADIO_CPMS },
+	{ "+ES3G:", BL_RADIO_ES3G },
 	{ "+CPIN:", BL_RADIO_CPIN }, { "+ESIMS:", BL_RADIO_ESIMS },
 	{ "+ESIMMAP:", BL_RADIO_ESIMMAP }, { "+EIND:", BL_RADIO_EIND },
 	{ "+EFUN:", BL_RADIO_EFUN }, { "+CFUN:", BL_RADIO_CFUN },
@@ -384,11 +426,16 @@ static const struct tag tags[] = {
 	{ "+EREG:", BL_RADIO_EREG }, { "+EGREG:", BL_RADIO_EGREG },
 	{ "+CREG:", BL_RADIO_CREG }, { "+CGREG:", BL_RADIO_CGREG },
 	{ "+CEREG:", BL_RADIO_CEREG }, { "+C5GREG:", BL_RADIO_C5GREG },
-	{ "+CIREG:", BL_RADIO_CIREG },
+	{ "+CIREG:", BL_RADIO_CIREG }, { "+CIREGU:", BL_RADIO_CIREGU },
+	{ "+CIREP:", BL_RADIO_CIREP }, { "+CIREPI:", BL_RADIO_CIREPI },
+	{ "+EMULTIIMS:", BL_RADIO_MULTIIMS }, { "+EIMS:", BL_RADIO_IMS_TRANSITION },
+	{ "+EIMSPDN:", BL_RADIO_IMS_PDN },
+	{ "+EIMCFLAG:", BL_RADIO_IMS_READY }, { "+ESPEECH:", BL_RADIO_SPEECH },
 	{ "+COPS:", BL_RADIO_COPS }, { "+EOPS:", BL_RADIO_EOPS },
+	{ "+ENRCABAND:", BL_RADIO_ENRCABAND },
 	{ "+CSQ:", BL_RADIO_CSQ }, { "+ECSQ:", BL_RADIO_ECSQ },
 	{ "+CLCC:", BL_RADIO_CLCC }, { "+CLCCS:", BL_RADIO_CLCCS },
-	{ "+ECPI:", BL_RADIO_ECPI }, { "+CRING:", BL_RADIO_RING },
+	{ "+EAIC:", BL_RADIO_EAIC }, { "+ECPI:", BL_RADIO_ECPI }, { "+CRING:", BL_RADIO_RING },
 	{ "+CCWA:", BL_RADIO_CALL_HINT }, { "+CLIP:", BL_RADIO_CALL_HINT },
 	{ "+COLP:", BL_RADIO_CALL_HINT },
 	{ "+CMT:", BL_RADIO_CMT }, { "+CDS:", BL_RADIO_CDS },
@@ -409,20 +456,19 @@ static int handle_fields(const struct fields *f, struct bl_radio_reply *r)
 		return f->count == 1 && number(f, 0, 65535, &r->error) ?
 			0 : -EPROTO;
 	case BL_RADIO_FEATURE:
-		/* Only these two feature names are needed. No generic
-		 * property store, model strings or identifying attributes.
-		 */
-		if (f->count != 2)
-			return -EPROTO;
+		/* Ignore unconsumed version strings, even when their value
+		 * includes additional commas. Validate every consumed record. */
 		if (same(f->v[0], "5G_SUPPORTED"))
 			r->feature = BL_FEATURE_5G_SUPPORTED;
 		else if (same(f->v[0], "REG_REPORT_MODE"))
 			r->feature = BL_FEATURE_REG_REPORT_MODE;
 		else if (same(f->v[0], "MD trigger edallow"))
 			r->feature = BL_FEATURE_MD_EDALLOW;
+		else if (same(f->v[0], "POWER_ON_WITHOUT_ESIMS"))
+			r->feature = BL_FEATURE_POWER_WITHOUT_ESIMS;
 		else
 			return -ENOMSG;
-		return number(f, 1, 65535, &r->version) ? 0 : -EPROTO;
+		return f->count == 2 && number(f, 1, 65535, &r->version) ? 0 : -EPROTO;
 	case BL_RADIO_CPIN:
 		if (f->count != 1 || !f->v[0].n)
 			return -EPROTO;
@@ -437,6 +483,16 @@ static int handle_fields(const struct fields *f, struct bl_radio_reply *r)
 			r->sim = BL_SIM_ABSENT;
 		else
 			r->sim = BL_SIM_UNAVAILABLE;
+		return 0;
+	case BL_RADIO_ES3G:
+		/* EEA +314418 reads the first integer. Masks 4 and 8 map
+		 * to protocols 3 and 4 and cannot describe this DSDS build.
+		 * The optional numeric capability is not the slot. */
+		if (!r->solicited || !number(f, 0, 2, &r->mode) || !r->mode)
+			return -EPROTO;
+		for (i = 1; i < f->count; i++)
+			if (!integer(f->v[i], -1, INT_MAX, &ignored))
+				return -EPROTO;
 		return 0;
 	case BL_RADIO_ESIMS:
 		if (f->count > 3 || !number(f, 0, 255, &r->event))
@@ -474,8 +530,75 @@ static int handle_fields(const struct fields *f, struct bl_radio_reply *r)
 	case BL_RADIO_CGREG:
 	case BL_RADIO_CEREG:
 	case BL_RADIO_C5GREG:
-	case BL_RADIO_CIREG:
 		return registration(f, r);
+	case BL_RADIO_CIREG:
+	case BL_RADIO_CIREGU:
+		return ims_registration(f, r);
+	case BL_RADIO_CIREP:
+		return r->solicited && f->count == 2 && number(f, 0, 1, &r->mode) &&
+			number(f, 1, 1, &r->status) ? 0 : -EPROTO;
+	case BL_RADIO_CIREPI:
+		/* A two-field handover report is not a VOPS update. */
+		if (r->solicited)
+			return -EPROTO;
+		if (f->count == 2) {
+			r->kind = BL_RADIO_SRVCC;
+			return number(f, 0, 255, &r->event) && number(f, 1, 255, &r->detail) ?
+				0 : -EPROTO;
+		}
+		return f->count == 1 && number(f, 0, 1, &r->status) ? 0 : -EPROTO;
+	case BL_RADIO_IMS_PDN:
+		/* EEA MD1 +18a8e24, +1943e98, +1943ef8. Preserve no
+		 * APN, reject cause, network identifier or optional CID. */
+		if (r->solicited)
+			return -EPROTO;
+		if (f->count == 1 && same(f->v[0], "init")) {
+			r->event = 2;
+			return 0;
+		}
+		if (f->count == 3 && same(f->v[0], "reject") && same(f->v[2], "ims")) {
+			r->event = 3;
+			return number(f, 1, INT_MAX, &r->pdn) ? 0 : -EPROTO;
+		}
+		if ((f->count != 4 && f->count != 5) || !same(f->v[0], "notify") ||
+		    !same(f->v[3], "ims") || !number(f, 1, INT_MAX, &r->pdn) ||
+		    !number(f, 2, 1, &r->event))
+			return -EPROTO;
+		if (f->count == 5 && (!r->event || !number(f, 4, INT_MAX, &r->detail)))
+			return -EPROTO;
+		return 0;
+	case BL_RADIO_APPROVE:
+		/* EEA +3cbf68..+3cc02c. Require a definite, positive FDN
+		 * decision before any string is offered to the network. */
+		return r->solicited && f->count == 2 && number(f, 0, 1, &r->status) &&
+			number(f, 1, INT_MAX, &r->detail) ? 0 : -EPROTO;
+	case BL_RADIO_CPMS:
+		/* Read only the SM occupancy. No selection or message read. */
+		if (!r->solicited || f->count < 3 || f->count > 9 || f->count % 3 ||
+		    !same(f->v[0], "SM"))
+			return -EPROTO;
+		for (i = 0; i < f->count; i += 3) {
+			int used, limit;
+
+			if (!f->v[i].n || !number(f, i + 1, 65535, &used) ||
+			    !number(f, i + 2, 65535, &limit) || used > limit)
+				return -EPROTO;
+			if (!i) {
+				r->event = used;
+				r->detail = limit;
+			}
+		}
+		return 0;
+	case BL_RADIO_MULTIIMS:
+		return r->solicited && f->count == 1 && number(f, 0, 2, &r->status) ? 0 : -EPROTO;
+	case BL_RADIO_IMS_TRANSITION:
+	case BL_RADIO_IMS_READY:
+		return !r->solicited && f->count == 1 && number(f, 0, 1, &r->status) ?
+			0 : -EPROTO;
+	case BL_RADIO_SPEECH:
+		return !r->solicited && f->count == 3 && number(f, 0, 1, &r->status) &&
+			number(f, 1, 255, &r->event) && number(f, 2, 255, &r->detail) ?
+			0 : -EPROTO;
 	case BL_RADIO_EOPS:
 	case BL_RADIO_COPS:
 		/* +0x341c54, +0x341c8c, discard the operator at +0x341cb0. */
@@ -488,6 +611,18 @@ static int handle_fields(const struct fields *f, struct bl_radio_reply *r)
 		    !number(f, 3, 255, &r->act))
 			return -EPROTO;
 		return f->count <= 4 ? 0 : -EPROTO;
+	case BL_RADIO_ENRCABAND:
+		/* EEA +0x323ed8..+0x323f28 and +0x34ed50..+0x34ed8c.
+		 * A one-field report setting is not carrier information. */
+		if (f->count == 1)
+			return number(f, 0, 1, &r->mode) ? 0 : -EPROTO;
+		if (f->count != 2 && f->count != 3)
+			return -EPROTO;
+		r->nr_ca[2] = 0;
+		for (i = 0; i < f->count; ++i)
+			if (!integer(f->v[i], -1, INT_MAX, &r->nr_ca[i]))
+				return -EPROTO;
+		return 0;
 	case BL_RADIO_PSBEARER:
 		if ((f->count != 2 && f->count != 4) ||
 		    !number(f, 0, INT_MAX, &r->bearer) ||
@@ -516,11 +651,20 @@ static int handle_fields(const struct fields *f, struct bl_radio_reply *r)
 	case BL_RADIO_CLCC:
 	case BL_RADIO_CLCCS:
 		return call_line(f, r);
+	case BL_RADIO_EAIC:
+		/* MD1 EEA +18aeb90; libmtk-ril +243efc..+243f20 consumes
+		 * 0, 3 and 4. Discard the number and all caller metadata. */
+		if (r->solicited || f->count < 5 || f->count > 8 ||
+		    !number(f, 0, 255, &r->call_index) || !r->call_index ||
+		    !number(f, 3, 255, &r->call_mode) || !number(f, 4, INT_MAX, &r->event))
+			return -EPROTO;
+		return 0;
 	case BL_RADIO_ECPI:
-		/* Only the call index, event and in-band indication. */
-		return number(f, 0, 255, &r->call_index) &&
+		/* EEA MD +0x194c180 and +0x194c96c omit the in-band
+		 * indication. Such events still invalidate a call snapshot. */
+		return f->count >= 3 && number(f, 0, 255, &r->call_index) &&
 		       number(f, 1, 255, &r->event) &&
-		       number(f, 2, 255, &r->detail) ? 0 : -EPROTO;
+		       (!f->v[2].n || number(f, 2, 255, &r->detail)) ? 0 : -EPROTO;
 	case BL_RADIO_CMGS:
 		return f->count <= 2 && number(f, 0, 255, &r->event) ? 0 : -EPROTO;
 	case BL_RADIO_CGACT:
@@ -597,6 +741,7 @@ int bl_radio_parse(const char *line, size_t len, bool solicited,
 		.error = -1, .version = -1, .event = -1, .detail = -1,
 		.mode = -1, .status = -1, .act = -1, .format = -1,
 		.preference = -1, .bearer = -1, .bearer_extra = -1,
+		.nr_ca = { -1, -1, -1 },
 		.call_index = -1, .direction = -1, .call_state = -1,
 		.call_mode = -1, .multiparty = -1, .pdn = -1,
 	};
@@ -674,12 +819,318 @@ const char *bl_radio_tech_name(int tech)
 	case 1: return "GPRS";
 	case 2: return "EDGE";
 	case 3: return "UMTS";
+	case 6: return "1xRTT";
+	case 8: return "EVDO-A";
 	case 9: return "HSDPA";
 	case 10: return "HSUPA";
 	case 11: return "HSPA";
+	case 13: return "eHRPD";
 	case 14: return "LTE";
 	case 15: return "HSPA+";
+	case 16: return "GSM";
 	case 19: return "LTE-CA";
+	case 20: return "NR";
 	default: return "unknown";
 	}
+}
+
+/*
+ * EEA RmcNetworkHandler::convertCSNetworkType (+0x346794) and
+ * convertPSNetworkType (+0x346888). Tables +0x15d63b and +0x15d69b.
+ * These are exact codes. The separate PSBEARER algorithm tests bits.
+ */
+int bl_radio_reg_tech(int act, bool voice)
+{
+	switch (act) {
+	case 1: return voice ? 16 : 1;
+	case 2: return voice ? 16 : 2;
+	case 4: return 3;
+	case 8: return voice ? 3 : 9;
+	case 16: return voice ? 3 : 10;
+	case 24: return voice ? 3 : 11;
+	case 32: case 48: case 64: case 72: case 96:
+	case 136: case 152: case 160: case 176: case 200: case 224:
+		return voice ? 3 : 15;
+	case 256: return 6;
+	case 512: return 8;
+	case 1024: return 13;
+	case 4096: case 16384: return 14;
+	case 8192: return voice ? 14 : 19;
+	case 32768: return 20;
+	default: return 0;
+	}
+}
+
+/* +0x3503c4..+0x350400 and +0x352588..+0x3525c8. Only a registered
+ * EGREG cache can take precedence over an LTE bearer and report NR.
+ * A feature flag, a preferred network or an NR band never suffices. */
+int bl_radio_packet_tech(int status, int act, int first, int second)
+{
+	int state = bl_radio_reg_state(status, false);
+	int tech = bl_radio_reg_tech(act, false);
+	int bearer = bl_radio_data_tech(first, second);
+
+	if (status < 0)
+		return bearer;
+	if (state != 1 && state != 5)
+		return 0;
+	return tech == 20 || bearer <= 0 ? tech : bearer;
+}
+
+/* EEA manual network selection +0x32ec94..+0x32ed6c. Keep leading
+ * zeroes. The test sentinel is explicitly rejected by the stock RIL. */
+bool bl_radio_plmn_valid(const char *code, size_t size)
+{
+	size_t i;
+
+	if (!code || (size != 5 && size != 6) ||
+	    (size == 6 && !memcmp(code, "123456", size)) ||
+	    !memcmp(code, "000000", size))
+		return false;
+	for (i = 0; i < size; i++)
+		if (code[i] < '0' || code[i] > '9')
+			return false;
+	return true;
+}
+
+/* Compare in the receiving buffer. Never copy the operator identifier to
+ * a reply, a log or a persistent cache. Absence is not a match. */
+int bl_radio_operator_matches(const char *line, size_t len, const char *code,
+			      size_t size, int act)
+{
+	struct bl_radio_reply r;
+	struct span s = { line, len };
+	struct fields f;
+	int ret;
+
+	if (!bl_radio_plmn_valid(code, size))
+		return -EINVAL;
+	ret = bl_radio_parse(line, len, true, &r);
+	if (ret)
+		return ret;
+	if (r.kind != BL_RADIO_EOPS || r.mode != 1 || r.format != 2 ||
+	    (act >= 0 && r.act != act))
+		return -ENODATA;
+	while (s.n && (s.p[s.n - 1] == '\r' || s.p[s.n - 1] == '\n'))
+		s.n--;
+	trim(&s);
+	if (!take(&s, "+EOPS:") || !split(s, &f) || f.count < 3 ||
+	    f.v[2].n != size || memcmp(f.v[2].p, code, size))
+		return -ENODATA;
+	return 0;
+}
+
+/* A COPS tuple can contain punctuation, commas and doubled quotes in
+ * either display name. Ignore both names and any optional LAC field. */
+static int survey_tuple(struct span *s, struct span *tuple)
+{
+	bool quoted = false;
+	size_t i;
+
+	if (!take(s, "("))
+		return -EPROTO;
+	for (i = 0; i < s->n; ++i) {
+		if (quoted && s->p[i] == '\\') {
+			if (++i == s->n)
+				return -EPROTO;
+		} else if (s->p[i] == '"') {
+			if (quoted && i + 1 < s->n && s->p[i + 1] == '"')
+				i++;
+			else
+				quoted = !quoted;
+		} else if (!quoted && s->p[i] == '(') {
+			return -EPROTO;
+		} else if (!quoted && s->p[i] == ')') {
+			*tuple = (struct span){ s->p, i };
+			s->p += i + 1;
+			s->n -= i + 1;
+			trim(s);
+			return 0;
+		}
+	}
+	return -EPROTO;
+}
+
+/* In +COPS the operator list ends at a double comma. Only numeric
+ * capability lists may follow. Never treat the tail as an operator. */
+static int survey_tail(struct span s)
+{
+	struct span tuple;
+
+	for (int list = 0; list < 2; ++list) {
+		size_t i;
+		bool digit = false;
+
+		if (list && !take(&s, ","))
+			return -EPROTO;
+		trim(&s);
+		if (survey_tuple(&s, &tuple) || !tuple.n)
+			return -EPROTO;
+		for (i = 0; i < tuple.n; ++i) {
+			char c = tuple.p[i];
+
+			if (c >= '0' && c <= '9')
+				digit = true;
+			else if (digit && (c == ',' || c == '-'))
+				digit = false;
+			else if (!space(c))
+				return -EPROTO;
+		}
+		if (!digit)
+			return -EPROTO;
+	}
+	return s.n ? -EPROTO : 0;
+}
+
+int bl_radio_operators(const char *line, size_t len, bl_radio_operator_fn emit,
+		       void *context)
+{
+	struct span s = { line, len };
+	size_t i;
+
+	if (!line || !emit || !len)
+		return -EINVAL;
+	if (len > BL_RADIO_SURVEY_LINE)
+		return -EMSGSIZE;
+	while (s.n && (s.p[s.n - 1] == '\r' || s.p[s.n - 1] == '\n'))
+		s.n--;
+	for (i = 0; i < s.n; ++i)
+		if (((unsigned char)s.p[i] < 32 && s.p[i] != '\t') || s.p[i] == 127)
+			return -EPROTO;
+	trim(&s);
+	if (!take(&s, "+COPS:"))
+		return -EPROTO;
+	trim(&s);
+	if (take(&s, ",,"))
+		return survey_tail(s);
+	/* RmcNetworkNrtRequestHandler +0x327ad0, +0x327b70..+0x327c74.
+	 * Optional LAC precedes AcT. Neither display name is retained. */
+	while (s.n) {
+		struct span tuple;
+		struct fields f;
+		int state, act, ret;
+
+		if (survey_tuple(&s, &tuple) || !split(tuple, &f) ||
+		    (f.count != 5 && f.count != 6) ||
+		    !number(&f, 0, 3, &state) ||
+		    !bl_radio_plmn_valid(f.v[3].p, f.v[3].n) ||
+		    !number(&f, f.count - 1, 13, &act) ||
+		    !(0x3885U & (1U << act)))
+			return -EPROTO;
+		ret = emit(context, f.v[3].p, f.v[3].n, state, act);
+		if (ret || !s.n)
+			return ret;
+		if (!take(&s, ","))
+			return -EPROTO;
+		trim(&s);
+		if (take(&s, ","))
+			return survey_tail(s);
+		if (!s.n)
+			return -EPROTO;
+	}
+	return 0;
+}
+
+/* Match ARM ASR for negative quarter units, independent of compiler
+ * signed-shift conventions. The wire parser bounds every field. */
+static int rf_quarters(int n)
+{
+	return n / 4 - (n % 4 < 0);
+}
+
+static int rf_limit(int value, int lo, int hi)
+{
+	return value < lo ? lo : value > hi ? hi : value;
+}
+
+static int rf_metric(int raw, int lo, int hi)
+{
+	return raw == 32767 ? INT_MAX : rf_limit(rf_quarters(raw), lo, hi);
+}
+
+/* EEA libmtk-ril getMdSignalStrengthByAT +345848 and updateSignalStrength
+ * +345a58. Names verified against +34a4f4..+34a570, format at +15028e.
+ * Output the signed physical values for LTE and NR rather than internal
+ * RIL magnitudes. No serving-cell data, registered PLMN or band numbers. */
+int bl_radio_measure(const struct bl_radio_reply *r, struct bl_rf *result)
+{
+	const int *v;
+	int type;
+	struct bl_rf m = {
+		.strength = INT_MAX, .power = INT_MAX, .quality = INT_MAX,
+		.ratio = INT_MAX, .csi_power = INT_MAX, .csi_quality = INT_MAX,
+		.csi_ratio = INT_MAX,
+	};
+
+	if (!r || !result || r->kind != BL_RADIO_ECSQ ||
+	    (r->signal_count != 10 && r->signal_count != 13))
+		return -EINVAL;
+	v = r->signal;
+	for (unsigned int i = 0; i < r->signal_count; i++)
+		if (v[i] < -65535 || v[i] > 65535)
+			return -ERANGE;
+	m.act = v[7];
+	switch (m.act) {
+	case 1:
+	case 2:
+		if ((unsigned int)v[0] > 63 || ((unsigned int)v[1] > 7 && v[1] != 99))
+			return -ERANGE;
+		type = BL_RF_GSM;
+		if (v[2] != 32767 && v[2] != 1) {
+			m.power = rf_quarters(v[2]);
+			m.strength = rf_limit((m.power + 113) / 2, 0, 31);
+		}
+		if (v[1] != 99)
+			m.quality = v[1];
+		break;
+	case 256:
+	case 512:
+	case 1024:
+		/* The final C2K conversion is a virtual call in the vendor
+		 * plugin. Retain validated source units, not invented dBm. */
+		if ((unsigned int)v[0] > 31 || v[1] > 0 ||
+		    v[1] < (m.act == 256 ? -128 : -512) ||
+		    (m.act != 256 && !v[0] && v[1] == -512))
+			return -ERANGE;
+		type = m.act == 256 ? BL_RF_CDMA : BL_RF_EVDO;
+		m.strength = v[0];
+		m.quality = v[1];
+		break;
+	case 4096:
+	case 8192:
+		if ((unsigned int)v[0] > 34 || (unsigned int)v[1] > 97)
+			return -ERANGE;
+		type = BL_RF_LTE;
+		if (v[2] != 1 && v[2] != 32767)
+			m.strength = rf_limit((rf_quarters(v[2]) + 113) / 2, 0, 63);
+		m.power = rf_metric(v[6], -140, -44);
+		m.quality = rf_metric(v[5], -20, -3);
+		if (v[8] != 32767)
+			m.ratio = rf_limit(rf_quarters(v[8] * 10), -200, 300);
+		break;
+	case 32768:
+		if (r->signal_count != 13)
+			return -EPROTO;
+		type = BL_RF_NR;
+		m.power = rf_metric(v[6], -140, -44);
+		m.quality = rf_metric(v[5], -20, -3);
+		m.ratio = rf_metric(v[8], -23, 40);
+		m.csi_power = rf_metric(v[11], -140, -44);
+		m.csi_quality = rf_metric(v[10], -20, -3);
+		m.csi_ratio = rf_metric(v[12], -23, 23);
+		break;
+	default:
+		if (m.act < 4 || m.act > 255)
+			return -EOPNOTSUPP;
+		if ((unsigned int)v[0] > 96 || (unsigned int)v[1] > 49)
+			return -ERANGE;
+		type = BL_RF_UMTS;
+		m.power = rf_metric(v[3], -120, -25);
+		if (m.power != INT_MAX)
+			m.strength = rf_limit((m.power + 113) / 2, 0, 31);
+		m.quality = v[1];
+		break;
+	}
+	*result = m;
+	return type;
 }

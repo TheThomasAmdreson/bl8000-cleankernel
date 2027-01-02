@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef int32_t s32;
+#define MTK_SIP_KERNEL_CCCI_CONTROL 0xc2000505U
+/* IDs */
+struct arm_smccc_res { unsigned long a0, a1, a2, a3; };
+struct mt6877_md_power { struct { const char *boot_reply; } trace; };
+static unsigned long answer, expected, calls;
+static void arm_smccc_smc(unsigned long id, unsigned long group, unsigned long op,
+			  unsigned long a, unsigned long b, unsigned long c,
+			  unsigned long d, unsigned long e, struct arm_smccc_res *out)
+{
+	assert(id == 0xc2000505U && group == 6 && op == expected);
+	assert(!(a | b | c | d | e));
+	calls++;
+	*out = (struct arm_smccc_res){ answer, 0x1234, 0x4567, 0x789a };
+}
+/* DECODER */
+static void command(unsigned int what, unsigned long word, int result, const char *label)
+{
+	struct mt6877_md_power p = { 0 };
+	unsigned long prev = calls;
+
+	expected = what;
+	answer = word;
+	assert(md1_power_call(&p, what) == result);
+	assert(calls == prev + (what != 31));
+	assert(label ? (p.trace.boot_reply && !strcmp(label, p.trace.boot_reply)) :
+	       !p.trace.boot_reply);
+}
+int main(void)
+{
+	assert(MD_KERNEL_BOOT_UP == 0 && MD_CHECK_FLAG == 2 &&
+	       MD_CHECK_DONE == 3 && MD_BOOT_STATUS == 4);
+	command(MD_KERNEL_BOOT_UP, 0, 0, "readback-0");
+	command(MD_KERNEL_BOOT_UP, 1, 0, "readback-1");
+	command(MD_KERNEL_BOOT_UP, 2, -EPROTO, "unexpected");
+	command(MD_KERNEL_BOOT_UP, 0x100000001UL, -EPROTO, "unexpected");
+	command(MD_KERNEL_BOOT_UP, ~0UL, -EIO, "service-error");
+	command(MD_KERNEL_BOOT_UP, 0xfffffff0u, -EIO, "service-error");
+	command(MD_BOOT_STATUS, 0, 0, NULL);
+	command(MD_BOOT_STATUS, 1, -EIO, NULL);
+	command(MD_CHECK_DONE, 1, -EAGAIN, NULL);
+	command(MD_CHECK_DONE, -1UL, -EIO, NULL);
+	command(MD_CHECK_DONE, 0, 0, NULL);
+	command(MD_CHECK_FLAG, 1, 0, NULL);
+	command(MD_CHECK_FLAG, -1UL, -EIO, NULL);
+	command(31, 0, -EINVAL, NULL);
+	assert(calls == 13);
+	puts("MD1 command semantics, rejection paths and single release verified");
+	return 0;
+}

@@ -11,10 +11,10 @@
 #define WIFI_ROOT "/sys/kernel/bl8000_wifi/"
 
 /* No SSID, BSSID, MAC, credentials, raw firmware or private parameters. */
-static int show_wifi(void)
+static int show_wifi(const char *path, const char *prefix)
 {
 	char state[1024];
-	int ret, fd = open(WIFI_ROOT "state", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	int ret, fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 	ssize_t bytes;
 
 	if (fd < 0)
@@ -28,33 +28,44 @@ static int show_wifi(void)
 	    state[bytes - 1] != '\n' || memchr(state, 0, (size_t)bytes))
 		return -EPROTO;
 	state[bytes - 1] = 0;
-	if (strncmp(state, "state=", 6) || strchr(state, '\n'))
+	if (strncmp(state, prefix, strlen(prefix)) || strchr(state, '\n'))
 		return -EPROTO;
-	puts(state);
+	if (puts(state) == EOF || fflush(stdout))
+		return -EIO;
 	return 0;
 }
 
 int wifi_command(int argc, char **argv)
 {
 	const char *op = argc > 2 ? argv[2] : "status";
-	int fd, ret = 0, status, guard = -1;
+	int fd, ret = 0, status, guard = -1, started = 0;
 
 	if (getuid() || geteuid())
 		return 2;
-	if (!strcmp(op, "connect") || !strcmp(op, "disconnect") || !strcmp(op, "link"))
+	if (!strcmp(op, "connect") || !strcmp(op, "disconnect") || !strcmp(op, "link") ||
+	    !strcmp(op, "ap") || !strcmp(op, "direct"))
 		return wlan_command(argc, argv);
 	if (argc > 3)
 		return 2;
+	if (!strcmp(op, "memory"))
+		return show_wifi(WIFI_ROOT "memory", "wlan_emi=") ? 1 : 0;
+	if (!strcmp(op, "roles"))
+		return show_wifi(WIFI_ROOT "roles", "wlan_roles=1 ") ? 1 : 0;
+	if (!strcmp(op, "join"))
+		return show_wifi(WIFI_ROOT "join", "wlan_join=1 ") ? 1 : 0;
+	if (!strcmp(op, "caps"))
+		return show_wifi(WIFI_ROOT "caps", "wlan_caps=") ? 1 : 0;
 	if (strcmp(op, "status")) {
 		size_t n = strlen(op);
 		ssize_t wrote;
 
-		if (strcmp(op, "start-nvdata") && strcmp(op, "stop"))
+		if (strcmp(op, "start-nvdata") && strcmp(op, "check-nvdata") &&
+		    strcmp(op, "stop"))
 			return 2;
 		if (!strcmp(op, "stop")) {
 			guard = wlan_stop_guard();
 			if (guard < 0) {
-				fprintf(stderr, "wifi: station cleanup failed (%d)\n", guard);
+				fprintf(stderr, "wifi: session cleanup failed (%d)\n", guard);
 				return 1;
 			}
 		}
@@ -67,14 +78,20 @@ int wifi_command(int argc, char **argv)
 				ret = -errno;
 			else if ((size_t)wrote != n)
 				ret = -EIO;
+			else if (!strcmp(op, "start-nvdata"))
+				started = 1;
 			if (close(fd) && !ret)
 				ret = -errno;
 		}
 		if (guard >= 0)
 			close(guard);
 	}
-	status = show_wifi();
+	status = show_wifi(WIFI_ROOT "state", "state=");
 	if (ret || status)
 		fprintf(stderr, "wifi: command=%d status=%d\n", ret, status);
+	/* An accepted start still belongs to phone-check if only the
+	 * subsequent close or status read failed. Never stop a rejected start. */
+	if (started && (ret || status))
+		return 3;
 	return ret || status ? 1 : 0;
 }

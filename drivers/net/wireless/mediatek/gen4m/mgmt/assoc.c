@@ -120,6 +120,52 @@ struct APPEND_VAR_IE_ENTRY txAssocReqIETable[] = {
 				/* 221 */
 };
 
+struct VERIFY_IE_ENTRY rxAssocReqIETable[] = {
+	{ELEM_ID_RESERVED, NULL}	/* 255 */
+};
+
+struct APPEND_VAR_IE_ENTRY txAssocRespIETable[] = {
+	{(ELEM_HDR_LEN + ELEM_MAX_LEN_ERP), NULL, rlmRspGenerateErpIE}
+	,			/* 42 */
+	{(ELEM_HDR_LEN + ELEM_MAX_LEN_HT_CAP), NULL, rlmRspGenerateHtCapIE}
+	,			/* 45 */
+	{(ELEM_HDR_LEN + ELEM_MAX_LEN_HT_OP), NULL, rlmRspGenerateHtOpIE}
+	,			/* 61 */
+	{(ELEM_HDR_LEN + ELEM_MAX_LEN_OBSS_SCAN), NULL,
+	rlmRspGenerateObssScanIE}
+	,			/* 74 */
+	{(0), p2pFuncCalculateP2p_IELenForAssocRsp,
+	 p2pFuncGenerateP2p_IEForAssocRsp}
+	,			/* 221 */
+	{(ELEM_HDR_LEN + ELEM_MAX_LEN_EXT_CAP), NULL, rlmRspGenerateExtCapIE}
+	,			/* 127 */
+	{(ELEM_HDR_LEN + ELEM_MAX_LEN_VHT_CAP), NULL, rlmRspGenerateVhtCapIE}
+	,			/*191 */
+	{(ELEM_HDR_LEN + ELEM_MAX_LEN_VHT_OP), NULL, rlmRspGenerateVhtOpIE}
+	,			/*192 */
+	{(ELEM_HDR_LEN + ELEM_MAX_LEN_VHT_OP_MODE_NOTIFICATION), NULL,
+	 rlmRspGenerateVhtOpNotificationIE}
+	,			/*199 */
+	{0, heRlmCalculateHeCapIELen, heRlmRspGenerateHeCapIE}
+	,			/* 255, EXT 35 */
+	{0, heRlmCalculateHeOpIELen, heRlmRspGenerateHeOpIE}
+	,			/* 255, EXT 36 */
+	{(ELEM_HDR_LEN + ELEM_MAX_LEN_WMM_PARAM), NULL, mqmGenerateWmmParamIE}
+	,			/* 221 */
+	{(ELEM_HDR_LEN + ELEM_MAX_LEN_ASSOC_RSP_WSC_IE), NULL,
+	 rsnGenerateWSCIEForAssocRsp}
+	,			/* 221 */
+	{(ELEM_HDR_LEN + ELEM_MIN_LEN_MTK_OUI), NULL, rlmGenerateMTKOuiIE}
+	/* 221 */
+	,
+	{(ELEM_HDR_LEN + ELEM_MAX_LEN_TIMEOUT_IE), NULL,
+	rsnPmfGenerateTimeoutIE}
+	/* 56 */
+	,
+	{(ELEM_HDR_LEN + ELEM_MAX_LEN_RSN), NULL, rsnGenerateRSNXIE}
+	/* 244 */
+};
+
 /*******************************************************************************
  *                           P R I V A T E   D A T A
  *******************************************************************************
@@ -263,6 +309,10 @@ static __KAL_INLINE__ void assocBuildReAssocReqFrameCommonIEs(
 		pucBuffer += IE_SIZE(pucBuffer);
 
 	}
+	else if ((prAdapter->fgIsP2PRegistered) && (IS_STA_IN_P2P(prStaRec)))
+		pucBuffer =
+		    p2pBuildReAssocReqFrameCommonIEs(prAdapter, prMsduInfo,
+						     pucBuffer);
 
 	/* NOTE(Kevin 2008/12/19): 16.3.6.3 MLME-ASSOCIATE.indication -
 	 * SupportedRates - The set of data rates that are supported by the STA
@@ -500,15 +550,32 @@ uint32_t assocSendReAssocReqFrame(IN struct ADAPTER *prAdapter,
 	txAssocReqIENums = sizeof(txAssocReqIETable) /
 			   sizeof(struct APPEND_VAR_IE_ENTRY);
 
-	for (i = 0; i < txAssocReqIENums; i++) {
-		if (txAssocReqIETable[i].u2EstimatedFixedIELen != 0) {
-			u2EstimatedExtraIELen +=
-			    txAssocReqIETable[i].u2EstimatedFixedIELen;
+	if (IS_STA_IN_P2P(prStaRec)) {
+		if ((prAdapter->fgIsP2PRegistered)) {
+			u2EstimatedExtraIELen =
+			    p2pCalculate_IEForAssocReq(prAdapter,
+						       prStaRec->ucBssIndex,
+						       prStaRec);
 		} else {
-			u2EstimatedExtraIELen += (uint16_t)
-			    txAssocReqIETable[i].pfnCalculateVariableIELen
-			    (prAdapter, prStaRec->ucBssIndex, prStaRec);
+			DBGLOG(P2P, TRACE, "Function Linker Lost.\n");
+			ASSERT(FALSE);
 		}
+	} else {
+		for (i = 0; i < txAssocReqIENums; i++) {
+			if (txAssocReqIETable[i].u2EstimatedFixedIELen != 0) {
+				u2EstimatedExtraIELen +=
+				    txAssocReqIETable[i].u2EstimatedFixedIELen;
+			} else {
+				u2EstimatedExtraIELen += (uint16_t)
+				    txAssocReqIETable
+				    [i].pfnCalculateVariableIELen(prAdapter,
+					  prStaRec->ucBssIndex, prStaRec);
+			}
+		}
+		/* Calculate non-wfa vendor specific ie len */
+		u2EstimatedExtraIELen +=
+			assoc_get_nonwfa_vend_ie_len(prAdapter,
+			prStaRec->ucBssIndex);
 	}
 	u2EstimatedFrameLen += u2EstimatedExtraIELen;
 
@@ -553,10 +620,22 @@ uint32_t assocSendReAssocReqFrame(IN struct ADAPTER *prAdapter,
 	assocBuildReAssocReqFrameCommonIEs(prAdapter, prMsduInfo);
 
 	/* 4 <5> Compose IEs in MSDU_INFO_T */
-	/* Append IE */
-	for (i = 0; i < txAssocReqIENums; i++) {
-		if (txAssocReqIETable[i].pfnAppendIE)
-			txAssocReqIETable[i].pfnAppendIE(prAdapter, prMsduInfo);
+	if (IS_STA_IN_P2P(prStaRec)) {
+		if ((prAdapter->fgIsP2PRegistered)) {
+			p2pGenerate_IEForAssocReq(prAdapter, prMsduInfo);
+		} else {
+			DBGLOG(P2P, TRACE, "Function Linker Lost.\n");
+			ASSERT(FALSE);
+		}
+	} else {
+		/* Append IE */
+		for (i = 0; i < txAssocReqIENums; i++) {
+			if (txAssocReqIETable[i].pfnAppendIE)
+				txAssocReqIETable[i].pfnAppendIE(prAdapter,
+								 prMsduInfo);
+			}
+		/* Append non-wfa vendor specific ies for AIS mode */
+		assoc_build_nonwfa_vend_ie(prAdapter, prMsduInfo);
 	}
 
 	sortAssocReqIE(prAdapter, prMsduInfo, fgIsReAssoc);
@@ -577,6 +656,7 @@ uint32_t assocSendReAssocReqFrame(IN struct ADAPTER *prAdapter,
 						 u2CapInfo), fgIsReAssoc,
 					prStaRec->ucBssIndex);
 	}
+
 
 	/* TODO(Kevin): Also release the unused tail room of the composed MMPDU
 	 */
@@ -857,6 +937,9 @@ assocCheckRxReAssocRspFrameStatus(IN struct ADAPTER *prAdapter,
 	 * AP's Association Resp.
 	 */
 	if (u2RxStatusCode == STATUS_CODE_SUCCESSFUL) {
+		if (prAdapter->fgIsP2PRegistered && 1) {
+			/* Todo:: Fixed this */
+		} else
 		{
 		}
 
@@ -1159,7 +1242,719 @@ assocProcessRxDisassocFrame(IN struct ADAPTER *prAdapter,
 
 }				/* end of assocProcessRxDisassocFrame() */
 
-/* The public source placed this station request helper inside its AP guard. */
+/*----------------------------------------------------------------------------*/
+/*!
+ * @brief This function will parse and process the incoming Association Req
+ *        frame and return a Status Code.
+ *
+ * @param[in] prAdapter          Pointer to the Adapter structure.
+ * @param[in] prSwRfb            Pointer to SW RFB data structure.
+ * @param[out] pu2StatusCode     Pointer to store the Status Code for carried
+ *                               in Association Response.
+ *
+ * @retval WLAN_STATUS_FAILURE   This is not the frame we should handle
+ *                               at current state.
+ * @retval WLAN_STATUS_SUCCESS   This is the frame we should handle.
+ */
+/*----------------------------------------------------------------------------*/
+uint32_t assocProcessRxAssocReqFrame(IN struct ADAPTER *prAdapter,
+				     IN struct SW_RFB *prSwRfb,
+				     OUT uint16_t *pu2StatusCode)
+{
+	struct WLAN_ASSOC_REQ_FRAME *prAssocReqFrame;
+	struct STA_RECORD *prStaRec;
+	struct BSS_INFO *prBssInfo;
+	struct IE_SSID *prIeSsid = (struct IE_SSID *)NULL;
+	struct RSN_INFO_ELEM *prIeRsn = (struct RSN_INFO_ELEM *)NULL;
+	struct IE_SUPPORTED_RATE_IOT *prIeSupportedRate =
+	    (struct IE_SUPPORTED_RATE_IOT *)NULL;
+	struct IE_EXT_SUPPORTED_RATE *prIeExtSupportedRate =
+	    (struct IE_EXT_SUPPORTED_RATE *)NULL;
+	struct WIFI_VAR *prWifiVar = NULL;
+	uint8_t *pucIE, *pucIEStart;
+	uint16_t u2IELength;
+	uint16_t u2Offset = 0;
+	uint16_t u2StatusCode = STATUS_CODE_SUCCESSFUL;
+	uint16_t u2RxFrameCtrl;
+	uint16_t u2BSSBasicRateSet;
+	uint8_t ucFixedFieldLength;
+	u_int8_t fgIsUnknownBssBasicRate;
+	uint32_t i;
+	u_int8_t fgIsTKIP = FALSE;
+	enum ENUM_BAND eBand = 0;
+	struct RX_DESC_OPS_T *prRxDescOps;
+
+	if (!prAdapter || !prSwRfb || !pu2StatusCode) {
+		DBGLOG(SAA, WARN, "Invalid parameters, ignore pkt!\n");
+		return WLAN_STATUS_FAILURE;
+	}
+
+	prWifiVar = &(prAdapter->rWifiVar);
+	prRxDescOps = prAdapter->chip_info->prRxDescOps;
+	prStaRec = cnmGetStaRecByIndex(prAdapter, prSwRfb->ucStaRecIdx);
+
+	if (prStaRec == NULL)
+		return WLAN_STATUS_FAILURE;
+
+	/* 4 <1> locate the Association Req Frame. */
+	prAssocReqFrame = (struct WLAN_ASSOC_REQ_FRAME *)prSwRfb->pvHeader;
+
+	/* WLAN_GET_FIELD_16(&prAssocReqFrame->u2FrameCtrl,
+	 *    &u2RxFrameCtrl);
+	 */
+	u2RxFrameCtrl = prAssocReqFrame->u2FrameCtrl;
+	/* NOTE(Kevin): Optimized for ARM */
+	u2RxFrameCtrl &= MASK_FRAME_TYPE;
+
+	/* 4 <2> Parse the Header of Association Req Frame. */
+	if (u2RxFrameCtrl == MAC_FRAME_REASSOC_REQ)
+		ucFixedFieldLength =
+		    CAP_INFO_FIELD_LEN + LISTEN_INTERVAL_FIELD_LEN +
+		    CURR_AP_ADDR_FIELD_LEN;
+	else
+		ucFixedFieldLength =
+		    CAP_INFO_FIELD_LEN + LISTEN_INTERVAL_FIELD_LEN;
+
+	if ((prSwRfb->u2PacketLen - prSwRfb->u2HeaderLen)
+		<= ucFixedFieldLength) {
+		/* Length of this (re)association req is invalid, ignore it */
+		return WLAN_STATUS_FAILURE;
+	}
+
+	prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter, prStaRec->ucBssIndex);
+
+	/* Check if this Disassoc Frame is coming from Target BSSID */
+	if (UNEQUAL_MAC_ADDR(prAssocReqFrame->aucBSSID, prBssInfo->aucBSSID))
+		return WLAN_STATUS_FAILURE;	/* Just Ignore this MMPDU */
+
+	if (u2RxFrameCtrl == MAC_FRAME_REASSOC_REQ) {
+		prStaRec->fgIsReAssoc = TRUE;
+
+		u2IELength = prSwRfb->u2PacketLen -
+		    (uint16_t) OFFSET_OF(struct WLAN_REASSOC_REQ_FRAME,
+					 aucInfoElem[0]);
+
+		pucIEStart = pucIE =
+		    ((struct WLAN_REASSOC_REQ_FRAME *)(prSwRfb->
+						       pvHeader))->aucInfoElem;
+	} else {
+		prStaRec->fgIsReAssoc = FALSE;
+
+		u2IELength = prSwRfb->u2PacketLen -
+		    (uint16_t) OFFSET_OF(struct WLAN_ASSOC_REQ_FRAME,
+					 aucInfoElem[0]);
+
+		pucIEStart = pucIE = prAssocReqFrame->aucInfoElem;
+	}
+
+	/* 4 <3> Parse the Fixed Fields of Assoc Req Frame Body. */
+	prStaRec->u2CapInfo = prAssocReqFrame->u2CapInfo;
+
+	prStaRec->u2ListenInterval = prAssocReqFrame->u2ListenInterval;
+	prStaRec->ucPhyTypeSet = 0;
+
+	/* Might be legacy client or p2p gc. */
+	prStaRec->eStaType = STA_TYPE_LEGACY_CLIENT;
+
+	/* 4 <4> Parse the IE of Assoc Req Frame Body. */
+	IE_FOR_EACH(pucIE, u2IELength, u2Offset) {
+		switch (IE_ID(pucIE)) {
+		case ELEM_ID_SSID:
+			if ((!prIeSsid) &&	/* NOTE(Kevin): Get SSID once */
+			    (IE_LEN(pucIE) <= ELEM_MAX_LEN_SSID)) {
+				prIeSsid = (struct IE_SSID *)pucIE;
+			}
+			break;
+
+		case ELEM_ID_SUP_RATES:
+			if ((!prIeSupportedRate)
+			    && (IE_LEN(pucIE) <= RATE_NUM_SW))
+				prIeSupportedRate = SUP_RATES_IOT_IE(pucIE);
+
+			break;
+
+		case ELEM_ID_EXTENDED_SUP_RATES:
+			if (!prIeExtSupportedRate)
+				prIeExtSupportedRate = EXT_SUP_RATES_IE(pucIE);
+			break;
+		case ELEM_ID_HT_CAP:
+			prStaRec->ucPhyTypeSet |= PHY_TYPE_BIT_HT;
+			break;
+		case ELEM_ID_VHT_CAP:
+			prStaRec->ucPhyTypeSet |= PHY_TYPE_BIT_VHT;
+			break;
+		case ELEM_ID_RSN:
+			if (prAdapter->fgIsP2PRegistered
+			    && IS_STA_IN_P2P(prStaRec)) {
+				prIeRsn = RSN_IE(pucIE);
+				rsnParserCheckForRSNCCMPPSK(prAdapter, prIeRsn,
+							    prStaRec,
+							    &u2StatusCode);
+				if (u2StatusCode != STATUS_CODE_SUCCESSFUL) {
+					*pu2StatusCode = u2StatusCode;
+					return WLAN_STATUS_SUCCESS;
+				}
+			}
+			break;
+		case ELEM_ID_VENDOR:
+			if (p2pFuncParseCheckForTKIPInfoElem(pucIE))
+				fgIsTKIP = TRUE;
+
+			{
+				if ((prAdapter->fgIsP2PRegistered)) {
+					uint8_t ucOuiType = 0;
+
+					p2pFuncParseCheckForP2PInfoElem
+					    (prAdapter, pucIE, &ucOuiType);
+
+					if (ucOuiType == VENDOR_OUI_TYPE_P2P) {
+						DBGLOG(P2P, TRACE,
+						       "Target Client is a P2P group client\n");
+						prStaRec->eStaType =
+						    STA_TYPE_P2P_GC;
+					}
+				}
+			}
+			break;
+		case ELEM_ID_IBSS_PARAM_SET:
+			/* Check IBSS parameter set length to avoid
+			 * abnormal content
+			 */
+			if (IE_LEN(pucIE) != ELEM_MAX_LEN_IBSS_PARAMETER_SET) {
+				*pu2StatusCode =
+				    STATUS_CODE_UNSPECIFIED_FAILURE;
+				DBGLOG(SAA, WARN,
+				    "Invalid IBSS Parameter IE length!\n");
+				return WLAN_STATUS_FAILURE;
+			}
+			break;
+		case ELEM_ID_RESERVED:
+			if (IE_ID_EXT(pucIE) == ELEM_EXT_ID_HE_CAP)
+				prStaRec->ucPhyTypeSet |= PHY_TYPE_SET_802_11AX;
+			break;
+
+		default:
+			for (i = 0;
+			     i <
+			     (sizeof(rxAssocReqIETable) /
+			      sizeof(struct VERIFY_IE_ENTRY)); i++) {
+
+				if (((IE_ID(pucIE)) ==
+				     rxAssocReqIETable[i].ucElemID)
+				    && (rxAssocReqIETable[i].pfnVarifyIE !=
+					NULL)) {
+					rxAssocReqIETable[i].pfnVarifyIE
+					    (prAdapter, prSwRfb,
+					     (struct IE_HDR *)pucIE,
+					     &u2StatusCode);
+
+					if (u2StatusCode !=
+					    STATUS_CODE_SUCCESSFUL) {
+						*pu2StatusCode = u2StatusCode;
+						return WLAN_STATUS_SUCCESS;
+					}
+				}
+			}
+
+			break;
+		}
+	}			/* end of IE_FOR_EACH */
+
+	/*
+	 * According to TGn & TGac 4.2.44, AP should not bring HT/VHT Cap IE in
+	 * the IE of Assoc resp, if the STA request to use TKIP cipher
+	 */
+	if (fgIsTKIP && !prWifiVar->ucApAllowHtVhtTkip)
+		prStaRec->ucPhyTypeSet &= ~(PHY_TYPE_BIT_VHT | PHY_TYPE_BIT_HT);
+
+	/* parsing for WMM related information (2010/12/21) */
+	mqmProcessAssocReq(prAdapter, prSwRfb, pucIEStart, u2IELength);
+
+	do {
+		if (prIeSsid) {
+			if (UNEQUAL_SSID
+			    (prBssInfo->aucSSID, prBssInfo->ucSSIDLen,
+			     prIeSsid->aucSSID, prIeSsid->ucLength)) {
+
+				u2StatusCode = STATUS_CODE_UNSPECIFIED_FAILURE;
+				break;
+			}
+		} else {
+			u2StatusCode = STATUS_CODE_UNSPECIFIED_FAILURE;
+			break;
+		}
+
+		prStaRec->u2OperationalRateSet = 0;
+		prStaRec->u2BSSBasicRateSet = 0;
+
+		if (!prIeSupportedRate) {
+			DBGLOG(SAA, WARN, "Supported Rate not present!\n");
+			u2StatusCode =
+				STATUS_CODE_ASSOC_DENIED_RATE_NOT_SUPPORTED;
+			break;
+		}
+		/* Ignore any Basic Bit */
+		rateGetRateSetFromIEs(prIeSupportedRate,
+		    prIeExtSupportedRate,
+		    &prStaRec->u2OperationalRateSet,
+		    &u2BSSBasicRateSet,
+		    &fgIsUnknownBssBasicRate);
+
+		if ((prBssInfo->
+			 u2BSSBasicRateSet & prStaRec->u2OperationalRateSet)
+			!= prBssInfo->u2BSSBasicRateSet) {
+			u2StatusCode =
+				STATUS_CODE_ASSOC_DENIED_RATE_NOT_SUPPORTED;
+			DBGLOG(SAA, WARN, "Basic rate not supported!\n");
+			break;
+		}
+
+		/* Accpet the Sta, update BSSBasicRateSet from Bss */
+		prStaRec->u2BSSBasicRateSet =
+			prBssInfo->u2BSSBasicRateSet;
+
+		prStaRec->u2DesiredNonHTRateSet =
+			(prStaRec->u2OperationalRateSet & RATE_SET_ALL_ABG);
+
+		RX_STATUS_GET(
+			prRxDescOps,
+			eBand,
+			get_rf_band,
+			prSwRfb->prRxStatus);
+		if (eBand == BAND_2G4) {
+			if (prStaRec->u2OperationalRateSet &
+				RATE_SET_OFDM)
+				prStaRec->ucPhyTypeSet |=
+					PHY_TYPE_BIT_ERP;
+			if (prStaRec->u2OperationalRateSet &
+				RATE_SET_HR_DSSS)
+				prStaRec->ucPhyTypeSet |=
+					PHY_TYPE_BIT_HR_DSSS;
+		} else {	/* (BAND_5G == prBssDesc->eBande) */
+			if (prStaRec->u2OperationalRateSet &
+				RATE_SET_OFDM)
+				prStaRec->ucPhyTypeSet |=
+					PHY_TYPE_BIT_OFDM;
+		}
+
+		/* Update default Tx rate */
+		nicTxUpdateStaRecDefaultRate(prAdapter, prStaRec);
+
+		if (prAdapter->fgIsP2PRegistered && IS_STA_IN_P2P(prStaRec)) {
+			if (prIeRsn) {
+				if (!kalP2PGetCipher
+				    (prAdapter->prGlueInfo,
+				     (uint8_t) prBssInfo->u4PrivateData)) {
+					u2StatusCode =
+					    STATUS_CODE_CIPHER_SUITE_REJECTED;
+					break;
+				}
+			} else {
+				/* prStaRec->rSecInfo.fgAllowOnly1x = FALSE; */
+				/* if (kalP2PGetCipher(
+				 *	prAdapter->prGlueInfo)) {
+				 *      // Only Allow 1x
+				 *        prStaRec->rSecInfo.fgAllowOnly1x =
+				 *		TRUE;
+				 *        break;
+				 *      }
+				 */
+			}
+		}
+
+	} while (FALSE);
+
+	if (prAdapter->fgIsP2PRegistered && IS_STA_IN_P2P(prStaRec)) {
+		{
+			uint8_t *cp = (uint8_t *) &prAssocReqFrame->u2CapInfo;
+
+			if (prStaRec->fgIsReAssoc)
+				cp += 10;
+			else
+				cp += 4;
+			if (prStaRec->pucAssocReqIe) {
+				kalMemFree(prStaRec->pucAssocReqIe,
+					   VIR_MEM_TYPE,
+					   prStaRec->u2AssocReqIeLen);
+				prStaRec->pucAssocReqIe = NULL;
+			}
+			prStaRec->u2AssocReqIeLen = u2IELength;
+			if (u2IELength) {
+				prStaRec->pucAssocReqIe =
+					kalMemAlloc(u2IELength,
+						VIR_MEM_TYPE);
+
+				if (prStaRec->pucAssocReqIe) {
+					kalMemCopy(prStaRec->pucAssocReqIe,
+						cp, u2IELength);
+				} else {
+					DBGLOG(SAA, LOUD,
+						"allocate memory for prStaRec->pucAssocReqIe failed!\n");
+					return WLAN_STATUS_RESOURCES;
+				}
+			}
+		}
+		/* The stored association IEs go to cfg80211_new_sta.
+		 * No duplicate notification through wireless extensions.
+		 */
+	}
+
+	*pu2StatusCode = u2StatusCode;
+
+	return WLAN_STATUS_SUCCESS;
+
+}				/* end of assocProcessRxAssocReqFrame() */
+
+/*----------------------------------------------------------------------------*/
+/*!
+ * @brief This function is used to compose Common Information Elements for
+ *        Association Response Frame.
+ *
+ * @param[in] prMsduInfo     Pointer to the composed MSDU_INFO_T.
+ * @param[in] prBssInfo      Pointer to the BSS_INFO_T.
+ *
+ * @return (none)
+ */
+/*----------------------------------------------------------------------------*/
+static __KAL_INLINE__ void
+assocBuildReAssocRespFrameCommonIEs(IN struct ADAPTER *prAdapter,
+				    IN struct MSDU_INFO *prMsduInfo,
+				    IN struct BSS_INFO *prBssInfo)
+{
+	uint8_t *pucBuffer;
+	struct STA_RECORD *prStaRec;
+	uint8_t ucSupRatesLen;
+	uint8_t ucExtSupRatesLen;
+
+	prStaRec = cnmGetStaRecByIndex(prAdapter, prMsduInfo->ucStaRecIndex);
+	pucBuffer =
+	    (uint8_t *) ((unsigned long)prMsduInfo->prPacket +
+			 (unsigned long)prMsduInfo->u2FrameLength);
+
+	if (prBssInfo->ucAllSupportedRatesLen > ELEM_MAX_LEN_SUP_RATES) {
+		ucSupRatesLen = ELEM_MAX_LEN_SUP_RATES;
+		ucExtSupRatesLen =
+		    prBssInfo->ucAllSupportedRatesLen - ELEM_MAX_LEN_SUP_RATES;
+	} else {
+		ucSupRatesLen = prBssInfo->ucAllSupportedRatesLen;
+		ucExtSupRatesLen = 0;
+	}
+
+	/* Fill the Supported Rates element. */
+	if (ucSupRatesLen) {
+		SUP_RATES_IE(pucBuffer)->ucId = ELEM_ID_SUP_RATES;
+		SUP_RATES_IE(pucBuffer)->ucLength = ucSupRatesLen;
+		kalMemCopy(SUP_RATES_IE(pucBuffer)->aucSupportedRates,
+			   prBssInfo->aucAllSupportedRates, ucSupRatesLen);
+
+		prMsduInfo->u2FrameLength += IE_SIZE(pucBuffer);
+		pucBuffer += IE_SIZE(pucBuffer);
+	}
+
+	/* Fill the Extended Supported Rates element. */
+	if (ucExtSupRatesLen) {
+
+		EXT_SUP_RATES_IE(pucBuffer)->ucId = ELEM_ID_EXTENDED_SUP_RATES;
+		EXT_SUP_RATES_IE(pucBuffer)->ucLength = ucExtSupRatesLen;
+
+		kalMemCopy(EXT_SUP_RATES_IE(pucBuffer)->aucExtSupportedRates,
+			   &prBssInfo->aucAllSupportedRates[ucSupRatesLen],
+			   ucExtSupRatesLen);
+
+		prMsduInfo->u2FrameLength += IE_SIZE(pucBuffer);
+	}
+}			/* end of assocBuildReAssocRespFrameCommonIEs() */
+
+/*----------------------------------------------------------------------------*/
+/*!
+ * @brief This function will compose the (Re)Association Response frame
+ *
+ * @param[in] prStaRec               Pointer to the STA_RECORD_T
+ * @param[in] pucBuffer              Pointer to the frame buffer.
+ * @param[in] aucBssid               Given BSSID.
+ * @param[in] u2CapInfo              Capability Field of current BSS.
+ * @param[in out] pu2PayloadLen      Return the length of the composed
+ *                                   fixed fields
+ *
+ * @return (none)
+ */
+/*----------------------------------------------------------------------------*/
+static __KAL_INLINE__ void
+assocComposeReAssocRespFrameHeaderAndFF(IN struct STA_RECORD *prStaRec,
+					IN uint8_t *pucBuffer,
+					IN uint8_t aucBSSID[],
+					IN uint16_t u2CapInfo,
+					IN OUT uint16_t *pu2PayloadLen)
+{
+	struct WLAN_ASSOC_RSP_FRAME *prAssocRspFrame;
+	u_int8_t fgIsReAssoc;
+
+	uint16_t u2FrameCtrl;
+
+	prAssocRspFrame = (struct WLAN_ASSOC_RSP_FRAME *)pucBuffer;
+	fgIsReAssoc = prStaRec->fgIsReAssoc;
+
+	/* 4 <1> Compose the frame header of the (Re)Association Request frame.
+	 */
+	/* Fill the Frame Control field. */
+	if (fgIsReAssoc)
+		u2FrameCtrl = MAC_FRAME_REASSOC_RSP;
+	else
+		u2FrameCtrl = MAC_FRAME_ASSOC_RSP;
+
+	/* WLAN_SET_FIELD_16(&prAssocFrame->u2FrameCtrl, u2FrameCtrl); */
+	prAssocRspFrame->u2FrameCtrl = u2FrameCtrl;
+	/* NOTE(Kevin): Optimized for ARM */
+
+	/* Fill the DA field with Target MAC Address. */
+	COPY_MAC_ADDR(prAssocRspFrame->aucDestAddr, prStaRec->aucMacAddr);
+
+	/* Fill the SA field with current BSSID. */
+	COPY_MAC_ADDR(prAssocRspFrame->aucSrcAddr, aucBSSID);
+
+	/* Fill the BSSID field with current BSSID. */
+	COPY_MAC_ADDR(prAssocRspFrame->aucBSSID, aucBSSID);
+
+	/* Clear the SEQ/FRAG_NO field(HW won't overide the FRAG_NO,
+	 * so we need to clear it).
+	 */
+	prAssocRspFrame->u2SeqCtrl = 0;
+
+	/* 4 <2> Compose the frame body's common fixed field part of
+	 *       the (Re)Association Request  frame.
+	 */
+	/* Fill the Capability Information field. */
+	/* WLAN_SET_FIELD_16(&prAssocFrame->u2CapInfo, u2CapInfo); */
+	prAssocRspFrame->u2CapInfo = u2CapInfo;
+	/* NOTE(Kevin): Optimized for ARM */
+
+	/* WLAN_SET_FIELD_16(&prAssocFrame->u2StatusCode,
+	 *	prStaRec->u2StatusCode);
+	 */
+	prAssocRspFrame->u2StatusCode = prStaRec->u2StatusCode;
+	/* NOTE(Kevin): Optimized for ARM */
+
+	/* WLAN_SET_FIELD_16(&prAssocFrame->u2AssocId,
+	 *	((prStaRec->u2AssocId & AID_MASK) | AID_MSB));
+	 */
+	/* NOTE(Kevin): Optimized for ARM */
+	prAssocRspFrame->u2AssocId =
+	    ((prStaRec->u2AssocId & AID_MASK) | AID_MSB);
+
+	*pu2PayloadLen =
+	    (CAP_INFO_FIELD_LEN + STATUS_CODE_FIELD_LEN + AID_FIELD_LEN);
+}		/* end of assocComposeReAssocRespFrameHeaderAndFF() */
+
+/*----------------------------------------------------------------------------*/
+/*!
+ * @brief This function will send the (Re)Association Resp frame
+ *
+ * @param[in] prStaRec           Pointer to the STA_RECORD_T
+ *
+ * @retval WLAN_STATUS_RESOURCES No available resource for frame composing.
+ * @retval WLAN_STATUS_SUCCESS   Successfully send frame to TX Module
+ */
+/*----------------------------------------------------------------------------*/
+struct MSDU_INFO *assocComposeReAssocRespFrame(IN struct ADAPTER *prAdapter,
+				   IN struct STA_RECORD *prStaRec)
+{
+	struct BSS_INFO *prBssInfo;
+	struct MSDU_INFO *prMsduInfo;
+
+	uint16_t u2PayloadLen;
+	uint16_t u2EstimatedFrameLen;
+	uint16_t u2EstimatedExtraIELen;
+	u_int8_t fgIsReAssoc;
+	uint32_t i;
+
+	/* 4 <1> Allocate a PKT_INFO_T for Authentication Frame */
+	fgIsReAssoc = prStaRec->fgIsReAssoc;
+
+	/* Init with MGMT Header Length + Length of Fixed Fields
+	 * + Common IE Length
+	 */
+	u2EstimatedFrameLen = MAC_TX_RESERVED_FIELD +
+	    WLAN_MAC_MGMT_HEADER_LEN +
+	    CAP_INFO_FIELD_LEN +
+	    STATUS_CODE_FIELD_LEN +
+	    AID_FIELD_LEN +
+	    (ELEM_HDR_LEN + ELEM_MAX_LEN_SUP_RATES) + (ELEM_HDR_LEN +
+				       (RATE_NUM_SW - ELEM_MAX_LEN_SUP_RATES));
+
+	/* + Extra IE Length */
+	u2EstimatedExtraIELen = 0;
+
+	for (i = 0;
+	     i <
+	     sizeof(txAssocRespIETable) / sizeof(struct APPEND_VAR_IE_ENTRY);
+	     i++) {
+		if (txAssocRespIETable[i].u2EstimatedFixedIELen != 0) {
+			u2EstimatedExtraIELen +=
+			    txAssocRespIETable[i].u2EstimatedFixedIELen;
+		} else if (txAssocRespIETable[i].pfnCalculateVariableIELen !=
+			   NULL) {
+			u2EstimatedExtraIELen += (uint16_t)
+			    txAssocRespIETable[i].pfnCalculateVariableIELen
+			    (prAdapter, prStaRec->ucBssIndex, prStaRec);
+		}
+
+	}
+
+	u2EstimatedFrameLen += u2EstimatedExtraIELen;
+
+	/* Allocate a MSDU_INFO_T */
+	prMsduInfo = cnmMgtPktAlloc(prAdapter, u2EstimatedFrameLen);
+	if (prMsduInfo == NULL) {
+		DBGLOG(AAA, WARN,
+		       "No PKT_INFO_T for sending (Re)Assoc Response.\n");
+		return NULL;
+	}
+	/* 4 <2> Compose (Re)Association Request frame header and fixed fields
+	 *       in MSDU_INfO_T.
+	 */
+	prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter, prStaRec->ucBssIndex);
+
+	/* Compose Header and Fixed Field */
+	assocComposeReAssocRespFrameHeaderAndFF(prStaRec,
+			(uint8_t *) ((unsigned long)
+			(prMsduInfo->prPacket) + MAC_TX_RESERVED_FIELD),
+			prBssInfo->aucBSSID, prBssInfo->u2CapInfo,
+			&u2PayloadLen);
+
+	/* 4 <3> Update information of MSDU_INFO_T */
+	nicTxSetPktLifeTime(prMsduInfo, 100);
+	nicTxSetPktRetryLimit(prMsduInfo, TX_DESC_TX_COUNT_NO_LIMIT);
+	nicTxSetForceRts(prMsduInfo, TRUE);
+
+	TX_SET_MMPDU(prAdapter,
+		     prMsduInfo,
+		     prStaRec->ucBssIndex,
+		     prStaRec->ucIndex,
+		     WLAN_MAC_MGMT_HEADER_LEN,
+		     WLAN_MAC_MGMT_HEADER_LEN + u2PayloadLen,
+		     aaaFsmRunEventTxDone, MSDU_RATE_MODE_AUTO);
+
+	/* 4 <4> Compose the frame body's IEs of the (Re)Association Request
+	 *       frame.
+	 */
+	assocBuildReAssocRespFrameCommonIEs(prAdapter, prMsduInfo, prBssInfo);
+
+	/* 4 <5> Compose IEs in MSDU_INFO_T */
+
+	/* Append IE */
+	for (i = 0;
+	     i <
+	     sizeof(txAssocRespIETable) / sizeof(struct APPEND_VAR_IE_ENTRY);
+	     i++) {
+		if (txAssocRespIETable[i].pfnAppendIE)
+			txAssocRespIETable[i].pfnAppendIE(prAdapter,
+							  prMsduInfo);
+
+	}
+
+	DBGLOG(AAA, TRACE, "Dump assoc response frame\n");
+
+	if (aucDebugModule[DBG_P2P_IDX] & DBG_CLASS_TRACE) {
+		DBGLOG_MEM8(P2P, TRACE, (uint8_t *) prMsduInfo->prPacket,
+			(uint32_t) prMsduInfo->u2FrameLength);
+	}
+
+	/* TODO(Kevin): Also release the unused tail room of the composed MMPDU
+	 */
+
+	nicTxConfigPktControlFlag(prMsduInfo, MSDU_CONTROL_FLAG_FORCE_TX, TRUE);
+
+	return prMsduInfo;
+} /* end of assocComposeReAssocRespFrame() */
+
+uint32_t assocSendReAssocRespFrame(IN struct ADAPTER *prAdapter,
+				  IN struct STA_RECORD *prStaRec)
+{
+	struct MSDU_INFO *prMsduInfo;
+
+	prMsduInfo = assocComposeReAssocRespFrame(prAdapter, prStaRec);
+	if (!prMsduInfo)
+		return WLAN_STATUS_RESOURCES;
+
+	/* 4 <6> Enqueue the frame to send this (Re)Association request frame.
+	 */
+	nicTxEnqueueMsdu(prAdapter, prMsduInfo);
+
+	DBGLOG(SAA, INFO,
+			"Send Assoc Resp to " MACSTR ", Seq: %d, status: %d\n",
+			MAC2STR(prStaRec->aucMacAddr),
+			prMsduInfo->ucTxSeqNum,
+			prStaRec->u2StatusCode);
+
+	return WLAN_STATUS_SUCCESS;
+
+}				/* end of assocSendReAssocRespFrame() */
+
+/*-----------------------------------------------------------------------*/
+/*!
+ * @brief Get the non-wfa vendor ie length that was previously set
+ *        by wpa_supplicant for association request frame.
+ *
+ * @param prAdapter    pointer to driver adapter
+ *
+ * @retval length of the non-wfa vendor ie
+ */
+/*-----------------------------------------------------------------------*/
+uint16_t assoc_get_nonwfa_vend_ie_len(struct ADAPTER *prAdapter,
+	uint8_t ucBssIndex)
+{
+	struct CONNECTION_SETTINGS *prConnSettings;
+
+	if (!prAdapter || !prAdapter->prGlueInfo)
+		return 0;
+
+	prConnSettings =
+		aisGetConnSettings(prAdapter, ucBssIndex);
+	if (!prConnSettings)
+		return 0;
+
+	return prConnSettings->non_wfa_vendor_ie_len;
+}
+
+/*-----------------------------------------------------------------------*/
+/*!
+ * @brief Builds the non-wfa vendor specific ies into association
+ *        request frame.
+ *
+ * @param prAdapter    pointer to driver adapter
+ *        prMsduInfo   pointer to the msdu frame body
+ *
+ * @retval void
+ */
+/*-----------------------------------------------------------------------*/
+void assoc_build_nonwfa_vend_ie(struct ADAPTER *prAdapter,
+	struct MSDU_INFO *prMsduInfo)
+{
+	struct CONNECTION_SETTINGS *prConnSettings;
+	uint8_t ucBssIndex = 0;
+	uint8_t *ptr = NULL;
+	uint16_t len = 0;
+
+	if (!prAdapter || !prMsduInfo)
+		return;
+
+	ucBssIndex = prMsduInfo->ucBssIndex;
+	prConnSettings =
+		aisGetConnSettings(prAdapter, ucBssIndex);
+	if (!prConnSettings)
+		return;
+
+	len = prConnSettings->non_wfa_vendor_ie_len;
+	if (!len)
+		return;
+
+	ptr = (uint8_t *)prMsduInfo->prPacket +
+		(uint16_t)prMsduInfo->u2FrameLength;
+	kalMemCopy(ptr, prConnSettings->non_wfa_vendor_ie_buf,
+			   len);
+	prMsduInfo->u2FrameLength += len;
+}
+
 void assocGenerateMDIE(IN struct ADAPTER *prAdapter,
 		       IN OUT struct MSDU_INFO *prMsduInfo)
 {
@@ -1193,7 +1988,7 @@ void assocGenerateMDIE(IN struct ADAPTER *prAdapter,
 
 		IE_FOR_EACH(pucIE, u2IeLen, u2IeOffSet)
 		{
-			if (IE_ID(pucIE) == ELEM_ID_MOBILITY_DOMAIN && IE_SIZE(pucIE) == 5) {
+			if (IE_ID(pucIE) == ELEM_ID_MOBILITY_DOMAIN) {
 				/* IE size for MD IE is fixed, it is 5 */
 				prMsduInfo->u2FrameLength += 5;
 				kalMemCopy(pucBuffer, pucIE, 5);

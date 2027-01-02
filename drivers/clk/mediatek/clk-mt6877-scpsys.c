@@ -75,6 +75,7 @@ struct mt6877_pg_desc {
 	u8 nsteps;
 };
 
+#include "clk-mt6877-md1-state.h"
 #include "clk-mt6877-domains.h"
 
 enum mt6877_resource {
@@ -106,6 +107,10 @@ struct mt6877_pg {
 	struct mt6877_refs pre;
 	struct mt6877_refs post;
 	int failure;
+#ifdef CONFIG_MTK_ECCCI_DRIVER
+	u32 md_off_sequence;
+	bool md_off_complete;
+#endif
 };
 
 #define to_mt6877_pg(_hw) container_of(_hw, struct mt6877_pg, hw)
@@ -123,34 +128,45 @@ static void mt6877_md1_drop_hw(void *data)
  * leaves the domain and references pinned. Tell the caller about that
  * before it touches the source clock or any of the three selectors.
  */
-int mt6877_md1_pg_state(struct clk *clk, bool *on)
+int mt6877_md1_pg_read(struct clk *clk, u32 owned_off,
+		       struct mt6877_md1_pg_sample *sample)
 {
 	struct clk_hw *hw = READ_ONCE(md1_hw);
+	struct mt6877_md1_observation r = {};
 	struct mt6877_pg *pg;
-	void __iomem *spm;
+	void __iomem *spm, *infra;
 	unsigned long flags;
-	u32 a, b, control;
 	int ret;
 
-	if (!clk || !on || !hw || __clk_get_hw(clk) != hw)
+	if (!sample)
+		return -EINVAL;
+	*sample = (struct mt6877_md1_pg_sample){
+		.label = "provider", .proof = "provider",
+	};
+	if (!clk || !hw || __clk_get_hw(clk) != hw)
 		return -ENODEV;
 	pg = to_mt6877_pg(hw);
 	spm = pg->scpsys->base[SPM];
+	infra = pg->scpsys->base[INFRACFG];
 	spin_lock_irqsave(&pg->scpsys->lock, flags);
 	ret = READ_ONCE(pg->failure);
-	a = readl(spm + pg->desc->status.status);
-	b = readl(spm + pg->desc->status.status_2nd);
-	control = readl(spm + pg->desc->ctrl);
-	spin_unlock_irqrestore(&pg->scpsys->lock, flags);
 	if (ret)
-		return ret;
-	if (a == U32_MAX || b == U32_MAX || control == U32_MAX)
-		return -EIO;
-	if (((a ^ b) & BIT(0)) ||
-	    (!!(a & BIT(0)) != !!(control & PWR_ON)))
-		return -EAGAIN;
-	*on = !!(a & BIT(0));
-	return 0;
+		goto out;
+	r.sequence = pg->md_off_sequence;
+	r.completed = pg->md_off_complete;
+	r.primary = readl(spm + pg->desc->status.status);
+	r.secondary = readl(spm + pg->desc->status.status_2nd);
+	r.control = readl(spm + pg->desc->ctrl);
+	r.iso = readl(spm + MD_EXT_BUCK_ISO);
+	if (owned_off && r.completed && r.sequence == owned_off &&
+	    !(r.primary & BIT(0)) && !(r.control & PWR_ON)) {
+		r.infra_ack = readl(infra + mt6877_prot_regs[PROT_INFRA].ack);
+		r.md_ack = readl(infra + mt6877_prot_regs[PROT_MD].ack);
+	}
+	ret = mt6877_md1_decode(&r, owned_off, sample);
+out:
+	spin_unlock_irqrestore(&pg->scpsys->lock, flags);
+	return ret;
 }
 #endif
 
@@ -393,10 +409,22 @@ static int mt6877_transition(struct mt6877_pg *pg, bool power, bool on)
 	int ret = 0;
 
 	spin_lock_irqsave(&sc->lock, flags);
+#ifdef CONFIG_MTK_ECCCI_DRIVER
+	if (pg->desc->id == CLK_PG_MD)
+		pg->md_off_complete = false;
+#endif
 	if (power && !on)
 		ret = mt6877_check_swcg(sc->dev, pg->desc->id);
 	if (!ret)
 		ret = power ? mt6877_pg_power(pg, on) : mt6877_pg_bus(pg, on);
+#ifdef CONFIG_MTK_ECCCI_DRIVER
+	/* Only unprepare reaches this point after the two bus ACKs.
+	 * No new receipt on a skipped, partial, or failed transition. */
+	if (pg->desc->id == CLK_PG_MD && !ret && power && !on) {
+		pg->md_off_sequence = mt6877_md1_next_off(pg->md_off_sequence);
+		pg->md_off_complete = true;
+	}
+#endif
 	spin_unlock_irqrestore(&sc->lock, flags);
 	if (ret && pg->desc->id == CLK_PG_DISP)
 		dev_err(sc->dev, "PG_DISP %s %s failed (%d)\n",

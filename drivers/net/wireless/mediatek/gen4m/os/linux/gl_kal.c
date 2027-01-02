@@ -76,6 +76,7 @@
 #include <bl8000_wmt.h>
 #include "gl_kal.h"
 #include "precomp.h"
+#include "bl8000_wlan.h"
 #include <stdarg.h>
 
 /* for rps */
@@ -519,6 +520,11 @@ uint32_t kalRxIndicateOnePkt(IN struct GLUE_INFO
 	}
 	if (!prNetDev)
 		prNetDev = prGlueInfo->prDevHandler;
+	if (!bl_role_frame(prNetDev, prSkb, ucBssIdx, false)) {
+		prNetDev->stats.rx_dropped++;
+		dev_kfree_skb_any(prSkb);
+		return WLAN_STATUS_FAILURE;
+	}
 	if (prNetDev->dev_addr == NULL) {
 		DBGLOG(RX, WARN, "dev_addr == NULL\n");
 		return WLAN_STATUS_FAILURE;
@@ -581,6 +587,8 @@ uint32_t kalRxIndicateOnePkt(IN struct GLUE_INFO
 
 	kalTraceEvent("Rx ipid=0x%04x", GLUE_GET_PKT_IP_ID(prSkb));
 
+	if (prSkb->protocol == htons(ETH_P_PAE))
+		bl8000_join_note(BL_JOIN_EAPOL_RX, 0);
 	if (!in_interrupt())
 		netif_rx_ni(prSkb);
 	else
@@ -646,6 +654,7 @@ kalIndicateStatusAndComplete(IN struct GLUE_INFO
 		if (scan) {
 			g->bl_scan_armed = false;
 			g->prScanRequest = NULL;
+			bl8000_join_note(aborted ? BL_JOIN_ABORTED : BL_JOIN_SCAN_DONE, 0);
 			kalCfg80211ScanDone(scan, aborted);
 		}
 		GLUE_RELEASE_SPIN_LOCK(g, SPIN_LOCK_NET_DEV);
@@ -660,6 +669,8 @@ kalIndicateStatusAndComplete(IN struct GLUE_INFO
 		    event->eStatusType != ENUM_STATUS_TYPE_AUTHENTICATION)
 			return;
 		reason = ev->rAuthReq.u4Flags;
+		if (reason == PARAM_AUTH_REQUEST_GROUP_ERROR)
+			bl8000_join_note(BL_JOIN_GTK_MIC, -EBADMSG);
 		if (reason == PARAM_AUTH_REQUEST_PAIRWISE_ERROR ||
 		    reason == PARAM_AUTH_REQUEST_GROUP_ERROR)
 			cfg80211_michael_mic_failure(dev, NULL,
@@ -683,10 +694,12 @@ kalIndicateStatusAndComplete(IN struct GLUE_INFO
 		netif_carrier_off(dev);
 		ad->rWifiVar.rScanInfo.fgIsScanForFull2Partial = FALSE;
 		ad->rWifiVar.rScanInfo.u4LastFullScanTime = 0;
-		if (was_connected)
+		if (was_connected) {
+			bl8000_join_note(BL_JOIN_LOST, 0);
 			cfg80211_disconnected(dev, info ? info->u2DeauthReason : 0,
 				NULL, 0, eStatus == WLAN_STATUS_MEDIA_DISCONNECT_LOCALLY,
 				GFP_ATOMIC);
+		}
 		return;
 	}
 
@@ -699,12 +712,24 @@ kalIndicateStatusAndComplete(IN struct GLUE_INFO
 	if (eStatus == WLAN_STATUS_JOIN_FAILURE || !info || !settings) {
 		int status = target ? target->u2JoinStatus : 0;
 		const u8 *peer = target ? target->aucBSSID : NULL;
+		enum nl80211_timeout_reason reason = NL80211_TIMEOUT_UNSPECIFIED;
 
-		if (!status || status == STATUS_CODE_AUTH_TIMEOUT ||
-		    status == STATUS_CODE_ASSOC_TIMEOUT)
-			status = WLAN_STATUS_AUTH_TIMEOUT;
 		kalSetMediaStateIndicated(g, MEDIA_STATE_DISCONNECTED, ucBssIndex);
 		netif_carrier_off(dev);
+		/* The local Gen4m 0xfff* sentinels are not peer statuses.
+		 * Never manufacture a status 16 rejection when no AP replied.
+		 */
+		if (!status || status >= STATUS_CODE_JOIN_FAILURE) {
+			if (status == STATUS_CODE_AUTH_TIMEOUT)
+				reason = NL80211_TIMEOUT_AUTH;
+			else if (status == STATUS_CODE_ASSOC_TIMEOUT)
+				reason = NL80211_TIMEOUT_ASSOC;
+			bl8000_join_note(BL_JOIN_FAILED, -ETIMEDOUT);
+			cfg80211_connect_timeout(dev, peer,
+				req ? settings->aucReqIe : NULL, req, GFP_ATOMIC, reason);
+			return;
+		}
+		bl8000_join_note(BL_JOIN_FAILED, -ECONNREFUSED);
 		cfg80211_connect_result(dev, peer, req ? settings->aucReqIe : NULL,
 			req, resp ? settings->aucRspIe : NULL, resp, status, GFP_ATOMIC);
 		return;
@@ -728,6 +753,7 @@ kalIndicateStatusAndComplete(IN struct GLUE_INFO
 	if (!bss)
 		goto invalid;
 	kalSetMediaStateIndicated(g, MEDIA_STATE_CONNECTED, ucBssIndex);
+	bl8000_join_note(BL_JOIN_MEDIA, 0);
 	netif_carrier_on(dev);
 	/* cfg80211 takes ownership of the referenced BSS in both cases. */
 	if (roaming) {
@@ -747,6 +773,7 @@ kalIndicateStatusAndComplete(IN struct GLUE_INFO
 	}
 	return;
 invalid:
+	bl8000_join_note(BL_JOIN_FAILED, -EPROTO);
 	netif_carrier_off(dev);
 	kalSetMediaStateIndicated(g, MEDIA_STATE_DISCONNECTED, ucBssIndex);
 	if (was_connected)
@@ -855,10 +882,25 @@ void kalUpdateReAssocRspInfo(IN struct GLUE_INFO
 {
 	uint32_t u4IEOffset =
 		6;	/* cap_info, status_code & assoc_id */
-	uint32_t u4IELength = u4FrameBodyLen - u4IEOffset;
+	uint32_t u4IELength;
 	struct CONNECTION_SETTINGS *prConnSettings = NULL;
 
-	ASSERT(prGlueInfo);
+	if (!prGlueInfo || !pucFrameBody || u4FrameBodyLen < u4IEOffset)
+		return;
+	u4IELength = u4FrameBodyLen - u4IEOffset;
+	if (ucBssIndex >= KAL_AIS_NUM) {
+		struct P2P_ROLE_FSM_INFO *fsm;
+
+		if (!bl_role_bss(prGlueInfo, ucBssIndex))
+			return;
+		fsm = P2P_ROLE_INDEX_2_ROLE_FSM_INFO(prGlueInfo->prAdapter, 0);
+		fsm->rJoinInfo.u4BufLength = 0;
+		if (u4IELength <= sizeof(fsm->rJoinInfo.aucIEBuf)) {
+			memcpy(fsm->rJoinInfo.aucIEBuf, pucFrameBody + u4IEOffset, u4IELength);
+			fsm->rJoinInfo.u4BufLength = u4IELength;
+		}
+		return;
+	}
 
 	prConnSettings = aisGetConnSettings(
 		prGlueInfo->prAdapter,
@@ -1131,6 +1173,43 @@ void kalSendCompleteAndAwakeQueue(IN struct GLUE_INFO
 
 	ASSERT(prDev);
 
+	GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
+
+	{
+		struct BSS_INFO *prBssInfo = GET_BSS_INFO_BY_INDEX(
+					     prGlueInfo->prAdapter, ucBssIndex);
+		struct GL_P2P_INFO *prGlueP2pInfo = (struct GL_P2P_INFO *)
+						    NULL;
+		struct net_device *prNetdevice = NULL;
+
+		/* in case packet was sent after P2P device is unregistered or
+		 * the net_device was be free
+		 */
+		if (prBssInfo->eNetworkType == NETWORK_TYPE_P2P) {
+			if (prGlueInfo->prAdapter->fgIsP2PRegistered == FALSE)
+				fgIsValidDevice = FALSE;
+			else {
+				ASSERT(prBssInfo->u4PrivateData < KAL_P2P_NUM);
+				prGlueP2pInfo =
+					prGlueInfo->prP2PInfo[
+						prBssInfo->u4PrivateData];
+				if (prGlueP2pInfo) {
+					prNetdevice =
+						prGlueP2pInfo->aprRoleHandler;
+					/* The net_device may be free */
+					if ((prDev != prNetdevice)
+					    && (prDev !=
+					    prGlueP2pInfo->prDevHandler)) {
+						fgIsValidDevice = FALSE;
+						DBGLOG(TX, LOUD,
+						       "kalSendCompleteAndAwakeQueue net device deleted! ucBssIndex = %u\n",
+						       ucBssIndex);
+					}
+				}
+			}
+		}
+	}
+
 	if (fgIsValidDevice == TRUE) {
 		uint32_t u4StartTh =
 			prGlueInfo->prAdapter->rWifiVar.u4NetifStartTh;
@@ -1150,6 +1229,8 @@ void kalSendCompleteAndAwakeQueue(IN struct GLUE_INFO
 					[ucBssIndex][u2QueueIdx]));
 		}
 	}
+
+	GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
 
 	dev_kfree_skb_any((struct sk_buff *)pvPacket);
 
@@ -1721,7 +1802,9 @@ kalIoctlByBssIdx(IN struct GLUE_INFO *prGlueInfo,
 	bool timeout;
 
 	if (!g || !pfnOidHandler || !g->prAdapter || (u4InfoBufLen && !pvInfoBuf) ||
-	    u4InfoBufLen > 65535 || ucBssIndex >= KAL_AIS_NUM)
+	    u4InfoBufLen > 65535 ||
+	    (ucBssIndex >= KAL_AIS_NUM &&
+	     (pfnOidHandler != wlanoidSetMulticastList || !bl_role_bss(g, ucBssIndex))))
 		return WLAN_STATUS_INVALID_DATA;
 	if (current == READ_ONCE(g->main_thread) || down_interruptible(&g_halt_sem))
 		return WLAN_STATUS_FAILURE;
@@ -2395,6 +2478,11 @@ int main_thread(void *data)
 
 	while (TRUE) {
 
+		/*run p2p multicast list work. */
+		if (test_and_clear_bit(GLUE_FLAG_SUB_MOD_MULTICAST_BIT,
+				       &prGlueInfo->ulFlag))
+			p2pSetMulticastListWorkQueueWrapper(prGlueInfo);
+
 		if (test_bit(GLUE_FLAG_HALT_BIT, &prGlueInfo->ulFlag)
 			|| kalIsResetting()
 			) {
@@ -2419,6 +2507,19 @@ int main_thread(void *data)
 				!= 0));
 		} while (ret != 0);
 		kalTraceBegin("main_thread");
+
+		/*run p2p multicast list work. */
+		if (test_and_clear_bit(GLUE_FLAG_SUB_MOD_MULTICAST_BIT,
+				       &prGlueInfo->ulFlag))
+			p2pSetMulticastListWorkQueueWrapper(prGlueInfo);
+
+		if (test_and_clear_bit(GLUE_FLAG_FRAME_FILTER_BIT,
+				       &prGlueInfo->ulFlag)
+			&& prGlueInfo->prP2PDevInfo) {
+			/* P2p info will be null after p2p removed. */
+			p2pFuncUpdateMgmtFrameRegister(prGlueInfo->prAdapter,
+			       READ_ONCE(prGlueInfo->prP2PDevInfo->u4OsMgmtFrameFilter));
+		}
 
 		if (test_and_clear_bit(GLUE_FLAG_FRAME_FILTER_AIS_BIT,
 				       &prGlueInfo->ulFlag)) {
@@ -2676,6 +2777,8 @@ enum ENUM_PARAM_MEDIA_STATE kalGetMediaStateIndicated(
 {
 	ASSERT(prGlueInfo);
 
+	if (!prGlueInfo || ucBssIndex >= KAL_AIS_NUM)
+		return MEDIA_STATE_DISCONNECTED;
 	return prGlueInfo->eParamMediaStateIndicated[ucBssIndex];
 }
 
@@ -3392,8 +3495,10 @@ kalIndicateBssInfo(IN struct GLUE_INFO *prGlueInfo,
 		return;
 	bss = cfg80211_inform_bss_frame(w, ch, m, u4FrameLen,
 				       i4SignalStrength * 100, GFP_ATOMIC);
-	if (bss)
+	if (bss) {
+		bl8000_join_note(BL_JOIN_BSS, 0);
 		cfg80211_put_bss(w, bss);
+	}
 }
 
 /*----------------------------------------------------------------------------*/
@@ -3607,6 +3712,7 @@ void kalIndicateRxMgmtFrame(IN struct ADAPTER *prAdapter,
 	nicRxdChNumTranslate(band, &channel);
 	if (!bl8000_sta_auth_rx(dev, prSwRfb->pvHeader, prSwRfb->u2PacketLen, channel))
 		return;
+	bl8000_join_note(BL_JOIN_EXT_RX, 0);
 	freq = nicChannelNum2Freq(channel, band) / 1000;
 	signal = RCPI_TO_dBm((u8)nicRxGetRcpiValueFromRxv(prAdapter, RCPI_MODE_MAX, prSwRfb));
 	cfg80211_rx_mgmt(dev->ieee80211_ptr, freq, signal, prSwRfb->pvHeader,
@@ -4263,4 +4369,60 @@ kalSyncTimeToFW(IN struct ADAPTER *prAdapter, IN u_int8_t fgInitCmd,
 uint64_t kalGetBootTime(void)
 {
 	return div_u64(ktime_get_boot_ns(), NSEC_PER_USEC);
+}
+
+void kalClearMgmtFramesByBssIdx(IN struct GLUE_INFO
+				*prGlueInfo, IN uint8_t ucBssIndex)
+{
+	struct QUE *prCmdQue;
+	struct QUE rTempCmdQue;
+	struct QUE *prTempCmdQue = &rTempCmdQue;
+	struct QUE rReturnCmdQue;
+	struct QUE *prReturnCmdQue = &rReturnCmdQue;
+	struct QUE_ENTRY *prQueueEntry = (struct QUE_ENTRY *) NULL;
+	struct CMD_INFO *prCmdInfo = (struct CMD_INFO *) NULL;
+	struct MSDU_INFO *prMsduInfo;
+	u_int8_t fgFree;
+
+	GLUE_SPIN_LOCK_DECLARATION();
+
+	ASSERT(prGlueInfo);
+
+	QUEUE_INITIALIZE(prReturnCmdQue);
+	/* Clear pending management frames in prGlueInfo->rCmdQueue */
+	prCmdQue = &prGlueInfo->rCmdQueue;
+
+	GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
+	QUEUE_MOVE_ALL(prTempCmdQue, prCmdQue);
+	GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
+
+	QUEUE_REMOVE_HEAD(prTempCmdQue, prQueueEntry,
+			  struct QUE_ENTRY *);
+	while (prQueueEntry) {
+		prCmdInfo = (struct CMD_INFO *) prQueueEntry;
+		prMsduInfo = prCmdInfo->prMsduInfo;
+		fgFree = FALSE;
+
+		if (prCmdInfo->eCmdType == COMMAND_TYPE_MANAGEMENT_FRAME
+		    && prMsduInfo) {
+			if (prMsduInfo->ucBssIndex == ucBssIndex)
+				fgFree = TRUE;
+		}
+
+		if (fgFree) {
+			wlanReleaseCommand(prGlueInfo->prAdapter, prCmdInfo,
+					   TX_RESULT_QUEUE_CLEARANCE);
+			cmdBufFreeCmdInfo(prGlueInfo->prAdapter, prCmdInfo);
+			GLUE_DEC_REF_CNT(prGlueInfo->i4TxPendingCmdNum);
+		} else {
+			QUEUE_INSERT_TAIL(prReturnCmdQue, prQueueEntry);
+		}
+
+		QUEUE_REMOVE_HEAD(prTempCmdQue, prQueueEntry,
+				  struct QUE_ENTRY *);
+	}
+
+	GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
+	QUEUE_CONCATENATE_QUEUES_HEAD(prCmdQue, prReturnCmdQue);
+	GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
 }

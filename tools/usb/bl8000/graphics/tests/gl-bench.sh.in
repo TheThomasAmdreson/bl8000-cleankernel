@@ -1,0 +1,146 @@
+# Mock only external effects. No device nodes and no shell worker.
+id() { echo 0; }
+uname() { echo '4.19.191-bl8000-0.16 aarch64'; }
+stat() { if [ "$3" = "$bench/run" ]; then echo 0:755; else echo 0:700; fi; }
+flock() { [ "$bad" != lock ]; }
+chgrp() { :; }
+sha256sum() {
+    case "$1" in
+        -c) [ "$bad" != hash ] ;;
+        FILES.sha256) echo '@MANIFEST@  FILES.sha256' ;;
+        *) echo 'synthetic report' ;;
+    esac
+}
+phone() {
+    case "$*" in
+        release) echo 0.16 ;;
+        'wifi status') echo 'state=off grant=0 power=0 parked=0 cleanup=0' ;;
+        'modem status') echo 'lk=verified ready=0 prepared=0 grant=0 fs=0 power=0 cleanup=0' ;;
+        charger)
+            echo 'state=idle thermal_regulation=0 vbus_overvoltage=0 timer_flag=0'
+            echo 'device=sc8541 enabled=0' ;;
+        charge)
+            gen=3
+            if [ "$bad" = cable ] && [ -e "$bench/render" ]; then gen=4; fi
+            echo "lab=0 generation=$gen source=1 owner=none attach=1 online=1 detected=1 active=0 blocked=0 busy=0 off_unknown=0 wdt_inhibit=0 sourcing=0 cleanup=0 error=0 pps=0" ;;
+        'gpu limits')
+            hot=0
+            if [ "$bad" = hot ]; then hot=1; fi
+            echo "thermal_valid=1 inhibit=$hot error=0 gpu_mc=37760 hottest_mc=39192" ;;
+        'gpu start')
+            echo start >>"$bench/ops"
+            [ "$bad" != start ] || return 1
+            touch "$bench/powered"
+            phone gpu status ;;
+        'gpu stop')
+            echo stop >>"$bench/ops"
+            [ "$bad" != stop ] || return 1
+            mv "$bench/powered" "$bench/off"
+            phone gpu status ;;
+        'gpu status')
+            if [ -e "$bench/powered" ] || [ "$bad" = busy ]; then
+                khz=385000; clients=0
+                if [ "$bad" = khz ]; then khz=800000; fi
+                if [ "$bad" = leak ] && [ -f "$bench/render" ]; then clients=1; fi
+                echo "state=armed mode=min clients=$clients khz=$khz ceiling_khz=385000 error=0 cleanup_error=0 power_step=ready rail_return=pending"
+            else
+                rail=restored
+                if [ -e "$bench/off" ] && [ "$bad" = rail ];then rail=none;fi
+                echo "state=off mode=min clients=0 khz=0 error=0 cleanup_error=0 rail_return=$rail"
+            fi ;;
+        *) echo "unexpected $*" >&2; return 3 ;;
+    esac
+}
+env() {
+    [ -e "$bench/powered" ] || return 1
+    [ "$1" = -i ] || return 1
+    case "$*" in
+        *'BL_GL_SESSION=verified /usr/bin/timeout -k 9 30 /bin/sh '*"/run-gl.sh $mode") ;;
+        *) return 1 ;;
+    esac
+    access=render
+    if [ "$mode" = inspect ];then
+        access=monitor
+        echo inspect >>"$bench/ops"
+    else
+        echo render >>"$bench/ops"
+    fi
+    touch "$bench/render"
+    echo 'ignored confidential text'
+    echo 'jm_checkpoint=not-for-export'
+    echo 'jm_caps=1 arbitrary=untrusted'
+    echo 'jm_checkpoint=node'
+    echo 'jm_checkpoint=wait-node'
+    if [ "$bad" = missing ];then
+        echo "jm_init=failed access=$access step=node-timeout rc=-110 os=0 wait_ms=2000 polls=200 opened=0 configured=0 abi=0.0 bytes=0 tag=0 width=0"
+        return 1
+    fi
+    echo 'jm_checkpoint=open'
+    echo 'jm_checkpoint=version'
+    echo 'jm_checkpoint=flags'
+    [ "$bad" != timeout ] || return 124
+    echo 'jm_checkpoint=ddk'
+    echo 'jm_checkpoint=properties'
+    t=1
+    if [ "$bad" = js1 ];then t=0;fi
+    if [ "$bad" != nocaps ];then
+        echo "jm_caps=1 product=00009204 model=9204 revision=1010 shape=1 l2=2 slots=00000007 js0_fs=1 js1_cs=1 js1_t=$t"
+    fi
+    if [ "$bad" = js1 ];then
+        echo "jm_init=failed access=$access step=js1-tiler rc=-19 os=0 wait_ms=20 polls=2 opened=1 configured=1 abi=11.38 bytes=157 tag=0 width=0"
+        return 1
+    fi
+    if [ "$mode" != inspect ];then
+        echo 'jm_checkpoint=tracking'
+        echo 'jm_checkpoint=stream'
+        echo 'jm_checkpoint=epoch'
+    fi
+    if [ "$bad" = wrong-access ];then access=invalid;fi
+    gate="jm_init=ok access=$access step=ready rc=0 os=0 wait_ms=20 polls=2 opened=1 configured=1 abi=11.38 bytes=157 tag=0 width=0"
+    echo "$gate"
+    if [ "$bad" = double ];then echo "$gate";fi
+    if [ "$bad" = stage-timeout ] && [ "$mode" = probe ];then
+	    i=0
+	    while [ "$i" -lt 70 ];do
+	        echo egl_stage=frame-draw-begin
+	        i=$((i+1))
+	    done
+        echo egl_stage=egl-swap-begin
+        return 124
+    fi
+    if [ "$mode" = inspect ];then
+        if [ "$bad" = inspect-render ];then echo "bl8000_gl=ready model=G68 abi=11.38 cores=4 backend=jm";fi
+        if [ "$bad" = inspect-change ];then cp "$bench/native" "$d/native";fi
+        echo 'jm_inspect=ok stage=monitor'
+        return 0
+    fi
+    cp "$bench/native" "$d/native"
+    cp "$bench/gbm" "$d/gbm"
+    echo 'bl8000_gl=ready model=G68 abi=11.38 cores=4 backend=jm'
+    if [ "$bad" = fault ]; then
+        echo 'jm_job=failed step=event-code kind=fragment scanout=1 rc=-5 atom=1 event=00000048'
+        echo 'bl8000_gl=failed step=fragment rc=-5 submitted=1'
+    fi
+    if [ "$mode" = probe ]; then
+        echo 'egl_identity=ok egl=1.5 renderer=Mali-G68 backend=Panfrost api=GLES'
+        if [ "$bad" != pixels ]; then
+            echo 'egl_probe=ok stage=console pixels=1024 shown=5 flips=4 sequence=101 cleanup=0'
+        fi
+    else
+        echo gl_desktop=started
+        echo gl_desktop=done
+        echo 'gl_client=complete commits=8 callbacks=8'
+        echo 'gl_session=closed result=0 forced=0'
+        {
+            echo 'Using GL renderer'
+            echo 'GL version: OpenGL ES 3.1 Mesa 24.3.4'
+            echo 'GL renderer: Mali-G68 (Panfrost)'
+            if [ "$bad" = unpublished ]; then echo 'set mode failed: No data available'; fi
+            if [ "$bad" = soft ]; then echo 'GL renderer: softpipe'; fi
+        } >weston.log
+    fi
+    count=5
+    if [ "$mode" = weston ]; then count=10; fi
+    if [ "$bad" = count ]; then count=13; fi
+    echo "bl8000_gl=closed jobs=24 fragment=11 published=$count bytes=0 failed=0"
+}

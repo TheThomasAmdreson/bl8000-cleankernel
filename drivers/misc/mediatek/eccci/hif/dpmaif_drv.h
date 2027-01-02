@@ -52,7 +52,8 @@ unsigned int drv_dpmaif_ul_idle_check(void);
 
 int bl_dpmaif_banks(u32 windows[8]);
 int bl_dpmaif_claimable(void);
-int bl_dpmaif_hw_start(struct hif_dpmaif_ctrl *ctrl, const u32 windows[8]);
+int bl_dpmaif_hw_start(struct hif_dpmaif_ctrl *ctrl, const u32 windows[8],
+			bool *touched);
 int bl_dpmaif_hw_idle(void);
 int bl_dpmaif_hw_reset(struct regmap *infra);
 int bl_dpmaif_doorbell(unsigned int q, unsigned int count);

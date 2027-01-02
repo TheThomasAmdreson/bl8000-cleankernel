@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Host-only admission cases for the narrow nl80211 compatibility path.
+ * Build from the kernel's own UAPI and actual version helper. No devices,
+ * frame buffers, passwords, or simulated security protocol.
+ */
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <linux/nl80211.h>
+typedef uint32_t u32;
+#define BIT(i) (1U << (i))
+#define WLAN_AKM_SUITE_SAE 0x000fac08U
+#define WLAN_AKM_SUITE_PSK 0x000fac02U
+
+struct wireless_dev { enum nl80211_iftype iftype; };
+struct net_device { struct wireless_dev *ieee80211_ptr; };
+struct cfg80211_crypto_settings { u32 wpa_versions; int n_akm_suites; u32 akm_suites[2]; };
+struct wiphy_iftype_akm_suites { uint16_t iftypes_mask; const u32 *akm_suites; int n_akm_suites; };
+struct wiphy {
+	u32 features;
+	const struct wiphy_iftype_akm_suites *iftype_akm_suites;
+	unsigned int num_iftype_akm_suites;
+};
+struct ops { bool external_auth; };
+struct cfg80211_registered_device { struct wiphy wiphy; struct ops *ops; };
+struct header { int cmd; };
+struct genl_info {
+	struct header *genlhdr;
+	u32 *attrs[NL80211_ATTR_MAX + 1];
+	void *user_ptr[2];
+};
+static u32 nla_get_u32(const u32 *attr) { return *attr; }
+
+/* VERSION_CHECKS */
+
+int main(void)
+{
+	u32 akm[] = { WLAN_AKM_SUITE_PSK, WLAN_AKM_SUITE_SAE };
+	struct wiphy_iftype_akm_suites suites = { BIT(NL80211_IFTYPE_STATION), akm, 2 };
+	struct ops ops = { true };
+	struct cfg80211_registered_device radio = { { NL80211_FEATURE_SAE, &suites, 1 }, &ops };
+	struct wireless_dev wdev = { NL80211_IFTYPE_STATION };
+	struct net_device dev = { &wdev };
+	struct header hdr = { NL80211_CMD_CONNECT };
+	u32 flag = 1, auth = NL80211_AUTHTYPE_SAE, mfp = NL80211_MFP_REQUIRED;
+	struct genl_info info = { .genlhdr = &hdr, .user_ptr = { NULL, &dev } };
+	struct cfg80211_crypto_settings c = { NL80211_WPA_VERSION_3, 1, { WLAN_AKM_SUITE_SAE } };
+	const unsigned int needed[] = { NL80211_ATTR_SOCKET_OWNER, NL80211_ATTR_EXTERNAL_AUTH_SUPPORT,
+					NL80211_ATTR_AUTH_TYPE, NL80211_ATTR_USE_MFP };
+	unsigned int i;
+
+	info.attrs[NL80211_ATTR_SOCKET_OWNER] = &flag;
+	info.attrs[NL80211_ATTR_EXTERNAL_AUTH_SUPPORT] = &flag;
+	info.attrs[NL80211_ATTR_AUTH_TYPE] = &auth;
+	info.attrs[NL80211_ATTR_USE_MFP] = &mfp;
+	assert(NL80211_ATTR_WPA_VERSIONS == 75);
+	assert(NL80211_ATTR_SAE_PASSWORD == 277 && NL80211_ATTR_MAX == 284);
+	assert(NL80211_WPA_VERSION_3 == 4 && NL80211_WPA_VERSION_2 == 2);
+#define permitted() nl80211_external_sae_version(&radio, &info, &c)
+	for (i = 0; i < 16; ++i) {
+		c.wpa_versions = i;
+		assert(nl80211_valid_wpa_versions(i) == (i < 4));
+		assert(permitted() == (i == 4));
+	}
+	c.wpa_versions = NL80211_WPA_VERSION_3;
+	for (i = 0; i < sizeof(needed) / sizeof(needed[0]); ++i) {
+		u32 *saved = info.attrs[needed[i]];
+
+		info.attrs[needed[i]] = NULL;
+		assert(!permitted());
+		info.attrs[needed[i]] = saved;
+	}
+#define deny(field, value) do { __typeof__(field) old = (field); \
+	(field) = (value); assert(!permitted()); (field) = old; } while (0)
+	deny(mfp, NL80211_MFP_OPTIONAL);
+	deny(auth, NL80211_AUTHTYPE_OPEN_SYSTEM);
+	deny(ops.external_auth, false);
+	deny(radio.wiphy.features, 0);
+	deny(radio.wiphy.num_iftype_akm_suites, 0);
+	deny(suites.n_akm_suites, 1);
+	deny(suites.iftypes_mask, BIT(NL80211_IFTYPE_AP));
+	deny(hdr.cmd, NL80211_CMD_START_AP);
+	deny(hdr.cmd, NL80211_CMD_ASSOCIATE);
+	deny(wdev.iftype, NL80211_IFTYPE_P2P_CLIENT);
+	deny(c.akm_suites[0], WLAN_AKM_SUITE_PSK);
+	deny(c.n_akm_suites, 0);
+	deny(c.n_akm_suites, 2);
+	deny(info.attrs[NL80211_ATTR_PMK], &flag);
+	deny(info.attrs[NL80211_ATTR_SAE_PASSWORD], &flag);
+	assert(permitted());
+	return 0;
+}

@@ -169,21 +169,25 @@ int bl8000_md_register(void)
 
 static bool wdt_owned;
 
-int bl8000_md_run(void)
+int bl8000_md_run(const char **path)
 {
 	struct ccci_modem *md = ccci_md_get_modem_by_id(0);
 	const struct ccci_plat_ops *ops;
 	int ret;
 
+	*path = "entry";
+	mt6877_md_power_begin(md);
 	if (!md || bl8000_md_start_permit(0))
 		return -ENODEV;
 	if (wdt_owned)
 		return -EBUSY;
 	ops = md->hw_info->plat_ptr;
+	*path = "remap";
 	ret = ops->remap_md_reg(md);
 	if (ret)
 		return ret;
 	/* Request only for this start, keep masked until boot handoff. */
+	*path = "wdt-irq";
 	irq_set_status_flags(md->md_wdt_irq_id, IRQ_NOAUTOEN);
 	ret = request_irq(md->md_wdt_irq_id, md_cd_wdt_isr,
 			  md->md_wdt_irq_flags, "bl8000-md-wdt", md);
@@ -193,6 +197,7 @@ int bl8000_md_run(void)
 	/* Image +8ce67c..+8ce68c. Unlike the factory lifetime IRQ, this
 	 * driver must balance its wake reference on each explicit stop.
 	 */
+	*path = "wdt-wake";
 	ret = enable_irq_wake(md->md_wdt_irq_id);
 	if (ret) {
 		free_irq(md->md_wdt_irq_id, md);
@@ -200,23 +205,29 @@ int bl8000_md_run(void)
 	}
 	wdt_owned = true;
 	if (md->per_md_data.config.setting & MD_SETTING_FIRST_BOOT) {
+		*path = "handoff";
 		ccci_md_clear_smem(0, 1);
 		ret = ops->start_platform(md);
 		if (ret)
 			return ret;
 		md->per_md_data.config.setting &= ~MD_SETTING_FIRST_BOOT;
 	}
+	*path = "check-on";
 	ret = bl8000_md_start_permit(0);
-	if (!ret)
+	if (!ret) {
+		*path = "power-on";
 		ret = ops->power_on(md);
+	}
 	if (ret)
 		return ret;
 	atomic_set(&md->reset_on_going, 0);
+	*path = "release";
 	ret = ops->let_md_go(md);
 	if (ret)
 		return ret;
 	atomic_set(&md->wdt_enabled, 1);
 	enable_irq(md->md_wdt_irq_id);
+	*path = "running";
 	return bl8000_md_start_permit(0);
 }
 
@@ -247,8 +258,12 @@ int bl8000_md_stop(void)
 		}
 	}
 	ret = bl8000_hif_quiesce(0);
-	if (ret)
+	/* A masked line may still own a wake reference. That prevents
+	 * suspend and the next session but must not strand a powered MD
+	 * once all HIF workers and DMA have actually stopped. */
+	if (ret && !bl8000_hif_quiesced())
 		return ret;
+	wake_err = wake_err ?: ret;
 	ret = md->hw_info->plat_ptr->power_off(md, 0);
 	if (!ret)
 		atomic_set(&md->reset_on_going, 1);

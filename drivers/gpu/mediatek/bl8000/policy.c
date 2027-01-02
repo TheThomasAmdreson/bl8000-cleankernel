@@ -39,8 +39,11 @@ static bool bl_table_valid(const struct bl_gpu_opp *table)
 
 int bl_gpu_policy_init(struct bl_gpu_policy *policy)
 {
+	struct bl_gpu_policy next = { };
 	u32 seg, bin;
 
+	/* A refused new start must not publish the previous table. */
+	*policy = next;
 	BUILD_BUG_ON(ARRAY_SIZE(bl_table_1) != BL_GPU_MAX_OPPS);
 	BUILD_BUG_ON(ARRAY_SIZE(bl_table_2) != BL_GPU_MAX_OPPS);
 	BUILD_BUG_ON(ARRAY_SIZE(bl_table_3) != BL_GPU_MAX_OPPS);
@@ -54,32 +57,41 @@ int bl_gpu_policy_init(struct bl_gpu_policy *policy)
 		return -ENODATA;
 	switch (seg & 0xff) {
 	case 1:
-		policy->top = 4;
+		next.top = 4;
 		break;
 	case 2:
 	case 3:
 	case 4:
-		policy->top = 0;
+		next.top = 0;
 		break;
 	default:
 		return -ENODEV;
 	}
 	switch ((bin >> 14) & 3) {
 	case 0:
-		policy->opp = bl_table_1;
+	case 3:
+		/* The fourth encoding is explicit, not a fourth pointer.
+		 * +792428..+792444 selects +1da3fb0 directly. The optional
+		 * debug branch at +792bcc rejoins at +79243c (+792be8).
+		 */
+		next.opp = bl_table_1;
+		next.table_id = 1;
 		break;
 	case 1:
-		policy->opp = bl_table_3;
+		next.opp = bl_table_3;
+		next.table_id = 3;
 		break;
 	case 2:
-		policy->opp = bl_table_2;
+		next.opp = bl_table_2;
+		next.table_id = 2;
 		break;
 	default:
-		/* No speculation about unsupported silicon or missing fuses. */
 		return -ENODEV;
 	}
-	policy->prev_util = 0;
-	return bl_table_valid(policy->opp) ? 0 : -EINVAL;
+	if (!bl_table_valid(next.opp))
+		return -EINVAL;
+	*policy = next;
+	return 0;
 }
 
 /* Match the Image's integer percentages before multiplication. */
@@ -123,7 +135,7 @@ int bl_gpu_limit(struct bl_gpu_policy *policy, bool dynamic, unsigned int *cap)
 	if (!l.pbm_valid || !l.leakage_valid || !l.leakage_mw ||
 	    !l.battery_valid || l.hottest_mc >= BL_GPU_TARGET_MC)
 		dynamic = false;
-	for (i = dynamic ? policy->top : BL_GPU_FLOOR_IDX;
+	for (i = dynamic ? max(policy->top, policy->rail_top) : BL_GPU_FLOOR_IDX;
 	     i < BL_GPU_MAX_OPPS; i++) {
 		const struct bl_gpu_opp *p = &policy->opp[i];
 

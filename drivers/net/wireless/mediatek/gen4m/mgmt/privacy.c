@@ -549,6 +549,9 @@ u_int8_t secIsProtectedBss(IN struct ADAPTER *prAdapter,
 		return secEnabledInAis(prAdapter,
 			ucBssIndex);
 	}
+	else if (prBssInfo->eNetworkType == NETWORK_TYPE_P2P)
+		return kalP2PGetCipher(prAdapter->prGlueInfo,
+				       (uint8_t) prBssInfo->u4PrivateData);
 	else if (prBssInfo->eNetworkType == NETWORK_TYPE_BOW)
 		return TRUE;
 
@@ -622,6 +625,9 @@ u_int8_t secIsWepBss(IN struct ADAPTER *prAdapter,
 		    ENUM_ENCRYPTION1_ENABLED)
 			return TRUE;
 	}
+	else if (prBssInfo->eNetworkType == NETWORK_TYPE_P2P)
+		return kalP2PGetWepCipher(prAdapter->prGlueInfo,
+					  (uint8_t) prBssInfo->u4PrivateData);
 
 	return FALSE;
 }
@@ -661,8 +667,8 @@ u_int8_t secPrivacySeekForEntry(
 	ucMaxIDX = prAdapter->ucTxDefaultWlanIndex - 1;
 
 	for (i = ucStartIDX; i <= ucMaxIDX; i++) {
-	if (i % 8 == 0)
-		continue;
+		if (i % 8 == 0)
+			continue;
 		if (prWtbl[i].ucUsed
 		    && EQUAL_MAC_ADDR(prSta->aucMacAddr, prWtbl[i].aucMacAddr)
 		    && prWtbl[i].ucPairwise

@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Mock kernel objects with the real UMM constructor, SG traversal and
+ * kref release path compiled inline. No file I/O or kernel operations.
+ */
+#include <assert.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint64_t u64;
+typedef uint32_t u32;
+
+#define CONFIG_MTK_IOMMU_V2 TEST_ION
+#define CONFIG_MALI_DMA_BUF_MAP_ON_DEMAND 0
+#define CONFIG_64BIT 1
+#define IS_ENABLED(x) (x)
+#define IS_ERR_OR_NULL(x) (!(x))
+#define IS_ERR(x) (!(x))
+#define U64_MAX UINT64_MAX
+#define PAGE_SHIFT 12
+#define PAGE_SIZE (1UL << PAGE_SHIFT)
+#define PAGE_ALIGN(x) (((x) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
+#define PFN_UP(x) (PAGE_ALIGN(x) >> PAGE_SHIFT)
+#define KBASE_MEM_TYPE_IMPORTED_UMM 2
+#define KBASE_REG_IMPORT_PAD 1
+#define KBASE_REG_FREE 2
+#define KBASE_REG_GROWABLE 4
+#define KBASE_REG_GPU_NX 8
+#define KBASE_REG_PROTECTED 16
+#define KBASE_REG_ZONE_SAME_VA 32
+#define KBASE_REG_ZONE_CUSTOM_VA 64
+#define BASE_MEM_PROT_CPU_RD 128
+#define BASE_MEM_PROT_CPU_WR 256
+#define BASE_MEM_IMPORT_SHARED 1
+#define BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP 2
+#define BASE_MEM_NEED_MMAP 4
+#define BASE_MEM_CACHED_CPU 8
+#define BASE_MEM_SAME_VA 16
+#define BASE_MEM_PROTECTED 32
+#define KBASE_MEM_IMPORT_HAVE_PAGES 64
+#define KCTX_COMPAT 3
+#define DMA_BIDIRECTIONAL 0
+#define FC_PAGES 2618
+#define kfree(x) free(x)
+#define dev_warn(...) ((void)0)
+#define WARN_ON_ONCE(x) assert(!(x))
+#define WARN_ONCE(x,...) note_warning(!!(x))
+#define for_each_sg(first,sg,n,i) for ((sg)=(first),(i)=0; (i)<(n); (i)++,(sg)++)
+#define sg_dma_len(s) ((s)->bytes)
+#define sg_phys(s) ((s)->address)
+#define kbase_get_gpu_phy_pages(r) ((r)->gpu_alloc->pages)
+
+enum failure {
+	SUCCESS, MAX_SEG_64K, NO_DMA, NO_ATTACH, NO_PAGES, NO_REGION, NO_ALLOC,
+	BAD_FLAGS, NO_MAPPING, SHORT_SG,
+#if TEST_ION
+	NO_CLIENT, NO_HANDLE, REJECT_JM,
+#endif
+	CASES
+};
+
+struct scatterlist { u64 address; u32 bytes; };
+struct sg_table { int nents; struct scatterlist *sgl; };
+struct dma_buf { u64 size; };
+struct dma_buf_attachment { int unused; };
+struct ion_handle { int unused; };
+struct device { int dev, client; };
+struct kbase_device { int *dev, *client; };
+struct kbase_context {
+	struct kbase_device *kbdev;
+	int reg_rbtree_same, reg_rbtree_custom;
+};
+struct tagged_addr { uint64_t value; };
+struct kbase_mem_phy_alloc {
+	int type, refs;
+	size_t nents;
+	struct tagged_addr *pages;
+	struct {
+		struct {
+			struct sg_table *sgt;
+			struct dma_buf *dma_buf;
+			struct dma_buf_attachment *dma_attachment;
+			struct kbase_context *kctx;
+			int current_mapping_usage_count;
+			bool need_sync;
+			struct ion_handle *ion_handle;
+			int *ion_client;
+		} umm;
+	} imported;
+};
+struct kbase_va_region {
+	struct kbase_mem_phy_alloc *cpu_alloc, *gpu_alloc;
+	u64 flags, nr_pages, extension;
+};
+static struct {
+	enum failure cause;
+	int get, attach, map, usage, alloc, warnings, locks, ion, mapped, counted;
+	struct dma_buf buf;
+	struct dma_buf_attachment attachment;
+	struct sg_table table;
+	struct scatterlist sg[164];
+	struct ion_handle handle;
+	struct device dev;
+} f;
+static bool bl8000_stream_buffer(const struct dma_buf *d);
+
+static bool note_warning(bool v)
+{
+	if (v)
+		f.warnings++;
+	return v;
+}
+static struct tagged_addr as_tagged(uint64_t n)
+{
+	return (struct tagged_addr){ .value = n };
+}
+static bool kbase_ctx_flag(struct kbase_context *ctx, int t)
+{
+	assert(ctx && t == KCTX_COMPAT);
+	return false;
+}
+static struct dma_buf *dma_buf_get(int fd)
+{
+	assert(fd == 13 && !f.get);
+	if (f.cause == NO_DMA)
+		return NULL;
+	f.get++;
+	return &f.buf;
+}
+static void dma_buf_put(struct dma_buf *b)
+{
+	assert(b == &f.buf && !f.attach && f.get == 1);
+	f.get--;
+}
+static struct dma_buf_attachment *dma_buf_attach(struct dma_buf *b, int *d)
+{
+	assert(b == &f.buf && f.get && !f.attach && d == &f.dev.dev);
+	if (f.cause == NO_ATTACH)
+		return NULL;
+	f.attach++;
+	return &f.attachment;
+}
+static void dma_buf_detach(struct dma_buf *b, struct dma_buf_attachment *a)
+{
+	assert(b == &f.buf && a == &f.attachment && f.attach == 1);
+	assert(!f.map && !f.usage);
+	f.attach--;
+}
+static struct sg_table *dma_buf_map_attachment(struct dma_buf_attachment *a, int d)
+{
+	assert(a == &f.attachment && f.attach && !f.map && d == DMA_BIDIRECTIONAL);
+	if (f.cause == NO_MAPPING)
+		return NULL;
+	f.mapped++;
+	f.map++;
+	return &f.table;
+}
+static void dma_buf_unmap_attachment(struct dma_buf_attachment *a, struct sg_table *s, int d)
+{
+	assert(f.map == 1 && a == &f.attachment && s == &f.table && d == DMA_BIDIRECTIONAL);
+	f.map--;
+}
+static void kbase_add_dma_buf_usage(struct kbase_context *c, struct kbase_mem_phy_alloc *a)
+{
+	assert(a && a->nents == FC_PAGES && c && !f.usage && f.map);
+	f.usage++;
+	f.counted++;
+}
+static void kbase_remove_dma_buf_usage(struct kbase_context *c, struct kbase_mem_phy_alloc *a)
+{
+	assert(a && c && f.usage == 1);
+	f.usage--;
+}
+
+#if TEST_ION
+#define ION_MM_CONFIG_BUFFER 1
+#define ION_CMD_MULTIMEDIA 2
+#define ION_ERROR_CONFIG_CONFLICT 4
+#define M4U_PORT_GPU 7
+struct ion_mm_data {
+	int mm_cmd;
+	struct { struct ion_handle *kernel_handle; int module_id, security, coherent; } config_buffer_param;
+};
+static int ion_config_lock;
+static void mutex_lock(int *m) { assert(m == &ion_config_lock && !f.locks); f.locks++; }
+static void mutex_unlock(int *m) { assert(m == &ion_config_lock && f.locks == 1); f.locks--; }
+static struct ion_handle *ion_import_dma_buf(int *client, struct dma_buf *b)
+{
+	assert(client == &f.dev.client && b == &f.buf && !f.ion);
+	if (f.cause == NO_HANDLE)
+		return NULL;
+	f.ion++;
+	return &f.handle;
+}
+static void ion_free(int *client, struct ion_handle *h)
+{
+	assert(client == &f.dev.client && h == &f.handle && f.ion == 1);
+	f.ion--;
+}
+static int ion_kernel_ioctl(int *client, int req, unsigned long value)
+{
+	struct ion_mm_data *d = (struct ion_mm_data *)value;
+	assert(f.locks && client == &f.dev.client && req == ION_CMD_MULTIMEDIA);
+	assert(d->config_buffer_param.kernel_handle == &f.handle);
+	assert(!d->config_buffer_param.security && !d->config_buffer_param.coherent);
+	return f.cause == REJECT_JM ? -EINVAL : 0;
+}
+#endif
+
+static struct kbase_va_region *kbase_alloc_free_region(int *tree, u64 base, u64 pages, u64 zone)
+{
+	struct kbase_va_region *r;
+	assert(*tree == 1 && base == 0 && pages == FC_PAGES && zone == KBASE_REG_ZONE_SAME_VA);
+	if (f.cause == NO_REGION)
+		return NULL;
+	r = calloc(1,sizeof(*r));
+	assert(r);
+	r->nr_pages = pages;
+	r->flags = KBASE_REG_FREE | KBASE_REG_GROWABLE;
+	return r;
+}
+static int get_umm_memory_group_id(struct kbase_context *ctx, struct dma_buf *buf)
+{
+	assert(ctx && buf == &f.buf);
+	return 0;
+}
+static struct kbase_mem_phy_alloc *kbase_alloc_create(struct kbase_context *ctx,
+						      size_t pages, int type, int group)
+{
+	struct kbase_mem_phy_alloc *a;
+	assert(ctx && !group && pages == FC_PAGES && type == KBASE_MEM_TYPE_IMPORTED_UMM);
+	if (f.cause == NO_ALLOC)
+		return NULL;
+	a = calloc(1, sizeof(*a));
+	assert(a);
+	a->pages = calloc(pages, sizeof(*a->pages));
+	assert(a->pages);
+	a->type = type;
+	a->refs = 1;
+	f.alloc++;
+	return a;
+}
+static struct kbase_mem_phy_alloc *kbase_mem_phy_alloc_get(struct kbase_mem_phy_alloc *a)
+{
+	assert(a->refs == 1);
+	a->refs++;
+	return a;
+}
+static int kbase_update_region_flags(struct kbase_context *kctx,
+				      struct kbase_va_region *reg, u64 flags)
+{
+	assert(kctx && reg && (flags & BASE_MEM_NEED_MMAP));
+	return f.cause == BAD_FLAGS ? -EINVAL : 0;
+}
+static void kbase_mem_phy_alloc_put(struct kbase_mem_phy_alloc *alloc)
+{
+	assert(alloc->refs > 0);
+	if (--alloc->refs)
+		return;
+	switch (alloc->type) {
+	/* PUT */
+	default: assert(0);
+	}
+	f.alloc--;
+	free(alloc->pages);
+	free(alloc);
+}
+
+static bool gbm;
+static bool bl8000_stream_buffer(const struct dma_buf *d)
+{
+	return gbm && d == &f.buf;
+}
+/* MAP */
+/* GET */
+
+static void fixture(enum failure cause)
+{
+	struct kbase_device device = { .dev = &f.dev.dev, .client = &f.dev.client };
+	struct kbase_context ctx = { .kbdev = &device, .reg_rbtree_same = 1 };
+	struct kbase_va_region *buf;
+	u64 pages = 0, flags = BASE_MEM_SAME_VA | BASE_MEM_IMPORT_SHARED;
+	unsigned int chunk = cause == MAX_SEG_64K ? 16 : FC_PAGES;
+	unsigned int n = FC_PAGES - (cause == SHORT_SG);
+	const uint64_t start = UINT64_C(0x68000000);
+	bool success = cause == SUCCESS || cause == MAX_SEG_64K;
+
+	memset(&f,0,sizeof(f));
+	f.cause = cause;
+#if TEST_ION
+	if (cause == NO_CLIENT)
+		device.client = NULL;
+#endif
+	f.buf.size = cause == NO_PAGES ? 0 : (u64)FC_PAGES * PAGE_SIZE;
+	f.table.sgl = f.sg;
+	for (unsigned int i = 0; i < n; i += chunk) {
+		struct scatterlist *s;
+		assert(f.table.nents < 164);
+		s = &f.sg[f.table.nents++];
+		s->address = start + i * PAGE_SIZE;
+		s->bytes = (n - i > chunk ? chunk : n - i) * PAGE_SIZE;
+	}
+	buf = kbase_mem_from_umm(&ctx, 13, &pages, &flags, 0);
+	assert(!!buf == success);
+	assert(f.warnings == (cause == SHORT_SG ? 1 : 0));
+	if (success) {
+		assert((flags & BASE_MEM_NEED_MMAP) && !(flags & BASE_MEM_SAME_VA));
+		assert((flags & BASE_MEM_CACHED_CPU) && (flags & KBASE_MEM_IMPORT_HAVE_PAGES));
+		assert(f.usage == 1 && f.alloc == 1 && f.map == 1 && pages == FC_PAGES);
+		assert(buf->gpu_alloc == buf->cpu_alloc && buf->gpu_alloc->refs == 2);
+		assert(!(buf->flags & KBASE_REG_GROWABLE) && (buf->flags & KBASE_REG_GPU_NX));
+		for (size_t i = 0; i < FC_PAGES; ++i)
+			assert(buf->gpu_alloc->pages[i].value == start + i * PAGE_SIZE);
+		kbase_mem_phy_alloc_put(buf->cpu_alloc);
+		kbase_mem_phy_alloc_put(buf->gpu_alloc);
+		free(buf);
+	}
+	assert(f.mapped == (success || cause == SHORT_SG));
+	assert(f.counted == success);
+	assert(!f.usage && !f.alloc && !f.map && !f.get && !f.attach && !f.ion && !f.locks);
+}
+
+static void stream(void)
+{
+	struct kbase_device device = { .dev=&f.dev.dev, .client=&f.dev.client };
+	struct kbase_context ctx = { .kbdev=&device, .reg_rbtree_same=1 };
+	struct kbase_va_region *buf;
+	const u64 attrs[] = { 0, BASE_MEM_PROT_CPU_RD, BASE_MEM_PROT_CPU_WR,
+			BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP, 0 };
+
+	gbm = true;
+	for (unsigned i=0; i<sizeof(attrs)/sizeof(attrs[0]); i++) {
+		u64 pages=0, flags=BASE_MEM_IMPORT_SHARED | attrs[i];
+
+		memset(&f,0,sizeof(f));
+		f.buf.size=(u64)FC_PAGES * PAGE_SIZE;
+		buf=kbase_mem_from_umm(&ctx,13,&pages,&flags,i==4);
+		assert(!!buf == !i && !f.map && !f.counted && !f.mapped);
+		if (buf) {
+			assert(pages==FC_PAGES && f.attach==1);
+			assert((flags&BASE_MEM_NEED_MMAP) && !(flags&KBASE_MEM_IMPORT_HAVE_PAGES));
+			assert(!buf->gpu_alloc->imported.umm.current_mapping_usage_count);
+			kbase_mem_phy_alloc_put(buf->cpu_alloc);
+			kbase_mem_phy_alloc_put(buf->gpu_alloc);
+			free(buf);
+		}
+		assert(!f.usage && !f.alloc && !f.map && !f.get && !f.attach && !f.ion && !f.locks);
+	}
+	gbm = false;
+}
+
+int main(void)
+{
+	stream();
+	for (int c = 0; c < CASES; ++c)
+		fixture((enum failure)c);
+	printf("UMM lifecycle model: %d cases, ION=%d, 1 and 164 SG entries. No device opened.\n",
+	       CASES, TEST_ION);
+	return 0;
+}

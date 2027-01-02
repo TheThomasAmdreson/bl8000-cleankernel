@@ -1538,6 +1538,14 @@ void scanParsingRnrElement(IN struct ADAPTER *prAdapter,
 			prScanParam->eMsgId = prAdapterScanParam->eMsgId;
 			prScanParam->fgIsScanV2 =
 				prAdapterScanParam->fgIsScanV2;
+			prScanParam->fgFindSpecificDev =
+				prAdapterScanParam->fgFindSpecificDev;
+			COPY_MAC_ADDR(prScanParam->aucDiscoverDevAddr,
+				prAdapterScanParam->aucDiscoverDevAddr);
+			prScanParam->fgIsDevType =
+				prAdapterScanParam->fgIsDevType;
+			prScanParam->rDiscoverDevType =
+				prAdapterScanParam->rDiscoverDevType;
 
 			/* Init value = CFG_SCAN_OOB_MAX_NUM, if init value = 0
 			*  will let FW confuse to match SSID ind 0.
@@ -2445,6 +2453,15 @@ struct BSS_DESC *scanAddToBssDesc(IN struct ADAPTER *prAdapter,
 					(struct IE_WFA_OSEN *)pucIE,
 						&prBssDesc->rRSNInfo)))
 				prBssDesc->fgIEOsen = TRUE;
+			if (prAdapter->fgIsP2PRegistered) {
+				if ((p2pFuncParseCheckForP2PInfoElem(
+					prAdapter, pucIE, &ucOuiType))
+					&& (ucOuiType
+					== VENDOR_OUI_TYPE_P2P)) {
+					prBssDesc->fgIsP2PPresent
+						= TRUE;
+				}
+			}
 			if (pucIE[1] >= 4 &&
 			    kalMemCmp(pucIE + 2, "\x50\x6f\x9a\x16", 4) == 0) {
 				struct IE_MBO_OCE *mbo =
@@ -3151,6 +3168,10 @@ uint32_t scanProcessBeaconAndProbeResp(IN struct ADAPTER *prAdapter,
 				}
 			}
 		}
+		if (prAdapter->fgIsP2PRegistered) {
+			scanP2pProcessBeaconAndProbeResp(prAdapter, prSwRfb,
+				&rStatus, prBssDesc, prWlanBeaconFrame);
+		}
 	}
 
 	return rStatus;
@@ -3743,6 +3764,8 @@ void scanInsertBssDescToList(IN struct LINK *prBSSDescList,
 			/* This will reset the link relationship */
 			kalMemZero(prBssDesc, sizeof(struct BSS_DESC));
 
+			LINK_INITIALIZE(&(prBssDesc->rP2pDeviceList));
+			prBssDesc->fgIsP2PPresent = FALSE;
 		}
 
 		/* Insert this BSS Desc to the BSS Desc list */

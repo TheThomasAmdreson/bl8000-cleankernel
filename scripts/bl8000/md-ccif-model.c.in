@@ -1,0 +1,235 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Arch host. No hardware mappings, image input or real IRQ registration. */
+#include <assert.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <limits.h>
+#ifndef EREMOTEIO
+/* Linux include/uapi/asm-generic/errno.h, absent on Darwin hosts. */
+#define EREMOTEIO 121
+#endif
+#define smp_store_release(p, v) (*(p) = (v))
+#define smp_load_acquire(p) (*(p))
+#include <stdio.h>
+#include <string.h>
+
+#define BIT(i) (1U << (i))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define READ_ONCE(a) (a)
+#define WRITE_ONCE(a, b) ((a) = (b))
+#define time_after_eq(a,b) ((long)((a) - (b)) >= 0)
+#define lockdep_assert_held(x) ((void)0)
+#define HS_TIMEOUT 7500UL
+#define PROBE_READY_TIMEOUT 1250UL
+#define MD_INIT_CHK_ID 0x5555ffffU
+enum {
+	MD_INIT_START_BOOT, MD_EX, MD_EX_REC_OK, MD_EX_PASS, CCCI_DRV_VER_ERROR,
+	C2K_HB_MSG, C2K_CCISM_SHM_INIT_ACK, C2K_STATUS_IND_MSG, C2K_STATUS_QUERY_MSG,
+	MD_SW_MD1_TX_POWER_REQ = 0x110, MD_GET_BATTERY_INFO = 0x105,
+};
+enum { BOOT_WAITING_FOR_HS1 = 2, BOOT_WAITING_FOR_HS2, READY };
+struct ccci_header { unsigned int data[2], reserved; };
+struct sk_buff { struct ccci_header *data; unsigned int len; };
+struct modem { struct { bool dtr_state; } per_md_data; };
+
+static struct modem modem, *modem_sys[] = { &modem };
+static int state, timeout_work, rejected, sends, replies;
+static int start_error, system_error;
+static bool ccif_probe, data_grant, pending_poll, late_prepare, late_send;
+static unsigned long deadline, jiffies, boots;
+static const char *stage;
+#define system_wq 1
+#define atomic_inc(ptr) (++*(ptr))
+static void mod_delayed_work(int wq, int *job, unsigned long period)
+{
+	assert(wq && job == &timeout_work && period);
+	(*job)++;
+}
+static void cancel_delayed_work(int *job) { *job = 0; }
+
+/* TRACE */
+/* DEADLINE */
+
+static int bl8000_md_start_permit(int id)
+{
+	assert(!id);
+	return phase_expired() ? -ETIMEDOUT : start_error;
+}
+static int mt6877_md_runtime_ready(struct modem *md)
+{
+	assert(md == &modem);
+	return bl8000_md_start_permit(0);
+}
+static int transition(int next) { state = next; return 0; }
+static int ccci_md_prepare_runtime_data(int id, void *data, unsigned int bytes)
+{
+	assert(!id && data && bytes);
+	if (late_prepare)
+		jiffies = deadline;
+	return 0;
+}
+static int ccci_md_send_runtime_data(int id)
+{
+	assert(!id && state == BOOT_WAITING_FOR_HS2 && !phase_expired());
+	sends++;
+	if (late_send)
+		jiffies = deadline;
+	return 0;
+}
+static int bl8000_md_system(struct sk_buff *skb)
+{
+	assert(skb);
+	return -EOPNOTSUPP;
+}
+static int bl8000_md_system_reply(unsigned int which)
+{
+	assert(state == READY && !(ccif_probe && data_grant) && !phase_expired());
+	assert(which == MD_SW_MD1_TX_POWER_REQ || which == MD_GET_BATTERY_INFO);
+	replies++;
+	return system_error;
+}
+static bool bl8000_md_scp_available(void) { return false; }
+static int bl8000_md_scp_ack(unsigned int arg) { (void)arg; return -EPROTO; }
+
+/* CONTROL */
+
+enum { CCIF_HIF_ID = 1, DPMAIF_HIF_ID };
+struct bl_hif_hw { int irq[2]; void *pending_wake[2]; };
+static struct bl_hif_hw links[3];
+static int wake_error, fails, freed[3], cookies[3];
+static int disable_irq_wake(int irq)
+{
+	assert(irq >= 0 && irq < 3 && !freed[irq]);
+	return (fails & BIT(irq)) ? -EIO : 0;
+}
+static void free_irq(int irq, void *data)
+{
+	assert(data == &cookies[irq] && !freed[irq]);
+	freed[irq]++;
+}
+
+/* WAKE */
+
+static void begin(void)
+{
+	memset(&probe_trace, 0, sizeof(probe_trace));
+	stage = "wait-hs1";
+	state = BOOT_WAITING_FOR_HS1;
+	deadline = 50;
+	jiffies = 10;
+	ccif_probe = true;
+	hs_timed = true;
+	data_grant = late_prepare = late_send = false;
+	start_error = system_error = sends = replies = timeout_work = 0;
+	boots = 0;
+}
+static int hs(bool first)
+{
+	struct ccci_header h = { .reserved = first ? MD_INIT_CHK_ID : 0 };
+	struct sk_buff s = { &h, sizeof(h) };
+
+	return control(&s);
+}
+static int sys(unsigned int which)
+{
+	struct ccci_header h = { .data = { 0, which } };
+	struct sk_buff s = { &h, sizeof(h) };
+
+	return system_message(&s);
+}
+
+int main(void)
+{
+	begin();
+	assert(!sys(MD_SW_MD1_TX_POWER_REQ) && !sys(MD_SW_MD1_TX_POWER_REQ));
+	assert(probe_trace.early_sys == 1 && !replies);
+	assert(sys(0x99) == -EOPNOTSUPP);
+	assert(!hs(true) && sends == 1 && !replies);
+	assert(!sys(MD_GET_BATTERY_INFO) && probe_trace.early_sys == 3);
+	assert(!hs(false) && boots == 1 && replies == 2);
+	assert(probe_trace.hs1 && probe_trace.reply && probe_trace.hs2);
+	assert(probe_trace.sys_sent == 3 && !strcmp(stage, "ready"));
+	assert(deadline == jiffies + PROBE_READY_TIMEOUT);
+	assert(hs(false) == -EPROTO && replies == 2);
+
+	begin();
+	jiffies = deadline;
+	assert(hs(true) == -ETIMEDOUT && !sends && !timeout_work);
+	begin();
+	late_prepare = true;
+	assert(hs(true) == -ETIMEDOUT && !sends && deadline == 50);
+	begin();
+	late_send = true;
+	assert(hs(true) == -ETIMEDOUT && sends == 1 && deadline == 50);
+	begin();
+	assert(!hs(true));
+	jiffies = deadline;
+	assert(hs(false) == -ETIMEDOUT && !boots && !replies);
+	begin();
+	assert(!hs(true) && !sys(MD_GET_BATTERY_INFO));
+	system_error = -EIO;
+	assert(hs(false) == -EIO && !probe_trace.sys_sent && !boots && replies == 1);
+	begin();
+	assert(!hs(true) && !sys(MD_SW_MD1_TX_POWER_REQ));
+	start_error = -ECANCELED;
+	assert(hs(false) == -ECANCELED && !replies && !boots);
+	begin();
+	jiffies = ULONG_MAX - 5;
+	deadline = 9;
+	assert(!phase_expired());
+	assert(!hs(true) && !hs(false) && !replies);
+	for (int ip = 0; ip <= 1; ++ip) {
+		begin();
+		ccif_probe = false;
+		data_grant = ip;
+		hs_timed = false;
+		jiffies = deadline + 1;
+		assert(!phase_expired() && !next_phase_timeout(HS_TIMEOUT));
+		assert(!sys(MD_GET_BATTERY_INFO) && !replies);
+		assert(!hs(true) && !sys(MD_SW_MD1_TX_POWER_REQ) && !replies);
+		assert(sys(0x99) == -EOPNOTSUPP);
+		assert(!sys(MD_GET_BATTERY_INFO) && probe_trace.early_sys == 3);
+		assert(!hs(false) && !timeout_work && !hs_timed && boots == 1);
+		assert(probe_trace.hs1 && probe_trace.reply && probe_trace.hs2);
+		assert(probe_trace.sys_sent == 3 && replies == 2);
+		assert(!reply_after_hs2() && replies == 2);
+		jiffies = deadline;
+		assert(!phase_expired() && hs(false) == -EPROTO);
+		begin();
+		ccif_probe = false;
+		data_grant = ip;
+		late_send = true;
+		assert(hs(true) == -ETIMEDOUT && sends == 1 && !timeout_work);
+		begin();
+		ccif_probe = false;
+		data_grant = ip;
+		assert(!hs(true) && !sys(MD_GET_BATTERY_INFO));
+		jiffies = deadline;
+		assert(hs(false) == -ETIMEDOUT && !boots && !replies);
+		begin();
+		ccif_probe = false;
+		data_grant = ip;
+		assert(!hs(true) && !sys(MD_SW_MD1_TX_POWER_REQ));
+		system_error = -EIO;
+		assert(hs(false) == -EIO && !boots && !probe_trace.sys_sent);
+	}
+	begin();
+	data_grant = true;
+	assert(!hs(true) && hs(false) == -EPROTO && !boots);
+
+	links[1].irq[0] = 0;
+	links[1].irq[1] = 1;
+	links[2].irq[0] = 2;
+	fails = BIT(0) | BIT(2);
+	bl_hif_free_irq(&links[1], 0, &cookies[0]);
+	bl_hif_free_irq(&links[1], 1, &cookies[1]);
+	bl_hif_free_irq(&links[2], 0, &cookies[2]);
+	assert(wake_error == -EIO && !freed[0] && freed[1] && !freed[2]);
+	fails = BIT(2);
+	assert(retry_wake_release() == -EIO && freed[0] && !freed[2]);
+	fails = 0;
+	assert(!retry_wake_release() && !wake_error && freed[2]);
+	assert(!retry_wake_release() && freed[0] == 1 && freed[1] == 1 && freed[2] == 1);
+	puts("CCIF deadlines, early board requests and wake ownership OK");
+	return 0;
+}

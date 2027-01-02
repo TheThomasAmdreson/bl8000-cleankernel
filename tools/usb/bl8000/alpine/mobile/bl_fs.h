@@ -4,6 +4,7 @@
 
 #include <stdint.h>
 #include <sys/types.h>
+#include "../../../../../include/uapi/linux/bl8000-nvdata.h"
 
 #define BL_FS_INIT { .fd = -1 }
 
@@ -16,7 +17,13 @@ struct bl_fs {
 	int fd, error, last_result;
 	pid_t owner;
 	uint64_t packets, requests, responses, denied, missing, unsupported;
+	/* Once per decoded operation, including refusals. No names or bytes. */
+	uint64_t nv_write_ops, protect_ops, protect_write_ops;
+	uint32_t first_failed_op;
+	int first_failed_result;
 	unsigned int nv_indexed, nv_fetched;
+	/* Immutable failure labels survive the release of private_data. */
+	struct bl_nv_status nv;
 	struct bl_fs_private *private_data;
 };
 

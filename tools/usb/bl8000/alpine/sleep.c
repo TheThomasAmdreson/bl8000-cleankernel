@@ -183,7 +183,7 @@ static const char *sleep_blocker(void)
 	int ret;
 
 	/* A build without MD1 has no state node. A failed or truncated
-	 * read of a present node is not permission to drop the STA session.
+	 * read of a present node gives no permission to drop the active role.
 	 * The PM notifier still covers a prepare racing either check.
 	 */
 	ret = read_one("/sys/kernel/bl8000_md/state", status, sizeof(status));
@@ -238,9 +238,9 @@ static int freeze_once(const char *request, bool once, bool *submitted)
 	size_t i = 0;
 	int ret, wlan;
 
-	/* Drop only the explicitly joined STA session. WMT parks and
-	 * restores radio power in the kernel. Never retain a profile or
-	 * let a supplied user credential initiate a second association.
+	/* Drain the active owner and its routes, leases and rules first.
+	 * WMT restores radio power only. No user credential, AP or Direct
+	 * group is retained for automatic reconnection.
 	 */
 	if (read_one(POLICY, now, sizeof(now)) || strcmp(request, now) ||
 	    !dark() || !ready() || getppid() != 1)

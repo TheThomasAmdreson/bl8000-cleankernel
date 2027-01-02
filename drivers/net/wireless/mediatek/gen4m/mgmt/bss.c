@@ -107,6 +107,94 @@ const uint8_t *apucNetworkOpMode[] = {
 	(uint8_t *) "NAN"
 };
 
+struct APPEND_VAR_IE_ENTRY txBcnIETable[] = {
+	{(ELEM_HDR_LEN + (RATE_NUM_SW - ELEM_MAX_LEN_SUP_RATES)), NULL,
+	 bssGenerateExtSuppRate_IE}	/* 50 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_ERP), NULL,
+	   rlmRspGenerateErpIE}	/* 42 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_HT_CAP), NULL,
+	   rlmRspGenerateHtCapIE}	/* 45 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_HT_OP), NULL,
+	   rlmRspGenerateHtOpIE}	/* 61 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_OBSS_SCAN), NULL,
+	   rlmRspGenerateObssScanIE}	/* 74 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_EXT_CAP), NULL,
+	   rlmRspGenerateExtCapIE}	/* 127 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_WPA), NULL,
+	   rsnGenerateWpaNoneIE}	/* 221 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_WMM_PARAM), NULL,
+	   mqmGenerateWmmParamIE}	/* 221 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_WPA), NULL,
+	   rsnGenerateWPAIE}	/* 221 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_RSN), NULL,
+	   rsnGenerateRSNIE}	/* 48 */
+	, {0, p2pFuncCalculateP2p_IELenForBeacon,
+	   p2pFuncGenerateP2p_IEForBeacon}	/* 221 */
+	, {0, p2pFuncCalculateWSC_IELenForBeacon,
+	   p2pFuncGenerateWSC_IEForBeacon}	/* 221 */
+	, {0, p2pFuncCalculateP2P_IE_NoA,
+	   p2pFuncGenerateP2P_IE_NoA}	/* 221 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_VHT_CAP), NULL,
+	   rlmRspGenerateVhtCapIE}	/*191 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_VHT_OP), NULL,
+	   rlmRspGenerateVhtOpIE}	/*192 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_TPE), NULL,
+	   rlmGenerateVhtTPEIE}	/* 195 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_VHT_OP_MODE_NOTIFICATION), NULL,
+	   rlmRspGenerateVhtOpNotificationIE}	/*199 */
+	, {0, heRlmCalculateHeCapIELen,
+	   heRlmRspGenerateHeCapIE}    /* 255, EXT 35 */
+	, {0, heRlmCalculateHeOpIELen,
+	   heRlmRspGenerateHeOpIE}      /* 255, EXT 36 */
+	, {(ELEM_HDR_LEN + ELEM_MIN_LEN_MTK_OUI), NULL,
+	   rlmGenerateMTKOuiIE}	/* 221 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_RSN), NULL,
+	   rsnGenerateRSNXIE}	/* 244 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_WPA), NULL,
+	   rsnGenerateOWEIE}
+};
+
+struct APPEND_VAR_IE_ENTRY txProbRspIETable[] = {
+	{(ELEM_HDR_LEN + (RATE_NUM_SW - ELEM_MAX_LEN_SUP_RATES)), NULL,
+	 bssGenerateExtSuppRate_IE}	/* 50 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_ERP), NULL,
+	   rlmRspGenerateErpIE}	/* 42 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_HT_CAP), NULL,
+	   rlmRspGenerateHtCapIE}	/* 45 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_HT_OP), NULL,
+	   rlmRspGenerateHtOpIE}	/* 61 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_WPA), NULL,
+	   rsnGenerateWPAIE}	/* 221 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_RSN), NULL,
+	   rsnGenerateRSNIE}	/* 48 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_OBSS_SCAN), NULL,
+	   rlmRspGenerateObssScanIE}	/* 74 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_EXT_CAP), NULL,
+	   rlmRspGenerateExtCapIE}	/* 127 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_WPA), NULL,
+	   rsnGenerateWpaNoneIE}	/* 221 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_WMM_PARAM), NULL,
+	   mqmGenerateWmmParamIE}	/* 221 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_VHT_CAP), NULL,
+	   rlmRspGenerateVhtCapIE}	/*191 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_VHT_OP), NULL,
+	   rlmRspGenerateVhtOpIE}	/*192 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_TPE), NULL,
+	   rlmGenerateVhtTPEIE}	/* 195 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_VHT_OP_MODE_NOTIFICATION), NULL,
+	   rlmRspGenerateVhtOpNotificationIE}	/*199 */
+	, {0, heRlmCalculateHeCapIELen,
+	   heRlmRspGenerateHeCapIE}    /* 255, EXT 35 */
+	, {0, heRlmCalculateHeOpIELen,
+	   heRlmRspGenerateHeOpIE}      /* 255, EXT 36 */
+	, {(ELEM_HDR_LEN + ELEM_MIN_LEN_MTK_OUI), NULL,
+	   rlmGenerateMTKOuiIE}	/* 221 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_RSN), NULL,
+	   rsnGenerateRSNXIE}	/* 244 */
+	, {(ELEM_HDR_LEN + ELEM_MAX_LEN_WPA), NULL,
+	   rsnGenerateOWEIE}
+};
+
 /******************************************************************************
  *                           P R I V A T E   D A T A
  ******************************************************************************
@@ -582,6 +670,1067 @@ bssSendQoSNullFrame(IN struct ADAPTER *prAdapter,
 
 }				/* end of bssSendQoSNullFrame() */
 
+/*---------------------------------------------------------------------------*/
+/* Routines for both IBSS(AdHoc) and BSS(AP)                                 */
+/*---------------------------------------------------------------------------*/
+/*---------------------------------------------------------------------------*/
+/*!
+ * @brief This function is used to generate Information Elements of Extended
+ *        Support Rate
+ *
+ * @param[in] prAdapter      Pointer to the Adapter structure.
+ * @param[in] prMsduInfo     Pointer to the composed MSDU_INFO_T.
+ *
+ * @return (none)
+ */
+/*---------------------------------------------------------------------------*/
+void bssGenerateExtSuppRate_IE(IN struct ADAPTER *prAdapter,
+			       IN struct MSDU_INFO *prMsduInfo)
+{
+	struct BSS_INFO *prBssInfo;
+	uint8_t *pucBuffer;
+	uint8_t ucExtSupRatesLen;
+
+	prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter, prMsduInfo->ucBssIndex);
+	pucBuffer =
+	    (uint8_t *) ((unsigned long)prMsduInfo->prPacket +
+			 (unsigned long)prMsduInfo->u2FrameLength);
+
+	if (prBssInfo->ucAllSupportedRatesLen > ELEM_MAX_LEN_SUP_RATES)
+
+		ucExtSupRatesLen =
+		    prBssInfo->ucAllSupportedRatesLen - ELEM_MAX_LEN_SUP_RATES;
+	else
+		ucExtSupRatesLen = 0;
+
+	/* Fill the Extended Supported Rates element. */
+	if (ucExtSupRatesLen) {
+
+		EXT_SUP_RATES_IE(pucBuffer)->ucId = ELEM_ID_EXTENDED_SUP_RATES;
+		EXT_SUP_RATES_IE(pucBuffer)->ucLength = ucExtSupRatesLen;
+
+		kalMemCopy(EXT_SUP_RATES_IE(pucBuffer)->aucExtSupportedRates,
+			   &prBssInfo->aucAllSupportedRates
+			   [ELEM_MAX_LEN_SUP_RATES], ucExtSupRatesLen);
+
+		prMsduInfo->u2FrameLength += IE_SIZE(pucBuffer);
+	}
+}				/* end of bssGenerateExtSuppRate_IE() */
+
+/*---------------------------------------------------------------------------*/
+/*!
+ * @brief This function is used to compose Common Information Elements for
+ *        Beacon or Probe Response Frame.
+ *
+ * @param[in] prMsduInfo     Pointer to the composed MSDU_INFO_T.
+ * @param[in] prBssInfo      Pointer to the BSS_INFO_T.
+ * @param[in] pucDestAddr    Pointer to the Destination Address,
+ *                           if NULL, means Beacon.
+ *
+ * @return (none)
+ */
+/*---------------------------------------------------------------------------*/
+void
+bssBuildBeaconProbeRespFrameCommonIEs(IN struct MSDU_INFO *prMsduInfo,
+				      IN struct BSS_INFO *prBssInfo,
+				      IN uint8_t *pucDestAddr)
+{
+	uint8_t *pucBuffer;
+	uint8_t ucSupRatesLen;
+
+	pucBuffer =
+	    (uint8_t *) ((unsigned long)prMsduInfo->prPacket +
+			 (unsigned long)prMsduInfo->u2FrameLength);
+	/* 4 <1> Fill the SSID element. */
+	SSID_IE(pucBuffer)->ucId = ELEM_ID_SSID;
+
+	if ((!pucDestAddr)
+	    && (prBssInfo->eCurrentOPMode == OP_MODE_ACCESS_POINT)) {
+		/* For Beacon */
+		if (prBssInfo->eHiddenSsidType ==
+			ENUM_HIDDEN_SSID_ZERO_CONTENT) {
+			/* clear the data, but keep the correct
+			 * length of the SSID
+			 */
+			SSID_IE(pucBuffer)->ucLength = prBssInfo->ucSSIDLen;
+			kalMemZero(SSID_IE(pucBuffer)->aucSSID,
+				   prBssInfo->ucSSIDLen);
+		} else if (prBssInfo->eHiddenSsidType ==
+			   ENUM_HIDDEN_SSID_ZERO_LEN) {
+			/* empty SSID */
+			SSID_IE(pucBuffer)->ucLength = 0;
+		} else {
+			SSID_IE(pucBuffer)->ucLength = prBssInfo->ucSSIDLen;
+			if (prBssInfo->ucSSIDLen)
+				kalMemCopy(SSID_IE(pucBuffer)->aucSSID,
+					   prBssInfo->aucSSID,
+					   prBssInfo->ucSSIDLen);
+		}
+	} else {		/* Probe response */
+		SSID_IE(pucBuffer)->ucLength = prBssInfo->ucSSIDLen;
+		if (prBssInfo->ucSSIDLen)
+			kalMemCopy(SSID_IE(pucBuffer)->aucSSID,
+				   prBssInfo->aucSSID, prBssInfo->ucSSIDLen);
+	}
+
+	prMsduInfo->u2FrameLength += IE_SIZE(pucBuffer);
+	pucBuffer += IE_SIZE(pucBuffer);
+
+	/* 4 <2> Fill the Supported Rates element. */
+	if (prBssInfo->ucAllSupportedRatesLen > ELEM_MAX_LEN_SUP_RATES)
+
+		ucSupRatesLen = ELEM_MAX_LEN_SUP_RATES;
+	else
+		ucSupRatesLen = prBssInfo->ucAllSupportedRatesLen;
+
+	if (ucSupRatesLen) {
+		SUP_RATES_IE(pucBuffer)->ucId = ELEM_ID_SUP_RATES;
+		SUP_RATES_IE(pucBuffer)->ucLength = ucSupRatesLen;
+		kalMemCopy(SUP_RATES_IE(pucBuffer)->aucSupportedRates,
+			   prBssInfo->aucAllSupportedRates, ucSupRatesLen);
+
+		prMsduInfo->u2FrameLength += IE_SIZE(pucBuffer);
+		pucBuffer += IE_SIZE(pucBuffer);
+	}
+
+	/* 4 <3> Fill the DS Parameter Set element. */
+	if (prBssInfo->eBand == BAND_2G4) {
+		DS_PARAM_IE(pucBuffer)->ucId = ELEM_ID_DS_PARAM_SET;
+		DS_PARAM_IE(pucBuffer)->ucLength =
+		    ELEM_MAX_LEN_DS_PARAMETER_SET;
+		DS_PARAM_IE(pucBuffer)->ucCurrChnl =
+		    prBssInfo->ucPrimaryChannel;
+
+		prMsduInfo->u2FrameLength += IE_SIZE(pucBuffer);
+		pucBuffer += IE_SIZE(pucBuffer);
+	}
+
+	/* 4 <4> IBSS Parameter Set element, ID: 6 */
+	if (prBssInfo->eCurrentOPMode == OP_MODE_IBSS) {
+		IBSS_PARAM_IE(pucBuffer)->ucId = ELEM_ID_IBSS_PARAM_SET;
+		IBSS_PARAM_IE(pucBuffer)->ucLength =
+		    ELEM_MAX_LEN_IBSS_PARAMETER_SET;
+		WLAN_SET_FIELD_16(&(IBSS_PARAM_IE(pucBuffer)->u2ATIMWindow),
+				  prBssInfo->u2ATIMWindow);
+
+		prMsduInfo->u2FrameLength += IE_SIZE(pucBuffer);
+		pucBuffer += IE_SIZE(pucBuffer);
+	}
+
+	/* 4 <5> TIM element, ID: 5 */
+	if ((!pucDestAddr) &&	/* For Beacon only. */
+	    (prBssInfo->eCurrentOPMode == OP_MODE_ACCESS_POINT)) {
+		/*no fgIsP2PRegistered protect */
+		if (prBssInfo->eNetworkType == NETWORK_TYPE_P2P) {
+			/* IEEE 802.11 2007 - 7.3.2.6 */
+			TIM_IE(pucBuffer)->ucId = ELEM_ID_TIM;
+			/* NOTE: fixed PVB length
+			 * (AID is allocated from 8 ~ 15 only)
+			 */
+			TIM_IE(pucBuffer)->ucLength =
+			    (3 +
+			     MAX_LEN_TIM_PARTIAL_BMP) /*((u4N2 - u4N1) + 4) */;
+			TIM_IE(pucBuffer)->ucDTIMCount =
+			    0 /*prBssInfo->ucDTIMCount */;
+			/* will be overwritten by FW */
+			TIM_IE(pucBuffer)->ucDTIMPeriod =
+			    prBssInfo->ucDTIMPeriod;
+			/* will be overwritten by FW */
+			TIM_IE(pucBuffer)->ucBitmapControl =
+			    0 /*ucBitmapControl | (uint8_t)u4N1 */;
+
+			prMsduInfo->u2FrameLength += IE_SIZE(pucBuffer);
+			pucBuffer += IE_SIZE(pucBuffer);
+		} else
+		{
+			/* NOTE(Kevin): 1. AIS - Didn't Support AP Mode.
+			 *              2. BOW - Didn't Support BCAST and PS.
+			 */
+		}
+	}
+
+	/* 4 <6> Fill the DS Parameter Set element. */
+	if (prBssInfo->ucCountryIELen != 0) {
+		COUNTRY_IE(pucBuffer)->ucId = ELEM_ID_COUNTRY_INFO;
+		COUNTRY_IE(pucBuffer)->ucLength = prBssInfo->ucCountryIELen;
+		COUNTRY_IE(pucBuffer)->aucCountryStr[0] =
+			prBssInfo->aucCountryStr[0];
+		COUNTRY_IE(pucBuffer)->aucCountryStr[1] =
+			prBssInfo->aucCountryStr[1];
+		COUNTRY_IE(pucBuffer)->aucCountryStr[2] =
+			prBssInfo->aucCountryStr[2];
+		kalMemCopy(COUNTRY_IE(pucBuffer)->arCountryStr,
+			prBssInfo->aucSubbandTriplet,
+			prBssInfo->ucCountryIELen - 3);
+
+		prMsduInfo->u2FrameLength += IE_SIZE(pucBuffer);
+	}
+}			/* end of bssBuildBeaconProbeRespFrameCommonIEs() */
+
+/*---------------------------------------------------------------------------*/
+/*!
+ * @brief This function will compose the Beacon/Probe Response frame header
+ *        and its fixed fields.
+ *
+ * @param[in] pucBuffer              Pointer to the frame buffer.
+ * @param[in] pucDestAddr            Pointer to the Destination Address,
+ *                                   if NULL, means Beacon.
+ * @param[in] pucOwnMACAddress       Given Our MAC Address.
+ * @param[in] pucBSSID               Given BSSID of the BSS.
+ * @param[in] u2BeaconInterval       Given Beacon Interval.
+ * @param[in] u2CapInfo              Given Capability Info.
+ *
+ * @return (none)
+ */
+/*---------------------------------------------------------------------------*/
+void
+bssComposeBeaconProbeRespFrameHeaderAndFF(IN uint8_t *pucBuffer,
+					  IN uint8_t *pucDestAddr,
+					  IN uint8_t *pucOwnMACAddress,
+					  IN uint8_t *pucBSSID,
+					  IN uint16_t u2BeaconInterval,
+					  IN uint16_t u2CapInfo)
+{
+	struct WLAN_BEACON_FRAME *prBcnProbRspFrame;
+	uint8_t aucBCAddr[] = BC_MAC_ADDR;
+	uint16_t u2FrameCtrl;
+
+	DEBUGFUNC("bssComposeBeaconProbeRespFrameHeaderAndFF");
+	/* DBGLOG(INIT, LOUD, ("\n")); */
+
+	prBcnProbRspFrame = (struct WLAN_BEACON_FRAME *)pucBuffer;
+
+	/* 4 <1> Compose the frame header of the Beacon /ProbeResp frame. */
+	/* Fill the Frame Control field. */
+	if (pucDestAddr) {
+		u2FrameCtrl = MAC_FRAME_PROBE_RSP;
+	} else {
+		u2FrameCtrl = MAC_FRAME_BEACON;
+		pucDestAddr = aucBCAddr;
+	}
+	/* WLAN_SET_FIELD_16(&prBcnProbRspFrame->u2FrameCtrl, u2FrameCtrl); */
+	prBcnProbRspFrame->u2FrameCtrl = u2FrameCtrl;
+	/* NOTE(Kevin): Optimized for ARM */
+
+	/* Fill the DA field with BCAST MAC ADDR or TA of ProbeReq. */
+	COPY_MAC_ADDR(prBcnProbRspFrame->aucDestAddr, pucDestAddr);
+
+	/* Fill the SA field with our MAC Address. */
+	COPY_MAC_ADDR(prBcnProbRspFrame->aucSrcAddr, pucOwnMACAddress);
+
+	/* Fill the BSSID field with current BSSID. */
+	COPY_MAC_ADDR(prBcnProbRspFrame->aucBSSID, pucBSSID);
+
+	/* Clear the SEQ/FRAG_NO field(HW won't overide the FRAG_NO,
+	 * so we need to clear it).
+	 */
+	prBcnProbRspFrame->u2SeqCtrl = 0;
+
+	/* 4 <2> Compose the frame body's common fixed field part of the Beacon
+	 *       / ProbeResp frame.
+	 */
+	/* MAC will update TimeStamp field */
+
+	/* Fill the Beacon Interval field. */
+	/* WLAN_SET_FIELD_16(&prBcnProbRspFrame->u2BeaconInterval,
+	 *      u2BeaconInterval);
+	 */
+	prBcnProbRspFrame->u2BeaconInterval = u2BeaconInterval;
+	/* NOTE(Kevin): Optimized for ARM */
+
+	/* Fill the Capability Information field. */
+	/* WLAN_SET_FIELD_16(&prBcnProbRspFrame->u2CapInfo, u2CapInfo); */
+	prBcnProbRspFrame->u2CapInfo = u2CapInfo;
+	/* NOTE(Kevin): Optimized for ARM */
+}		/* end of bssComposeBeaconProbeRespFrameHeaderAndFF() */
+
+uint32_t bssUpdateBeaconContent(IN struct ADAPTER
+				*prAdapter, IN uint8_t uBssIndex)
+{
+	return bssUpdateBeaconContentEx(prAdapter,
+		uBssIndex,
+		IE_UPD_METHOD_UPDATE_ALL);
+}
+
+/*---------------------------------------------------------------------------*/
+/*!
+ * @brief Update the Beacon Frame Template to FW for AIS AdHoc and P2P GO.
+ *
+ * @param[in] prAdapter         Pointer to the Adapter structure.
+ * @param[in] ucBssIndex        Specify which network reply the Probe Response.
+ *
+ * @retval WLAN_STATUS_SUCCESS   Success.
+ */
+/*---------------------------------------------------------------------------*/
+uint32_t bssUpdateBeaconContentEx(IN struct ADAPTER *prAdapter,
+				IN uint8_t ucBssIndex,
+				enum ENUM_IE_UPD_METHOD eMethod)
+{
+	struct BSS_INFO *prBssInfo;
+	struct MSDU_INFO *prMsduInfo;
+	struct WLAN_BEACON_FRAME *prBcnFrame;
+	uint32_t i;
+
+	DEBUGFUNC("bssUpdateBeaconContent");
+	DBGLOG(INIT, LOUD, "\n");
+
+	prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter, ucBssIndex);
+
+	/* 4 <1> Allocate a PKT_INFO_T for Beacon Frame */
+	/* Allocate a MSDU_INFO_T */
+	/* For Beacon */
+	prMsduInfo = prBssInfo->prBeacon;
+
+	/* beacon prMsduInfo will be NULLify once BSS deactivated,
+	 * so skip if it is
+	 */
+	if (prMsduInfo == NULL)
+		return WLAN_STATUS_SUCCESS;
+
+	/* 4 <2> Compose header */
+	bssComposeBeaconProbeRespFrameHeaderAndFF((uint8_t *)
+						  ((unsigned
+						    long)(prMsduInfo->prPacket)
+						   + MAC_TX_RESERVED_FIELD),
+						  NULL,
+						  prBssInfo->aucOwnMacAddr,
+						  prBssInfo->aucBSSID,
+						  prBssInfo->u2BeaconInterval,
+						  prBssInfo->u2CapInfo);
+
+	prMsduInfo->u2FrameLength = (WLAN_MAC_MGMT_HEADER_LEN +
+				     (TIMESTAMP_FIELD_LEN +
+				      BEACON_INTERVAL_FIELD_LEN +
+				      CAP_INFO_FIELD_LEN));
+
+	prMsduInfo->ucBssIndex = ucBssIndex;
+
+	/* 4 <3> Compose the frame body's Common IEs of the Beacon frame. */
+	bssBuildBeaconProbeRespFrameCommonIEs(prMsduInfo, prBssInfo, NULL);
+
+	/* 4 <4> Compose IEs in MSDU_INFO_T */
+
+	/* Append IE for Beacon */
+	for (i = 0;
+	     i < sizeof(txBcnIETable) / sizeof(struct APPEND_VAR_IE_ENTRY);
+	     i++) {
+		if (txBcnIETable[i].pfnAppendIE)
+			txBcnIETable[i].pfnAppendIE(prAdapter, prMsduInfo);
+		if (IS_BSS_P2P(prBssInfo) && prMsduInfo->u2FrameLength >
+		    offsetof(struct WLAN_BEACON_FRAME, aucInfoElem) + MAX_IE_LENGTH)
+			return WLAN_STATUS_INVALID_LENGTH;
+
+	}
+
+	prBcnFrame = (struct WLAN_BEACON_FRAME *)prMsduInfo->prPacket;
+
+	DBGLOG(P2P, TRACE, "Dump beacon content to FW, method:%d\n", eMethod);
+	if (aucDebugModule[DBG_P2P_IDX] & DBG_CLASS_TRACE) {
+		DBGLOG_MEM8(P2P, TRACE, (uint8_t *) prMsduInfo->prPacket,
+			(uint32_t) prMsduInfo->u2FrameLength);
+	}
+
+	return nicUpdateBeaconIETemplate(prAdapter,
+				 eMethod,
+				 ucBssIndex,
+				 prBssInfo->u2CapInfo,
+				 (uint8_t *) prBcnFrame->aucInfoElem,
+				 prMsduInfo->u2FrameLength -
+				 OFFSET_OF(struct WLAN_BEACON_FRAME,
+					   aucInfoElem));
+}				/* end of bssUpdateBeaconContent() */
+
+/*----------------------------------------------------------------------------*/
+/*!
+ * @brief Send the Beacon Frame(for BOW) or Probe Response Frame according to
+ *        the given Destination Address.
+ *
+ * @param[in] prAdapter          Pointer to the Adapter structure.
+ * @param[in] ucBssIndex         Specify which network reply the Probe Response.
+ * @param[in] pucDestAddr        Pointer to the Destination Address to reply
+ * @param[in] u4ControlFlags     Control flags for information on
+ *                               Probe Response.
+ *
+ * @retval WLAN_STATUS_RESOURCE  No available resources to send frame.
+ * @retval WLAN_STATUS_SUCCESS   Success.
+ */
+/*----------------------------------------------------------------------------*/
+uint32_t
+bssSendBeaconProbeResponse(IN struct ADAPTER *prAdapter,
+			   IN uint8_t ucBssIndex, IN uint8_t *pucDestAddr,
+			   IN uint32_t u4ControlFlags)
+{
+	struct BSS_INFO *prBssInfo;
+	struct MSDU_INFO *prMsduInfo;
+	uint16_t u2EstimatedFrameLen;
+	uint16_t u2EstimatedFixedIELen;
+	uint16_t u2EstimatedExtraIELen;
+	struct APPEND_VAR_IE_ENTRY *prIeArray = NULL;
+	uint32_t u4IeArraySize = 0;
+	uint32_t i;
+
+	prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter, ucBssIndex);
+
+	if (!pucDestAddr) {	/* For Beacon */
+		prIeArray = &txBcnIETable[0];
+		u4IeArraySize =
+		    sizeof(txBcnIETable) / sizeof(struct APPEND_VAR_IE_ENTRY);
+	} else {
+		prIeArray = &txProbRspIETable[0];
+		u4IeArraySize =
+		    sizeof(txProbRspIETable) /
+		    sizeof(struct APPEND_VAR_IE_ENTRY);
+	}
+
+	/* 4 <1> Allocate a PKT_INFO_T for Beacon /Probe Response Frame */
+	/* Allocate a MSDU_INFO_T */
+
+	/* Init with MGMT Header Length + Length of Fixed Fields
+	 *     + Common IE Fields
+	 */
+	u2EstimatedFrameLen = MAC_TX_RESERVED_FIELD +
+	    WLAN_MAC_MGMT_HEADER_LEN +
+	    TIMESTAMP_FIELD_LEN +
+	    BEACON_INTERVAL_FIELD_LEN +
+	    CAP_INFO_FIELD_LEN +
+	    (ELEM_HDR_LEN + ELEM_MAX_LEN_SSID) +
+	    (ELEM_HDR_LEN + ELEM_MAX_LEN_SUP_RATES) +
+	    (ELEM_HDR_LEN + ELEM_MAX_LEN_DS_PARAMETER_SET) +
+	    (ELEM_HDR_LEN + ELEM_MAX_LEN_IBSS_PARAMETER_SET) +
+	    (ELEM_HDR_LEN + (3 + MAX_LEN_TIM_PARTIAL_BMP));
+
+	/* + Extra IE Length */
+	u2EstimatedExtraIELen = 0;
+
+	for (i = 0; i < u4IeArraySize; i++) {
+		u2EstimatedFixedIELen = prIeArray[i].u2EstimatedFixedIELen;
+
+		if (u2EstimatedFixedIELen) {
+			u2EstimatedExtraIELen += u2EstimatedFixedIELen;
+		} else {
+			ASSERT(prIeArray[i].pfnCalculateVariableIELen);
+
+			u2EstimatedExtraIELen += (uint16_t)
+			    prIeArray[i].pfnCalculateVariableIELen(prAdapter,
+								   ucBssIndex,
+								   NULL);
+		}
+	}
+
+	u2EstimatedFrameLen += u2EstimatedExtraIELen;
+	prMsduInfo = cnmMgtPktAlloc(prAdapter, u2EstimatedFrameLen);
+	if (prMsduInfo == NULL) {
+		DBGLOG(BSS, WARN, "No PKT_INFO_T for sending %s.\n",
+		       ((!pucDestAddr) ? "Beacon" : "Probe Response"));
+		return WLAN_STATUS_RESOURCES;
+	}
+
+	/* 4 <2> Compose Beacon/Probe Response frame header
+	 * and fixed fields in MSDU_INfO_T.
+	 */
+	/* Compose Header and Fixed Field */
+	if (u4ControlFlags & BSS_PROBE_RESP_USE_P2P_DEV_ADDR) {
+		if (prAdapter->fgIsP2PRegistered) {
+			bssComposeBeaconProbeRespFrameHeaderAndFF((uint8_t *)
+				((unsigned long)
+				(prMsduInfo->prPacket) + MAC_TX_RESERVED_FIELD),
+				pucDestAddr,
+				prAdapter->rWifiVar.aucDeviceAddress,
+				prAdapter->rWifiVar.aucDeviceAddress,
+				DOT11_BEACON_PERIOD_DEFAULT,
+				(prBssInfo->u2CapInfo & ~(CAP_INFO_ESS
+							   | CAP_INFO_IBSS)));
+		}
+	} else
+	{
+		bssComposeBeaconProbeRespFrameHeaderAndFF((uint8_t *)
+			  ((unsigned long)
+			   (prMsduInfo->prPacket) + MAC_TX_RESERVED_FIELD),
+			   pucDestAddr, prBssInfo->aucOwnMacAddr,
+			   prBssInfo->aucBSSID,
+			   prBssInfo->u2BeaconInterval, prBssInfo->u2CapInfo);
+	}
+
+	/* 4 <3> Update information of MSDU_INFO_T */
+
+	TX_SET_MMPDU(prAdapter,
+		     prMsduInfo,
+		     ucBssIndex,
+		     STA_REC_INDEX_NOT_FOUND,
+		     WLAN_MAC_MGMT_HEADER_LEN,
+		     (WLAN_MAC_MGMT_HEADER_LEN + TIMESTAMP_FIELD_LEN +
+		      BEACON_INTERVAL_FIELD_LEN + CAP_INFO_FIELD_LEN), NULL,
+		     MSDU_RATE_MODE_AUTO);
+
+	/* 4 <4> Compose the frame body's Common IEs of
+	 *       the Beacon/ProbeResp frame.
+	 */
+	bssBuildBeaconProbeRespFrameCommonIEs(prMsduInfo, prBssInfo,
+					      pucDestAddr);
+
+	/* 4 <5> Compose IEs in MSDU_INFO_T */
+
+	/* Append IE */
+	for (i = 0; i < u4IeArraySize; i++) {
+		if (prIeArray[i].pfnAppendIE)
+			prIeArray[i].pfnAppendIE(prAdapter, prMsduInfo);
+
+	}
+
+	/* Set limited retry count and lifetime for Probe Resp is reasonable */
+	nicTxSetPktLifeTime(prMsduInfo, 100);
+	nicTxSetPktRetryLimit(prMsduInfo, 2);
+
+	/* TODO(Kevin):
+	 *    Also release the unused tail room of the composed MMPDU
+	 */
+
+	/* 4 <6> Inform TXM  to send this Beacon /Probe Response frame. */
+	nicTxEnqueueMsdu(prAdapter, prMsduInfo);
+
+	return WLAN_STATUS_SUCCESS;
+
+}				/* end of bssSendBeaconProbeResponse() */
+
+/*----------------------------------------------------------------------------*/
+/*!
+ * @brief This function will process the Rx Probe Request Frame and then send
+ *        back the corresponding Probe Response Frame if the specified
+ *        conditions were matched.
+ *
+ * @param[in] prAdapter          Pointer to the Adapter structure.
+ * @param[in] prSwRfb            Pointer to SW RFB data structure.
+ *
+ * @retval WLAN_STATUS_SUCCESS   Always return success
+ */
+/*----------------------------------------------------------------------------*/
+uint32_t bssProcessProbeRequest(IN struct ADAPTER *prAdapter,
+				IN struct SW_RFB *prSwRfb)
+{
+	struct WLAN_MAC_MGMT_HEADER *prMgtHdr;
+	struct BSS_INFO *prBssInfo;
+	uint8_t ucBssIndex;
+	uint8_t aucBCBSSID[] = BC_BSSID;
+	u_int8_t fgIsBcBssid;
+	u_int8_t fgReplyProbeResp;
+	uint32_t u4CtrlFlagsForProbeResp = 0;
+	enum ENUM_BAND eBand = 0;
+	uint8_t ucHwChannelNum = 0;
+	struct RX_DESC_OPS_T *prRxDescOps;
+
+	prRxDescOps = prAdapter->chip_info->prRxDescOps;
+	/* 4 <1> Parse Probe Req and Get BSSID */
+	prMgtHdr = (struct WLAN_MAC_MGMT_HEADER *)prSwRfb->pvHeader;
+
+	if (EQUAL_MAC_ADDR(aucBCBSSID, prMgtHdr->aucBSSID))
+		fgIsBcBssid = TRUE;
+	else
+		fgIsBcBssid = FALSE;
+
+	/* 4 <2> Check network conditions before reply Probe Response Frame
+	 *         (Consider Concurrent)
+	 */
+	for (ucBssIndex = 0; ucBssIndex <= prAdapter->ucP2PDevBssIdx;
+	     ucBssIndex++) {
+
+		if (!IS_NET_ACTIVE(prAdapter, ucBssIndex))
+			continue;
+
+		prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter, ucBssIndex);
+
+		if ((!fgIsBcBssid)
+		    && UNEQUAL_MAC_ADDR(prBssInfo->aucBSSID,
+					prMgtHdr->aucBSSID))
+			continue;
+
+		RX_STATUS_GET(
+			prRxDescOps,
+			eBand,
+			get_rf_band,
+			prSwRfb->prRxStatus);
+
+		RX_STATUS_GET(
+			prRxDescOps,
+			ucHwChannelNum,
+			get_ch_num,
+			prSwRfb->prRxStatus);
+
+		nicRxdChNumTranslate(eBand, &ucHwChannelNum);
+
+		if (prBssInfo->eBand != eBand)
+			continue;
+
+		if (prBssInfo->ucPrimaryChannel != ucHwChannelNum)
+			continue;
+
+		fgReplyProbeResp = FALSE;
+
+		if (prBssInfo->eNetworkType == NETWORK_TYPE_AIS) {
+
+		}
+		else if ((prAdapter->fgIsP2PRegistered)
+			 && (prBssInfo->eNetworkType == NETWORK_TYPE_P2P)) {
+
+			fgReplyProbeResp =
+			    p2pFuncValidateProbeReq(prAdapter, prSwRfb,
+						    &u4CtrlFlagsForProbeResp,
+						    (prBssInfo->ucBssIndex ==
+						     prAdapter->ucP2PDevBssIdx),
+						    (uint8_t)
+						    prBssInfo->u4PrivateData);
+		}
+
+		if (fgReplyProbeResp) {
+			if (nicTxGetFreeCmdCount(prAdapter) >
+			    (CFG_TX_MAX_CMD_PKT_NUM / 2)) {
+				/* Resource margin is enough */
+				bssSendBeaconProbeResponse(prAdapter,
+						   ucBssIndex,
+						   prMgtHdr->aucSrcAddr,
+						   u4CtrlFlagsForProbeResp);
+			}
+		}
+	}
+
+	return WLAN_STATUS_SUCCESS;
+
+}				/* end of bssProcessProbeRequest() */
+
+/*----------------------------------------------------------------------------*/
+/*!
+ * @brief This function is used to initialize the client list for
+ *        AdHoc or AP Mode
+ *
+ * @param[in] prAdapter              Pointer to the Adapter structure.
+ * @param[in] prBssInfo              Given related BSS_INFO_T.
+ *
+ * @return (none)
+ */
+/*----------------------------------------------------------------------------*/
+void bssInitializeClientList(IN struct ADAPTER *prAdapter,
+			     IN struct BSS_INFO *prBssInfo)
+{
+	struct LINK *prStaRecOfClientList;
+
+	prStaRecOfClientList = &prBssInfo->rStaRecOfClientList;
+
+	if (!LINK_IS_EMPTY(prStaRecOfClientList))
+		LINK_INITIALIZE(prStaRecOfClientList);
+
+	DBGLOG(BSS, INFO, "Init BSS[%u] Client List\n", prBssInfo->ucBssIndex);
+
+	bssCheckClientList(prAdapter, prBssInfo);
+}				/* end of bssClearClientList() */
+
+/*----------------------------------------------------------------------------*/
+/*!
+ * @brief This function is used to Add a STA_RECORD_T to the client list
+ *        for AdHoc or AP Mode
+ *
+ * @param[in] prAdapter              Pointer to the Adapter structure.
+ * @param[in] prBssInfo              Given related BSS_INFO_T.
+ * @param[in] prStaRec               Pointer to the STA_RECORD_T
+ *
+ * @return (none)
+ */
+/*----------------------------------------------------------------------------*/
+void bssAddClient(IN struct ADAPTER *prAdapter, IN struct BSS_INFO *prBssInfo,
+		  IN struct STA_RECORD *prStaRec)
+{
+	struct LINK *prClientList;
+	struct STA_RECORD *prCurrStaRec;
+
+	prClientList = &prBssInfo->rStaRecOfClientList;
+
+	LINK_FOR_EACH_ENTRY(prCurrStaRec, prClientList, rLinkEntry,
+			    struct STA_RECORD) {
+
+		if (!prCurrStaRec)
+			break;
+
+		if (prCurrStaRec == prStaRec) {
+			DBGLOG(BSS, WARN,
+			       "Current Client List already contains that struct STA_RECORD["
+			       MACSTR "]\n", MAC2STR(prStaRec->aucMacAddr));
+			return;
+		}
+	}
+
+	LINK_INSERT_TAIL(prClientList, &prStaRec->rLinkEntry);
+
+	bssCheckClientList(prAdapter, prBssInfo);
+}				/* end of bssAddStaRecToClientList() */
+
+/*----------------------------------------------------------------------------*/
+/*!
+ * @brief This function is used to Remove a STA_RECORD_T from the client list
+ *        for AdHoc or AP Mode
+ *
+ * @param[in] prAdapter              Pointer to the Adapter structure.
+ * @param[in] prStaRec               Pointer to the STA_RECORD_T
+ *
+ * @return (none)
+ */
+/*----------------------------------------------------------------------------*/
+u_int8_t bssRemoveClient(IN struct ADAPTER *prAdapter,
+			 IN struct BSS_INFO *prBssInfo,
+			 IN struct STA_RECORD *prStaRec)
+{
+	struct LINK *prClientList;
+	struct STA_RECORD *prCurrStaRec;
+
+	prClientList = &prBssInfo->rStaRecOfClientList;
+
+	LINK_FOR_EACH_ENTRY(prCurrStaRec, prClientList, rLinkEntry,
+			    struct STA_RECORD) {
+
+		/* Break to check client list */
+		if (!prCurrStaRec)
+			break;
+
+		if (prCurrStaRec == prStaRec) {
+
+			LINK_REMOVE_KNOWN_ENTRY(prClientList,
+						&prStaRec->rLinkEntry);
+
+			return TRUE;
+		}
+	}
+
+	DBGLOG(BSS, INFO,
+	       "Current Client List didn't contain that struct STA_RECORD["
+	       MACSTR "] before removing.\n", MAC2STR(prStaRec->aucMacAddr));
+
+	bssCheckClientList(prAdapter, prBssInfo);
+
+	return FALSE;
+}				/* end of bssRemoveStaRecFromClientList() */
+
+struct STA_RECORD *bssRemoveClientByMac(IN struct ADAPTER *prAdapter,
+					IN struct BSS_INFO *prBssInfo,
+					IN uint8_t *pucMac)
+{
+	struct LINK *prClientList;
+	struct STA_RECORD *prCurrStaRec;
+
+	prClientList = &prBssInfo->rStaRecOfClientList;
+
+	LINK_FOR_EACH_ENTRY(prCurrStaRec, prClientList, rLinkEntry,
+			    struct STA_RECORD) {
+
+		if (!prCurrStaRec)
+			break;
+
+		if (EQUAL_MAC_ADDR(prCurrStaRec->aucMacAddr, pucMac)) {
+
+			LINK_REMOVE_KNOWN_ENTRY(prClientList,
+						&prCurrStaRec->rLinkEntry);
+
+			return prCurrStaRec;
+		}
+	}
+
+	DBGLOG(BSS, INFO,
+	       "Current Client List didn't contain that struct STA_RECORD["
+	       MACSTR "] before removing.\n", MAC2STR(pucMac));
+
+	bssCheckClientList(prAdapter, prBssInfo);
+
+	return NULL;
+}
+
+struct STA_RECORD *bssGetClientByMac(IN struct ADAPTER *prAdapter,
+				     IN struct BSS_INFO *prBssInfo,
+				     IN uint8_t *pucMac)
+{
+	struct LINK *prClientList;
+	struct STA_RECORD *prCurrStaRec;
+
+	prClientList = &prBssInfo->rStaRecOfClientList;
+
+	LINK_FOR_EACH_ENTRY(prCurrStaRec, prClientList, rLinkEntry,
+			    struct STA_RECORD) {
+
+		if (!prCurrStaRec)
+			break;
+
+		if (EQUAL_MAC_ADDR(prCurrStaRec->aucMacAddr, pucMac))
+			return prCurrStaRec;
+	}
+
+	DBGLOG(BSS, INFO,
+	       "Current Client List didn't contain that struct STA_RECORD["
+	       MACSTR "] before removing.\n", MAC2STR(pucMac));
+
+	bssCheckClientList(prAdapter, prBssInfo);
+
+	return NULL;
+}
+
+struct STA_RECORD *bssRemoveHeadClient(IN struct ADAPTER *prAdapter,
+				       IN struct BSS_INFO *prBssInfo)
+{
+	struct LINK *prStaRecOfClientList;
+	struct STA_RECORD *prStaRec = NULL;
+
+	prStaRecOfClientList = &prBssInfo->rStaRecOfClientList;
+
+	if (!LINK_IS_EMPTY(prStaRecOfClientList))
+		LINK_REMOVE_HEAD(prStaRecOfClientList, prStaRec,
+				 struct STA_RECORD *);
+
+	bssCheckClientList(prAdapter, prBssInfo);
+
+	return prStaRec;
+}
+
+uint32_t bssGetClientCount(IN struct ADAPTER *prAdapter,
+			   IN struct BSS_INFO *prBssInfo)
+{
+	return prBssInfo->rStaRecOfClientList.u4NumElem;
+}
+
+void bssDumpClientList(IN struct ADAPTER *prAdapter,
+		       IN struct BSS_INFO *prBssInfo)
+{
+	struct LINK *prClientList;
+	struct STA_RECORD *prCurrStaRec;
+	uint8_t ucCount = 0;
+
+	prClientList = &prBssInfo->rStaRecOfClientList;
+
+	DBGLOG(SW4, INFO, "Dump BSS[%u] Client List NUM[%u]\n",
+	       prBssInfo->ucBssIndex, prClientList->u4NumElem);
+
+	LINK_FOR_EACH_ENTRY(prCurrStaRec, prClientList, rLinkEntry,
+			    struct STA_RECORD) {
+
+		if (!prCurrStaRec) {
+			DBGLOG(SW4, INFO, "[%2u] is NULL STA_REC\n", ucCount);
+			break;
+		}
+		DBGLOG(SW4, INFO, "[%2u] STA[%u] [" MACSTR "]\n", ucCount,
+		       prCurrStaRec->ucIndex,
+		       MAC2STR(prCurrStaRec->aucMacAddr));
+
+		ucCount++;
+	}
+}
+
+void bssCheckClientList(IN struct ADAPTER *prAdapter,
+			IN struct BSS_INFO *prBssInfo)
+{
+	struct LINK *prClientList;
+	struct STA_RECORD *prCurrStaRec;
+	uint8_t ucCount = 0;
+	u_int8_t fgError = FALSE;
+
+	prClientList = &prBssInfo->rStaRecOfClientList;
+
+	/* Check MAX number */
+	if (prClientList->u4NumElem > P2P_MAXIMUM_CLIENT_COUNT) {
+		DBGLOG(SW4, INFO, "BSS[%u] Client List NUM[%u] ERR\n",
+		       prBssInfo->ucBssIndex, prClientList->u4NumElem);
+
+		fgError = TRUE;
+	}
+
+	/* Check default list status */
+	if (prClientList->u4NumElem == 0) {
+		if ((void *)prClientList->prNext != (void *)prClientList)
+			fgError = TRUE;
+		if ((void *)prClientList->prPrev != (void *)prClientList)
+			fgError = TRUE;
+
+		if (fgError) {
+			DBGLOG(SW4, INFO,
+			       "BSS[%u] Client List PTR next/prev[%p/%p] ERR\n",
+			       prBssInfo->ucBssIndex, prClientList->prNext,
+			       prClientList->prPrev);
+		}
+	}
+
+	/* Traverse list */
+	LINK_FOR_EACH_ENTRY(prCurrStaRec, prClientList, rLinkEntry,
+			    struct STA_RECORD) {
+		if (!prCurrStaRec) {
+			fgError = TRUE;
+			DBGLOG(SW4, INFO, "BSS[%u] Client List NULL PTR ERR\n",
+			       prBssInfo->ucBssIndex);
+
+			break;
+		}
+
+		ucCount++;
+	}
+
+	/* Check real count and list number */
+	if (ucCount != prClientList->u4NumElem) {
+		DBGLOG(SW4, INFO,
+		       "BSS[%u] Client List NUM[%u] REAL CNT[%u] ERR\n",
+		       prBssInfo->ucBssIndex, prClientList->u4NumElem, ucCount);
+
+		fgError = TRUE;
+	}
+
+	if (fgError)
+		bssDumpClientList(prAdapter, prBssInfo);
+
+}
+
+/*----------------------------------------------------------------------------*/
+/* Routines for BSS(AP) only                                                  */
+/*----------------------------------------------------------------------------*/
+/*----------------------------------------------------------------------------*/
+/*!
+ * @brief This function will initial the BSS_INFO_T for AP Mode.
+ *
+ * @param[in] prBssInfo              Given related BSS_INFO_T.
+ *
+ * @return (none)
+ */
+/*----------------------------------------------------------------------------*/
+void bssInitForAP(IN struct ADAPTER *prAdapter, IN struct BSS_INFO *prBssInfo,
+		  IN u_int8_t fgIsRateUpdate)
+{
+	struct AC_QUE_PARMS *prACQueParms;
+
+	enum ENUM_WMM_ACI eAci;
+
+	uint8_t auCWminLog2ForBcast[WMM_AC_INDEX_NUM] = { 4, 4, 3, 2 };
+	uint8_t auCWmaxLog2ForBcast[WMM_AC_INDEX_NUM] = { 10, 10, 4, 3 };
+	uint8_t auAifsForBcast[WMM_AC_INDEX_NUM] = { 3, 7, 2, 2 };
+	/* If the AP is OFDM */
+	uint8_t auTxopForBcast[WMM_AC_INDEX_NUM] = { 0, 0, 94, 47 };
+
+	uint8_t auCWminLog2[WMM_AC_INDEX_NUM] = { 4, 4, 3, 2 };
+	uint8_t auCWmaxLog2[WMM_AC_INDEX_NUM] = { 6, 10, 4, 3 };
+	uint8_t auAifs[WMM_AC_INDEX_NUM] = { 3, 7, 1, 1 };
+	/* If the AP is OFDM */
+	uint8_t auTxop[WMM_AC_INDEX_NUM] = { 0, 0, 94, 47 };
+
+	DEBUGFUNC("bssInitForAP");
+
+	/* 4 <1> Setup PHY Attributes and Basic Rate Set/Operational Rate Set */
+	prBssInfo->ucNonHTBasicPhyType = (uint8_t)
+	    rNonHTApModeAttributes[prBssInfo->
+				   ucConfigAdHocAPMode].ePhyTypeIndex;
+	prBssInfo->u2BSSBasicRateSet =
+	    rNonHTApModeAttributes[prBssInfo->
+				   ucConfigAdHocAPMode].u2BSSBasicRateSet;
+
+	prBssInfo->u2OperationalRateSet =
+	    rNonHTPhyAttributes[prBssInfo->
+				ucNonHTBasicPhyType].u2SupportedRateSet;
+
+	if (fgIsRateUpdate) {
+		rateGetDataRatesFromRateSet(prBssInfo->u2OperationalRateSet,
+					    prBssInfo->u2BSSBasicRateSet,
+					    prBssInfo->aucAllSupportedRates,
+					    &prBssInfo->ucAllSupportedRatesLen);
+	}
+	/* 4 <2> Setup BSSID */
+	COPY_MAC_ADDR(prBssInfo->aucBSSID, prBssInfo->aucOwnMacAddr);
+
+	/* 4 <3> Setup Capability - Short Preamble */
+	if (rNonHTPhyAttributes
+	    [prBssInfo->ucNonHTBasicPhyType].fgIsShortPreambleOptionImplemented
+	    &&
+	    /* Short Preamble Option Enable is TRUE */
+	    ((prAdapter->rWifiVar.ePreambleType == PREAMBLE_TYPE_SHORT) ||
+	     (prAdapter->rWifiVar.ePreambleType == PREAMBLE_TYPE_AUTO))) {
+
+		prBssInfo->fgIsShortPreambleAllowed = TRUE;
+		prBssInfo->fgUseShortPreamble = TRUE;
+	} else {
+		prBssInfo->fgIsShortPreambleAllowed = FALSE;
+		prBssInfo->fgUseShortPreamble = FALSE;
+	}
+
+	/* 4 <4> Setup Capability - Short Slot Time */
+	prBssInfo->fgUseShortSlotTime = TRUE;
+#ifdef CFG_SET_BCN_CAPINFO_BY_DRIVER
+	/* 4 <5> Compoase Capability */
+	prBssInfo->u2CapInfo = CAP_INFO_ESS;
+
+	if (prBssInfo->fgIsProtection)
+		prBssInfo->u2CapInfo |= CAP_INFO_PRIVACY;
+
+	if (prBssInfo->fgIsShortPreambleAllowed)
+		prBssInfo->u2CapInfo |= CAP_INFO_SHORT_PREAMBLE;
+
+	if (prBssInfo->fgUseShortSlotTime)
+		prBssInfo->u2CapInfo |= CAP_INFO_SHORT_SLOT_TIME;
+#endif
+	/* 4 <6> Find Lowest Basic Rate Index for default TX Rate of MMPDU */
+	nicTxUpdateBssDefaultRate(prBssInfo);
+
+	/* 4 <7> Fill the EDCA */
+
+	prACQueParms = prBssInfo->arACQueParmsForBcast;
+
+	for (eAci = 0; eAci < WMM_AC_INDEX_NUM; eAci++) {
+
+		prACQueParms[eAci].ucIsACMSet = FALSE;
+		prACQueParms[eAci].u2Aifsn = auAifsForBcast[eAci];
+		prACQueParms[eAci].u2CWmin = BIT(auCWminLog2ForBcast[eAci]) - 1;
+		prACQueParms[eAci].u2CWmax = BIT(auCWmaxLog2ForBcast[eAci]) - 1;
+		prACQueParms[eAci].u2TxopLimit = auTxopForBcast[eAci];
+
+		/* used to send WMM IE */
+		prBssInfo->aucCWminLog2ForBcast[eAci] =
+		    auCWminLog2ForBcast[eAci];
+		prBssInfo->aucCWmaxLog2ForBcast[eAci] =
+		    auCWmaxLog2ForBcast[eAci];
+	}
+
+	DBGLOG(BSS, INFO,
+	       "Bcast: ACM[%d,%d,%d,%d] Aifsn[%d,%d,%d,%d] CWmin/max[%d/%d,%d/%d,%d/%d,%d/%d] TxopLimit[%d,%d,%d,%d]\n",
+	       prACQueParms[0].ucIsACMSet, prACQueParms[1].ucIsACMSet,
+	       prACQueParms[2].ucIsACMSet, prACQueParms[3].ucIsACMSet,
+	       prACQueParms[0].u2Aifsn, prACQueParms[1].u2Aifsn,
+	       prACQueParms[2].u2Aifsn, prACQueParms[3].u2Aifsn,
+	       prACQueParms[0].u2CWmin, prACQueParms[0].u2CWmax,
+	       prACQueParms[1].u2CWmin, prACQueParms[1].u2CWmax,
+	       prACQueParms[2].u2CWmin, prACQueParms[2].u2CWmax,
+	       prACQueParms[3].u2CWmin, prACQueParms[3].u2CWmax,
+	       prACQueParms[0].u2TxopLimit, prACQueParms[1].u2TxopLimit,
+	       prACQueParms[2].u2TxopLimit, prACQueParms[3].u2TxopLimit);
+
+	prACQueParms = prBssInfo->arACQueParms;
+
+	for (eAci = 0; eAci < WMM_AC_INDEX_NUM; eAci++) {
+
+		prACQueParms[eAci].ucIsACMSet = FALSE;
+		prACQueParms[eAci].u2Aifsn = auAifs[eAci];
+		prACQueParms[eAci].u2CWmin = BIT(auCWminLog2[eAci]) - 1;
+		prACQueParms[eAci].u2CWmax = BIT(auCWmaxLog2[eAci]) - 1;
+		prACQueParms[eAci].u2TxopLimit = auTxop[eAci];
+	}
+
+	DBGLOG(BSS, INFO,
+	       "ACM[%d,%d,%d,%d] Aifsn[%d,%d,%d,%d] CWmin/max[%d/%d,%d/%d,%d/%d,%d/%d] TxopLimit[%d,%d,%d,%d]\n",
+	       prACQueParms[0].ucIsACMSet, prACQueParms[1].ucIsACMSet,
+	       prACQueParms[2].ucIsACMSet, prACQueParms[3].ucIsACMSet,
+	       prACQueParms[0].u2Aifsn, prACQueParms[1].u2Aifsn,
+	       prACQueParms[2].u2Aifsn, prACQueParms[3].u2Aifsn,
+	       prACQueParms[0].u2CWmin, prACQueParms[0].u2CWmax,
+	       prACQueParms[1].u2CWmin, prACQueParms[1].u2CWmax,
+	       prACQueParms[2].u2CWmin, prACQueParms[2].u2CWmax,
+	       prACQueParms[3].u2CWmin, prACQueParms[3].u2CWmax,
+	       prACQueParms[0].u2TxopLimit, prACQueParms[1].u2TxopLimit,
+	       prACQueParms[2].u2TxopLimit, prACQueParms[3].u2TxopLimit);
+
+	/* Note: Caller should update the EDCA setting to HW by
+	 *         nicQmUpdateWmmParms() it there is no AIS network
+	 * Note: In E2, only 4 HW queues.
+	 *         The the Edca parameters should be folow by AIS network
+	 * Note: In E3, 8 HW queues.
+	 *         the Wmm parameters should be updated to right queues
+	 *         according to BSS
+	 */
+}				/* end of bssInitForAP() */
+
 void bssCreateStaRecFromAuth(IN struct ADAPTER *prAdapter)
 {
 
@@ -765,4 +1914,61 @@ uint32_t bssGetIotApAction(IN struct ADAPTER *prAdapter,
 		prBssDesc->ucIotApAct = prIotApRule->ucAction;
 	}
 	return prBssDesc->ucIotApAct;
+}
+
+void bssDetermineApBssInfoPhyTypeSet(IN struct ADAPTER *prAdapter,
+				     IN u_int8_t fgIsPureAp,
+				     OUT struct BSS_INFO *prBssInfo)
+{
+	struct WIFI_VAR *prWifiVar = &prAdapter->rWifiVar;
+	uint8_t ucHtOption = FEATURE_ENABLED;
+	uint8_t ucVhtOption = FEATURE_ENABLED;
+	uint8_t ucHeOption = FEATURE_ENABLED;
+
+	/* Decide AP mode PHY type set */
+	if (fgIsPureAp) {
+		ucHtOption = prWifiVar->ucApHt;
+		ucVhtOption = prWifiVar->ucApVht;
+		ucHeOption = prWifiVar->ucApHe;
+	}
+	/* Decide P2P GO PHY type set */
+	else {
+		ucHtOption = prWifiVar->ucP2pGoHt;
+		ucVhtOption = prWifiVar->ucP2pGoVht;
+		ucHeOption = prWifiVar->ucP2pGoHe;
+	}
+
+	/* Set HT/VHT capability from Feature Option */
+	if (IS_FEATURE_DISABLED(ucHtOption))
+		prBssInfo->ucPhyTypeSet &= ~PHY_TYPE_BIT_HT;
+	else if (IS_FEATURE_FORCE_ENABLED(ucHtOption))
+		prBssInfo->ucPhyTypeSet |= PHY_TYPE_BIT_HT;
+	else if (!fgIsPureAp && IS_FEATURE_ENABLED(ucHtOption))
+		prBssInfo->ucPhyTypeSet |= PHY_TYPE_BIT_HT;
+
+	if (IS_FEATURE_DISABLED(ucVhtOption)) {
+		prBssInfo->ucPhyTypeSet &= ~PHY_TYPE_BIT_VHT;
+	} else if (IS_FEATURE_FORCE_ENABLED(ucVhtOption)) {
+		prBssInfo->ucPhyTypeSet |= PHY_TYPE_BIT_VHT;
+	} else if (IS_FEATURE_ENABLED(ucVhtOption) &&
+			prBssInfo->eBand == BAND_2G4 &&
+			prWifiVar->ucVhtIeIn2g &&
+			(prBssInfo->ucPhyTypeSet & PHY_TYPE_SET_802_11N)) {
+		prBssInfo->ucPhyTypeSet |= PHY_TYPE_BIT_VHT;
+	} else if (!fgIsPureAp &&
+			IS_FEATURE_ENABLED(ucVhtOption) &&
+			((prBssInfo->eBand == BAND_5G)
+			)) {
+		prBssInfo->ucPhyTypeSet |= PHY_TYPE_BIT_VHT;
+	}
+
+	if (IS_FEATURE_DISABLED(ucHeOption))
+		prBssInfo->ucPhyTypeSet &= ~PHY_TYPE_BIT_HE;
+	else if (IS_FEATURE_FORCE_ENABLED(ucHeOption))
+		prBssInfo->ucPhyTypeSet |= PHY_TYPE_BIT_HE;
+	else if (!fgIsPureAp && IS_FEATURE_ENABLED(ucHeOption))
+		prBssInfo->ucPhyTypeSet |= PHY_TYPE_BIT_HE;
+
+	prBssInfo->ucPhyTypeSet &= prAdapter->rWifiVar.ucAvailablePhyTypeSet;
+
 }

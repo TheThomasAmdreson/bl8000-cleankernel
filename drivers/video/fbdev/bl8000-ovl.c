@@ -19,6 +19,7 @@
 #include <linux/of_address.h>
 #include <linux/regmap.h>
 #include <linux/soc/mediatek/bl8000-display.h>
+#include <linux/soc/mediatek/mt6877-dcm.h>
 #include <linux/sysfs.h>
 #include <linux/timekeeping.h>
 #include <dt-bindings/clock/mt6877-clk.h>
@@ -88,6 +89,7 @@ struct bl8000_compositor {
 	unsigned int slots;
 	unsigned int paced;
 	unsigned int missed;
+	unsigned int verify_retries;
 	const char *step;
 	int error;
 	bool sampled;
@@ -271,7 +273,10 @@ static int frame_end(struct bl8000_compositor *c)
 	int ret;
 
 	writel((u32)~FRAME_MASK, irq);
-	if (readl(irq) & FRAME_MASK)
+	status = readl(irq);
+	if (status == U32_MAX)
+		return -EIO;
+	if (status & FRAME_MASK)
 		return -EAGAIN;
 	ret = readl_poll_timeout(irq, status, status & FRAME_START,
 				 30, 35000);
@@ -283,12 +288,17 @@ static int frame_end(struct bl8000_compositor *c)
 	if (status == U32_MAX)
 		return -EIO;
 	writel((u32)~FRAME_MASK, irq);
-	if (readl(irq) & FRAME_MASK)
+	status = readl(irq);
+	if (status == U32_MAX)
+		return -EIO;
+	if (status & FRAME_MASK)
 		return -EAGAIN;
 	ret = readl_poll_timeout(irq, status, status & FRAME_MASK,
 				 20, 35000);
 	if (ret)
 		return ret;
+	if (status == U32_MAX)
+		return -EIO;
 	return (status & FRAME_MASK) == FRAME_DONE ? 0 : -EAGAIN;
 }
 
@@ -297,11 +307,28 @@ static bool same_route(struct bl8000_compositor *c, struct bl8000_route *r)
 	return !memcmp(&c->boot, r, sizeof(*r));
 }
 
+/* A completed OVL write cannot be replayed. A fresh RDMA observation
+ * is allowed only while the live route differs from LK by precisely
+ * the expected change to the auxiliary source mask.
+ */
+static int check_retired_route(struct bl8000_compositor *c)
+{
+	struct bl8000_route r;
+	int ret = read_route(c, &r);
+
+	if (ret)
+		return ret;
+	if (r.aux.src || known_layers(&r, c->base) != 1)
+		return -EIO;
+	r.aux.src = c->boot.aux.src;
+	return same_route(c, &r) ? 0 : -ESTALE;
+}
+
 /*
  * LK +b282..+b294 updates SRC_CON with a CPU store. The main plane
  * is upstream on OVL0_2L. Change exactly the L1 bit on OVL0. Neither
  * video memory belonging to the auxiliary plane nor its DMA config
- * is written. No automatic retry is allowed after submission.
+ * is written. The OVL write itself is never retried after submission.
  */
 static int retire_aux(struct bl8000_compositor *c)
 {
@@ -343,17 +370,19 @@ static int retire_aux(struct bl8000_compositor *c)
 	if (ret)
 		return ret;
 	c->step = "verify-done";
-	ret = frame_end(c);
+	for (;;) {
+		ret = frame_end(c);
+		if (ret != -EAGAIN || c->verify_retries >= 2)
+			break;
+		ret = check_retired_route(c);
+		if (ret)
+			return ret;
+		c->verify_retries++;
+	}
+	if (!ret)
+		ret = check_retired_route(c);
 	if (ret)
 		return ret;
-	ret = read_route(c, &r);
-	if (ret)
-		return ret;
-	if (r.aux.src || known_layers(&r, c->base) != 1)
-		return -EIO;
-	r.aux.src = c->boot.aux.src;
-	if (!same_route(c, &r))
-		return -ESTALE;
 	c->retired = true;
 	c->step = "linux";
 	return 0;
@@ -528,10 +557,10 @@ static ssize_t planes_show(struct kobject *kobj, struct kobj_attribute *attr,
 			 a->dma, a->en, a->roi, a->size, a->path, a->ext,
 			 a->offset, a->pitch_hi, a->clip);
 	ret += scnprintf(buf + ret, PAGE_SIZE - ret,
-			 "wcg=%x,%x irq0=%x,%x irq=%x,%x added=%x,%x\n",
+			 "wcg=%x,%x irq0=%x,%x irq=%x,%x added=%x,%x verify_retries=%u\n",
 			 r.wcg0, r.wcg1, c->main_irq, c->aux_irq, mi, ai,
 			 mi & ~c->main_irq & (u32)OVL_FRAME_ERRORS,
-			 ai & ~c->aux_irq & (u32)OVL_FRAME_ERRORS);
+			 ai & ~c->aux_irq & (u32)OVL_FRAME_ERRORS, c->verify_retries);
 out:
 	mutex_unlock(&plane_lock);
 	return ret;
@@ -753,11 +782,13 @@ static ssize_t idle_show(struct kobject *kobj, struct kobj_attribute *attr,
 		      s.infra_invalid ? "all_ones" : s.infra_error ?
 		      "mapping" : "none");
 	n += scnprintf(buf + n, PAGE_SIZE - n,
-		       "golden=%s gmc=%x,%x,%x fifo=%x low=%x threshold=%x,%x b0=%x dvfs=%x,%x,%x,%x e8=%x line=%x option=%x irq=%x,%x,%x rdma_uf=%u rdma_abnormal=%u\n",
+		       "golden=%s gmc=%x,%x,%x fifo=%x low=%x threshold=%x,%x b0=%x dvfs=%x,%x,%x,%x e8=%x line=%x option=%x irq=%x,%x,%x rdma_uf=%u rdma_abnormal=%u "
+		       "infra_dcm_boot=%s\n",
 		       idle_golden(&s), r[0], r[1], r[2], r[3], s.fifo_min,
 		       r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11],
 		       s.line, s.option, s.irq, s.main_irq, s.aux_irq,
-		       !!(s.irq & BIT(4)), !!(s.irq & BIT(3)));
+		       !!(s.irq & BIT(4)), !!(s.irq & BIT(3)),
+		       mt6877_dcm_emi_boot());
 	return n;
 }
 static struct kobj_attribute idle_attr = __ATTR_RO(idle);
@@ -952,3 +983,206 @@ void bl8000_rate_planes_end(unsigned int hz)
 	comp.active_hz = hz;
 	mutex_unlock(&plane_lock);
 }
+
+#ifdef CONFIG_DRM_BL8000_NATIVE
+#include <linux/soc/mediatek/bl8000-native.h>
+#include "bl8000-route.h"
+
+#define NATIVE_PORT_BASE	0x14004380
+#define NATIVE_PORT_LENGTH	8
+#define NATIVE_L0_MODIFIER	0xfc0
+
+static void __iomem *native_ports;
+static const char *native_step = "unread";
+static int native_result = -ENODATA;
+static unsigned int native_checks, native_verified;
+static const char *native_alpha = "unread";
+static int native_mmu[2] = { -1, -1 };
+static int native_source = -1;
+
+/* The GCE client's DMA page must not overlap the verified LK bank.
+ * This is only called between rate_planes_begin() and _end(). */
+phys_addr_t bl8000_rate_bank(void)
+{
+	lockdep_assert_held(&plane_lock);
+	return idle_ready(&comp) ? comp.base : 0;
+}
+
+static bool native_resource(struct device_node *np, const char *compat,
+			    phys_addr_t addr)
+{
+	struct resource r;
+
+	return np && of_device_is_available(np) &&
+	       of_device_is_compatible(np, compat) &&
+	       !of_address_to_resource(np, 0, &r) && r.start == addr &&
+	       resource_size(&r) == SZ_4K;
+}
+
+/* Resolve phandles in the running DT. Numeric phandles are local to
+ * an FDT and can change at boot. Do not take over the SMI or IOMMU.
+ */
+static int bl_native_port_map(void)
+{
+	struct device_node *ovl, *larb, *iommu, *owner;
+	struct of_phandle_args spec;
+	u32 id;
+	unsigned int i;
+	int ret = -ENODEV;
+
+	lockdep_assert_held(&plane_lock);
+	if (native_ports)
+		return 0;
+	ovl = of_find_node_by_path("/disp_ovl0_2l@14006000");
+	if (!native_resource(ovl, "mediatek,mt6877-disp-ovl", OVL0_2L_BASE))
+		goto put_ovl;
+	larb = of_parse_phandle(ovl, "mediatek,larb", 0);
+	iommu = of_find_node_by_path("/m4u@14016000");
+	if (!native_resource(larb, "mediatek,smi_larb1", 0x14004000) ||
+	    of_property_read_u32(larb, "mediatek,larb-id", &id) || id != 1 ||
+	    !native_resource(iommu, "mediatek,iommu_v0", 0x14016000) ||
+	    of_count_phandle_with_args(ovl, "iommus", "#iommu-cells") != 2)
+		goto put;
+	owner = of_parse_phandle(iommu, "mediatek,larbs", 1);
+	if (owner != larb) {
+		of_node_put(owner);
+		goto put;
+	}
+	of_node_put(owner);
+	for (i = 0; i < 2; ++i) {
+		bool valid;
+
+		if (of_parse_phandle_with_args(ovl, "iommus", "#iommu-cells", i, &spec))
+			goto put;
+		valid = spec.np == iommu && spec.args_count == 1 &&
+			spec.args[0] == 0x21 - i;
+		of_node_put(spec.np);
+		if (!valid)
+			goto put;
+	}
+	/* Exactly these two words, retained like the existing OVL mappings.
+	 * There is no userspace mapping or write path for this window. */
+	ret = -EBUSY;
+	if (!request_mem_region(NATIVE_PORT_BASE, NATIVE_PORT_LENGTH, "bl8000-larb1-observe"))
+		goto put;
+	native_ports = ioremap(NATIVE_PORT_BASE, NATIVE_PORT_LENGTH);
+	if (!native_ports) {
+		release_mem_region(NATIVE_PORT_BASE, NATIVE_PORT_LENGTH);
+		ret = -ENOMEM;
+	} else {
+		ret = 0;
+	}
+put:
+	of_node_put(iommu);
+	of_node_put(larb);
+put_ovl:
+	of_node_put(ovl);
+	return ret;
+}
+
+static int bl_native_rdma(struct bl8000_compositor *c)
+{
+	struct bl8000_idle_regs r = { };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(idle_offsets); ++i)
+		r.values[i] = readl(c->rdma + idle_offsets[i]);
+	r.line = readl(c->rdma + 0x1c);
+	r.option = readl(c->rdma + 0x1a8);
+	if (r.option == U32_MAX || r.line == U32_MAX ||
+	    (readl(c->rdma + RDMA_IRQ) & (BIT(3) | BIT(4))))
+		return -EIO;
+	if (strcmp(idle_golden(&r), "image120") &&
+	    (strcmp(idle_golden(&r), "lk60") || r.line != 0xf0))
+		return -ESTALE;
+	return 0;
+}
+
+/* Called with scan_lock held. Nothing from a prior sample authorizes the
+ * next transfer. Before and after each command, read two coherent sets. */
+int bl8000_native_route(const struct bl8000_native_pool *pool, unsigned int slot)
+{
+	struct bl8000_compositor *c = &comp;
+	struct bl8000_route r;
+	unsigned int n;
+	int ret;
+
+	if (!bl8000_native_requested() || !pool || slot >= BL_NATIVE_SLOTS)
+		return -EINVAL;
+	ret = bl8000_native_link(pool->hz);
+	mutex_lock(&plane_lock);
+	native_checks++;
+	native_alpha = "unread";
+	native_source = -1;
+	native_mmu[0] = native_mmu[1] = -1;
+	native_step = "dsi";
+	if (ret)
+		goto out;
+	native_step = "handoff";
+	if (keep_overlay || !c->gates || c->base != pool->base ||
+	    !c->sampled || !c->moving || c->error ||
+	    IS_ERR_OR_NULL(c->rdma) || IS_ERR_OR_NULL(c->main) ||
+	    IS_ERR_OR_NULL(c->aux) || IS_ERR_OR_NULL(c->mmsys)) {
+		ret = -ENOLINK;
+		goto out;
+	}
+	native_step = "larb-map";
+	ret = bl_native_port_map();
+	if (ret)
+		goto out;
+	for (n = 0; n < 2; ++n) {
+		u32 p0, p1;
+
+		native_step = "mmsys";
+		ret = read_route(c, &r);
+		if (ret)
+			goto out;
+		native_step = "larb";
+		p0 = readl(native_ports);
+		p1 = readl(native_ports + 4);
+		/* Keep only non-address observations from this transaction.
+		 * A diagnostic read later must never reaccess an idle LARB. */
+		native_source = slot_of(c->base, r.main.addr);
+		native_alpha = r.main.cfg == LK_BGRA ? "lk" :
+			       r.main.cfg == 0x20ff ? "xr24" : "unknown";
+		native_mmu[0] = p0 == U32_MAX ? -1 : !!(p0 & BIT(0));
+		native_mmu[1] = p1 == U32_MAX ? -1 : !!(p1 & BIT(0));
+		ret = bl_native_ports(p0, p1);
+		if (ret)
+			goto out;
+		native_step = "ovl";
+		ret = bl_native_planes(c, &r, pool->home, slot,
+				       readl(c->main + NATIVE_L0_MODIFIER),
+				       readl(c->main + OVL_IRQ), readl(c->aux + OVL_IRQ));
+		if (ret)
+			goto out;
+		native_step = "rdma";
+		ret = bl_native_rdma(c);
+		if (ret)
+			goto out;
+	}
+	native_verified++;
+	native_step = "checked";
+out:
+	native_result = ret;
+	mutex_unlock(&plane_lock);
+	return ret;
+}
+
+ssize_t bl8000_native_route_format(char *buf, size_t len)
+{
+	ssize_t n;
+
+	mutex_lock(&plane_lock);
+	n = scnprintf(buf, len,
+		      "route=%s error=%d checks=%u verified=%u translation=%s "
+		      "port32=%d port33=%d slot=%d alpha=%s\n",
+		      native_step, native_result, native_checks, native_verified,
+		      !native_result ? "identity" :
+		      native_result == -EOPNOTSUPP && !strcmp(native_step, "larb") ?
+		      "unowned" : "unknown", native_mmu[0], native_mmu[1], native_source,
+		      native_alpha);
+	mutex_unlock(&plane_lock);
+	return n;
+}
+#endif

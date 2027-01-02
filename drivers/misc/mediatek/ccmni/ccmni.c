@@ -96,7 +96,8 @@ static bool available(unsigned int index)
 
 static bool link_ready(const struct bl_ccmni *p)
 {
-	return READ_ONCE(p->enabled) && READ_ONCE(online) &&
+	return bl8000_md_data_enabled() &&
+		READ_ONCE(p->enabled) && READ_ONCE(online) &&
 		ccci_fsm_get_md_state(MD_SYS1) == READY &&
 		!bl8000_md_start_permit(MD_SYS1);
 }
@@ -169,6 +170,8 @@ int bl8000_ccmni_remap(unsigned int net_if, unsigned int lhif_q)
 	unsigned long flags;
 	int ret;
 
+	if (!bl8000_md_data_enabled())
+		return -EOPNOTSUPP;
 	if (!available(net_if) || (lhif_q != 2 && lhif_q != 3))
 		return -EINVAL;
 	if (!smp_load_acquire(&registered))
@@ -193,7 +196,8 @@ void bl8000_ccmni_state(enum MD_STATE state)
 	unsigned long flags;
 	unsigned int i;
 	bool quiescing;
-	bool ready = state == READY && !bl8000_md_start_permit(MD_SYS1);
+	bool ready = state == READY && bl8000_md_data_enabled() &&
+		     !bl8000_md_start_permit(MD_SYS1);
 
 	if (!smp_load_acquire(&registered))
 		return;
@@ -234,7 +238,8 @@ static int bl_open(struct net_device *dev)
 	if (!smp_load_acquire(&registered))
 		return -ENODEV;
 	spin_lock_irqsave(&link_lock, flags);
-	if (online && ccci_fsm_get_md_state(MD_SYS1) == READY &&
+	if (online && bl8000_md_data_enabled() &&
+	    ccci_fsm_get_md_state(MD_SYS1) == READY &&
 	    !bl8000_md_start_permit(MD_SYS1)) {
 		WRITE_ONCE(p->enabled, true);
 		netif_carrier_on(dev);

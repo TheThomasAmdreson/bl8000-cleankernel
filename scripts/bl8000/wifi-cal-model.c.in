@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Bench compilation only. All bytes below are constructed in memory.
+ * No disk images, personalized records, devices, radios or networks.
+ */
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+#define ARRAY_SIZE(t) (sizeof(t)/sizeof((t)[0]))
+#define BIT(i) (1U << (i))
+#define ALIGN(n,d) (((n)+(d)-1)&~((d)-1))
+#define BUILD_BUG_ON(x) _Static_assert(!(x), #x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define memzero_explicit(p,n) memset(p,0,n)
+#define MAX_CFG_FILE_WIFI_REC_SIZE 8192U
+#define MAX_CFG_FILE_WIFI_RECAL_SIZE 512U
+#define NVRAM_STATE_INIT 0
+#define NVRAM_STATE_READY 1
+#define NVRAM_STATE_SEND_TO_FW 2
+struct WIFI_CFG_PARAM_STRUCT {
+	uint16_t u2Part1OwnVersion, u2Part1PeerVersion;
+	u8 omitted[239], ucSupportCoAnt, reserved[12], ucTypeID0;
+};
+struct WIFI_NVRAM_TAG_FORMAT { u8 b[3]; };
+struct CMD_NVRAM_FRAGMENT { u8 b[1500]; };
+static _Alignas(8) u8 g_aucNvram[8192], g_aucNvram_OnlyPreCal[512];
+static int g_NvramFsm;
+static unsigned get_unaligned_le16(const u8 *p) { return p[0] | ((unsigned)p[1] << 8); }
+
+/* CAL */
+
+static u8 synthetic[BL8000_WLAN_CAL_BYTES];
+static unsigned pos, sent, queued, forced_failure;
+static void put16(unsigned off, unsigned val)
+{
+	assert(off+2<=sizeof(synthetic)&&val<=65535);
+	synthetic[off]=(u8)val;
+	synthetic[off+1]=(u8)(val>>8);
+}
+static unsigned tlv(u8 id, unsigned len)
+{
+	unsigned start=pos;
+	assert(pos+3+len<=sizeof(synthetic));
+	synthetic[pos]=id;
+	put16(pos+1,len);
+	memset(synthetic+pos+3,id,len);
+	pos+=3+len;
+	return start;
+}
+static void init(void)
+{
+	memset(synthetic,0,sizeof(synthetic));
+	pos=256;sent=queued=forced_failure=0;
+	tlv(0,3);
+	synthetic[259]=1;
+}
+static void mark(void) { put16(260,pos-256); }
+static void normal(void)
+{
+	init();
+	tlv(7,5);tlv(8,3);tlv(9,2);tlv(10,1);
+	mark();
+}
+static void stage_record(void)
+{
+	bl8000_wlan_cal_clear();
+	memcpy(g_aucNvram,synthetic,sizeof(synthetic));
+}
+
+#define IN
+#define WLAN_STATUS_SUCCESS 0
+#define WLAN_STATUS_FAILURE 1
+#define WLAN_STATUS_INVALID_DATA 2
+#define WLAN_STATUS_RESOURCES 3
+#define WLAN_STATUS_PENDING 4
+#define kmalloc(n,f) malloc(n)
+#define kzfree(p) free(p)
+struct GLUE_INFO { bool fgNvramAvailable; };
+struct mt66xx_chip_info {
+	bool is_support_nvram_fragment;
+	uint32_t u4ChipIpConfig, u4ChipIpVersion;
+	uint16_t u2ADieChipVersion;
+};
+struct ADAPTER {
+	struct GLUE_INFO *prGlueInfo;
+	struct mt66xx_chip_info *chip_info;
+	struct { u32 u2Part1CfgOwnVersion,u2Part1CfgPeerVersion;
+		 u32 u2Part2CfgOwnVersion,u2Part2CfgPeerVersion; } rVerInfo;
+	bool fgEnable5GBand,fgIsHw5GBandDisabled;
+	struct { unsigned u2CountryCode; } rWifiVar;
+};
+struct REG_INFO {
+	const struct WIFI_CFG_PARAM_STRUCT *prNvramSettings;
+	unsigned ucEnable5GBand, ucSupport5GBand, au2CountryCode[2];
+};
+static int wlanNvramGetState(void) { return g_NvramFsm; }
+static void wlanNvramSetState(int state) { g_NvramFsm=state; }
+static int rlmDomainSendCmd(struct ADAPTER *ad) { assert(ad); return -EAGAIN; }
+static void wlanUpdateChannelTable(struct GLUE_INFO *g) { assert(g->fgNvramAvailable); }
+static int queue_fragment(const u8 *p, unsigned size)
+{
+	unsigned start=sent?sent:256, end=start+3+get_unaligned_le16(synthetic+start+1);
+	assert(size==1500&&end<=pos&&end-sent<=size);
+	assert(!memcmp(p,synthetic+sent,end-sent));
+	for (unsigned i=end-sent;i<size;i++)assert(!p[i]);
+	sent=end;
+	queued++;
+	return queued==forced_failure?WLAN_STATUS_FAILURE:WLAN_STATUS_PENDING;
+}
+#define wlanSendSetQueryCmd(a,b,c,d,e,f,g,h,i,j,k) queue_fragment(i,h)
+
+/* LOAD */
+
+static u32 load_record(void)
+{
+	struct GLUE_INFO glue={true};
+	struct mt66xx_chip_info chip={.is_support_nvram_fragment=true};
+	struct ADAPTER ad={.prGlueInfo=&glue,.chip_info=&chip};
+	struct REG_INFO reg={.prNvramSettings=(const void *)g_aucNvram};
+	sent=queued=0;
+	g_NvramFsm=NVRAM_STATE_READY;
+	return wlanLoadManufactureData(&ad,&reg);
+}
+static void accepted(const char *path, const char *tail, unsigned start, unsigned bytes)
+{
+	struct bl8000_wlan_cal_status result;
+	assert(!bl8000_wlan_cal_check(synthetic,sizeof(synthetic),&result));
+	assert(result.end==pos&&!strcmp(result.path,path)&&!strcmp(result.detail,"ok"));
+	assert(!strcmp(result.tail,tail));
+	stage_record();
+	assert(!bl_fem_record());
+	assert(bl_precal_size==ALIGN(bytes,4U)&&bl_precal_size<=512);
+	assert(!memcmp(g_aucNvram_OnlyPreCal,synthetic+start,bytes));
+	for(unsigned i=bytes;i<512;i++)assert(!g_aucNvram_OnlyPreCal[i]);
+	assert(load_record()==WLAN_STATUS_SUCCESS&&sent==pos&&g_NvramFsm==NVRAM_STATE_SEND_TO_FW);
+	bl8000_wlan_cal_clear();
+}
+static void rejected(const char *detail)
+{
+	struct bl8000_wlan_cal_status result;
+	assert(bl8000_wlan_cal_check(synthetic,sizeof(synthetic),&result)<0);
+	assert(!result.end&&!strcmp(result.detail,detail)&&!strcmp(result.path,"none"));
+	assert(!strcmp(result.tail,"none"));
+	stage_record();
+	assert(bl_fem_record()<0&&!bl_precal_size);
+	assert(load_record()==WLAN_STATUS_INVALID_DATA&&!queued&&!sent);
+	assert(g_NvramFsm==NVRAM_STATE_READY);
+	bl8000_wlan_cal_clear();
+}
+
+#define CONFIG_MTK_BL8000_WLAN 1
+#define pr_info(...) ((void)0)
+#define BL8000_WIFI_CAL_SIZE 6144U
+#define IS_ENABLED(x) (x)
+#define MAX_ERRNO 4095
+#define BL_WLAN_IDLE 0
+#define BL_WLAN_CAL_FILE 2
+#define BL_WLAN_OFF 20
+#define WMT_OFF 0
+#define WMT_ON 2
+#define lockdep_assert_held(x) assert(*(x))
+#define atomic_read(x) (*(x))
+#define atomic_set(x,v) (*(x)=(v))
+#define kzalloc(n,f) calloc(1,n)
+struct bl_nv_failure { const char *step,*detail; int error; };
+static int admin=1,owner,state,permit,failure,cleanup;
+static bool closing,sleeping,need_remove,resume_requested,bound=true,loaded;
+static struct { bool wlan_probe_cb,wlan_remove_cb; } client;
+static u8 *calibration;
+static unsigned loads,reads,starts,releases,generation;
+static bool read_error;
+static int memchr_inv(const void *ptr,int c,size_t n)
+{
+	const u8 *p=ptr;
+	for(size_t i=0;i<n;i++)if(p[i]!=(u8)c)return 1;
+	return 0;
+}
+static void kfree(u8 *p)
+{
+	assert(p&&!memchr_inv(p,0,BL8000_WIFI_CAL_SIZE));
+	releases++;
+	free(p);
+}
+static void mutex_lock(int *m) { assert(!*m);*m=1; }
+static void mutex_unlock(int *m) { assert(*m);*m=0; }
+static int conninfra_reset_status(void) { return -ENODATA; }
+static int conninfra_wlan_power_state(void) { return 0; }
+static bool owns_device(void) { return false; }
+static void bl8000_wlan_begin(int x) { assert(x==BL_WLAN_OFF||x==BL_WLAN_IDLE||x==BL_WLAN_CAL_FILE); }
+static int load_station(void)
+{
+	assert(!owner&&admin&&!permit);loads++;
+	loaded=client.wlan_probe_cb=client.wlan_remove_cb=true;
+	return 0;
+}
+static int driver_failure(const char *phase,int e) { assert(phase);return e; }
+static int start_locked(const char *phase)
+{
+	assert(!strcmp(phase,"gen4m")&&permit&&owner&&loaded);
+	starts++;
+	return 0;
+}
+static int bl_nv_fail(struct bl_nv_failure *n,const char *s,const char *d,int err)
+{
+	n->step=s;n->detail=d;n->error=err;
+	return err;
+}
+static int bl8000_nv_wifi_read_status(u8 *dst,size_t bytes,struct bl_nv_failure *n)
+{
+	assert(!permit&&owner&&admin&&bytes==sizeof(synthetic));
+	reads++;
+	if(read_error)return bl_nv_fail(n,"wifi","wifi_read",-EIO);
+	memcpy(dst,synthetic,bytes);
+	return 0;
+}
+
+/* WMT */
+
+static const char *row;
+static bool identify;
+static int read_file(const char *name,char *text,size_t size)
+{
+	assert(!strcmp(name,"stub")&&strlen(row)<size);
+	strcpy(text,row);
+	return (int)strlen(row);
+}
+static int wl_identify(const char *name,int index)
+{
+	assert(name&&index==7);identify=true;return 0;
+}
+struct owner { unsigned recoveries,resumes,attempt; struct {char name[8];int ifindex;} link; };
+#define WMT "stub"
+
+/* STA */
+
+static void gate(void)
+{
+	normal();
+	assert(!manual_request(true));
+	assert(reads==1&&releases==1&&!starts&&!loads&&!generation&&!permit&&!calibration);
+	assert(!state&&!failure&&!cleanup&&!attempt.error&&!attempt.driver&&!owner);
+	assert(!strcmp(attempt.cal_mode,"check")&&!strcmp(attempt.cal_check,"ok"));
+	assert(!strcmp(attempt.cal_detail,"ok")&&!strcmp(attempt.cal_path,"plain"));
+	assert(!strcmp(attempt.cal_tail,"none"));
+	read_error=true;assert(manual_request(true)==-EIO);read_error=false;
+	assert(!attempt.cal_check&&attempt.nv_error==-EIO&&reads==2&&releases==2);
+	assert(!permit&&!calibration&&!loads&&!generation&&!starts&&!state&&!owner);
+	synthetic[256]=1;
+	assert(manual_request(true)<0&&attempt.driver==2&&!strcmp(attempt.step,"gen4m"));
+	assert(!strcmp(attempt.cal_check,"failed")&&!strcmp(attempt.cal_detail,"control"));
+	assert(!attempt.nv_error&&reads==3&&releases==3&&!loads);
+	assert(manual_request(false)<0&&attempt.driver==2&&loads==1);
+	assert(!permit&&!starts&&!generation&&!calibration&&reads==4&&releases==4);
+	sleeping=true;assert(manual_request(true)==-EBUSY);sleeping=false;
+	state=WMT_ON;assert(manual_request(true)==-EALREADY);state=WMT_OFF;
+	permit=1;assert(manual_request(true)==-EBUSY);permit=0;
+	assert(reads==4&&!starts&&!generation&&!owner);
+	normal();assert(!manual_request(false));
+	assert(starts==1&&generation==1&&permit&&calibration&&reads==5&&releases==4);
+	assert(!strcmp(attempt.cal_mode,"start")&&!strcmp(attempt.cal_check,"ok"));
+	permit=0;mutex_lock(&owner);forget_calibration();mutex_unlock(&owner);
+	assert(releases==5&&!calibration);
+}
+
+#define LIVE "state=on bound=1 driver=1 registered=1 grant=1 power=1 " \
+	"stage=15 driver_error=0 error=0 cleanup=0 reset=-61 recoveries=0 parked=0 resumes=0 " \
+	"attempt=5 first_step=none first_error=0 first_driver=0 nv_step=none nv_error=0 "
+static void station(void)
+{
+	struct owner o={.link.ifindex=7};
+	row=LIVE "cal_mode=start cal_check=ok cal_detail=ok cal_path=both cal_tail=records\n";
+	assert(!check_board(&o,true)&&o.attempt==5&&identify);
+	row=LIVE "cal_mode=start cal_check=ok cal_detail=ok cal_path=tail cal_tail=marker\n";
+	assert(!check_board(&o,true)&&identify);
+	row=LIVE "cal_mode=start cal_check=ok cal_detail=ok cal_path=plain cal_tail=none\n";
+	assert(!check_board(&o,true)&&identify);
+	identify=false;
+	row=LIVE "cal_mode=check cal_check=ok cal_detail=ok cal_path=plain cal_tail=none\n";
+	assert(check_board(&o,false)==-ENETDOWN&&!identify);
+	row=LIVE "cal_mode=start cal_check=ok cal_detail=ok cal_path=unknown cal_tail=none\n";
+	assert(check_board(&o,false)==-ENETDOWN&&!identify);
+	row=LIVE "cal_mode=start cal_check=failed cal_detail=fem_missing cal_path=none cal_tail=none\n";
+	assert(check_board(&o,false)==-ENETDOWN&&!identify);
+	row=LIVE "cal_mode=start cal_check=ok cal_detail=ok cal_path=tail cal_tail=none\n";
+	assert(check_board(&o,false)==-ENETDOWN&&!identify);
+	row=LIVE "cal_mode=start cal_check=ok cal_detail=ok cal_path=range cal_tail=records\n";
+	assert(check_board(&o,false)==-ENETDOWN&&!identify);
+	row=LIVE "cal_mode=start cal_check=ok cal_detail=ok cal_path=tail\n";
+	assert(check_board(&o,false)==-ENETDOWN&&!identify);
+}
+
+struct firmware { unsigned placeholder; };
+
+/* FW */
+
+static void check_regions(void)
+{
+	static const struct firmware placeholder;
+
+	assert(ARRAY_SIZE(sets)==2);
+	for(unsigned i=0;i<ARRAY_SIZE(sets);i++){
+		const struct bl_fw_section *s=sets[i].sections;
+		const struct bl_fw_section *other=sets[1-i].sections;
+		assert(s[0].len==(i?4896U:4880U));
+		selected=&sets[i];wm=&placeholder;n9=NULL;
+		assert(!bl8000_wlan_fw_region(s[0].address,s[0].len,false));
+		n9=&placeholder;
+		for(unsigned j=0;j<ARRAY_SIZE(sets[i].sections);j++){
+			bool emi=j>=3;
+			assert(bl8000_wlan_fw_region(s[j].address,s[j].len,emi));
+			assert(!bl8000_wlan_fw_region(s[j].address,s[j].len,!emi));
+			assert(!bl8000_wlan_fw_region(s[j].address+1,s[j].len,emi));
+			assert(!bl8000_wlan_fw_region(s[j].address,s[j].len-1,emi));
+			if(other[j].len!=s[j].len)
+				assert(!bl8000_wlan_fw_region(s[j].address,other[j].len,emi));
+		}
+		selected=NULL;
+		assert(!bl8000_wlan_fw_region(s[0].address,s[0].len,false));
+		wm=n9=NULL;
+	}
+}
+
+/* Exercise the production dispatcher with three harmless handler stubs.
+ * The transient payload consists solely of a test ordering token.
+ */
+#define WLAN_STATUS_NOT_SUPPORTED 5
+#define TRUE 1
+#define IS_ALIGNED(v,a) (!((v)&((a)-1)))
+#define EVENT_ID_NIC_CAPABILITY_V2 0xec
+#define TAG_CAP_SINGLE_SKU 3
+#define TAG_CAP_PHY_CAP 8
+#define TAG_CAP_MAC_CAP 9
+#define TAG_CAP_TOTAL 30
+#define BL_WLAN_CAP_FORMAT 43
+#define BL_WLAN_CAP_REQUIRED 44
+#define BL_WLAN_CAP_APPLY 45
+#define BL_WLAN_CAP_PROFILE 63
+#define BL_WLAN_N9_BOARD 64
+/* CAP_STATUS */
+static struct bl8000_wlan_caps last_caps;
+static int board_error;
+static void bl8000_wlan_note_caps(const struct bl8000_wlan_caps *s) { last_caps=*s; }
+static int bl8000_wlan_select_n9(struct ADAPTER *ad)
+{
+	assert(ad && ad->prGlueInfo && bl8000_wlan_n9_profile());
+	return board_error;
+}
+struct WIFI_EVENT {
+	uint16_t u2PacketLength;
+	u8 type[2],ucEID,rest[7],aucBuffer[];
+};
+struct EVENT_NIC_CAPABILITY_V2 {
+	uint16_t u2TotalElementNum,reserved;
+	u8 aucBuffer[];
+};
+struct NIC_CAPABILITY_V2_ELEMENT { u32 t,len; };
+static u8 fgEfuseCtrlAxOn;
+static unsigned cap_calls,cap_stage,cap_reset,cap_fail,cap_order;
+static u32 get_unaligned_le32(const u8 *p)
+{
+	return (u32)p[0]|((u32)p[1]<<8)|((u32)p[2]<<16)|((u32)p[3]<<24);
+}
+static int bl8000_wlan_fail(unsigned stage,int error)
+{
+	assert(error<0);
+	if(!cap_stage)cap_stage=stage;
+	return error;
+}
+static void rlmDomainResetCtrlInfo(int force) { assert(force);cap_reset++; }
+static u32 cap_stub(struct ADAPTER *ad,u8 *p)
+{
+	cap_calls++;cap_order=cap_order*10+p[0];
+	ad->chip_info->u4ChipIpConfig=8;ad->chip_info->u4ChipIpVersion=9;
+	ad->chip_info->u2ADieChipVersion=7;fgEfuseCtrlAxOn=1;
+	return cap_fail==cap_calls?WLAN_STATUS_NOT_SUPPORTED:WLAN_STATUS_SUCCESS;
+}
+static const struct {
+	u32 tag_type;
+	u32 (*hdlr)(struct ADAPTER *,u8 *);
+} gNicCapabilityV2InfoTable[]={{3,cap_stub},{8,cap_stub},{9,cap_stub}};
+static unsigned bl_cap_size(u32 tag) { return tag==3||tag==8||tag==9?4:0; }
+
+/* CAP */
+
+static void caps(unsigned problem,unsigned expected)
+{
+	struct GLUE_INFO glue={true};
+	struct mt66xx_chip_info chip={.u4ChipIpConfig=1,.u4ChipIpVersion=2,.u2ADieChipVersion=3};
+	struct ADAPTER ad={.prGlueInfo=&glue,.chip_info=&chip};
+	const u8 order[]={9,3,8};
+	unsigned bytes=sizeof(struct WIFI_EVENT)+4+sizeof(order)*12;
+	struct WIFI_EVENT *ev=calloc(1,bytes);
+	struct EVENT_NIC_CAPABILITY_V2 *v2;
+	u32 result;
+
+	assert(ev);
+	cap_calls=cap_stage=cap_reset=cap_order=0;fgEfuseCtrlAxOn=0;
+	cap_fail=problem==4?2:0;
+	ev->ucEID=EVENT_ID_NIC_CAPABILITY_V2;
+	ev->u2PacketLength=bytes;
+	v2=(void *)ev->aucBuffer;v2->u2TotalElementNum=ARRAY_SIZE(order);
+	for(unsigned i=0;i<ARRAY_SIZE(order);i++){
+		u8 *p=v2->aucBuffer+i*12;
+		p[0]=order[i];p[4]=4;p[8]=order[i];
+	}
+	if(problem==1)bytes--;
+	if(problem==2)v2->aucBuffer[24]=9;
+	if(problem==3)v2->aucBuffer[24]=20;
+	if(problem==5)v2->aucBuffer[28]=8;
+	result=nicCmdEventQueryNicCapabilityV2(&ad,ev,bytes);
+	assert(cap_stage==expected);
+	if(!expected){
+		assert(!result&&cap_calls==3&&cap_order==938&&!cap_reset);
+	}else{
+		assert(result&&chip.u4ChipIpConfig==1&&chip.u4ChipIpVersion==2);
+		assert(chip.u2ADieChipVersion==3&&!fgEfuseCtrlAxOn);
+		if(expected==BL_WLAN_CAP_APPLY)
+			assert(cap_calls==2&&cap_order==93&&cap_reset==1);
+		else assert(!cap_calls&&!cap_reset);
+	}
+	free(ev);
+}
+
+/* Independent (tag, length) pairs from the two firmware tables. */
+static void n9_caps(unsigned which, unsigned problem, unsigned expected)
+{
+	static const u8 layout[][2] = {
+		{0,28},{4,4},{5,20},{6,24},{7,8},{8,12},{9,4},{10,12},
+		{11,12},{12,4},{13,4},{14,44},{16,36},{17,36},{18,8},
+		{20,20},{21,12},{25,4},{29,4},{30,4}
+	};
+	static const struct firmware placeholder;
+	struct GLUE_INFO glue={true};
+	struct mt66xx_chip_info chip={.u4ChipIpConfig=1,.u4ChipIpVersion=2,.u2ADieChipVersion=3};
+	struct ADAPTER ad={.prGlueInfo=&glue,.chip_info=&chip};
+	struct WIFI_EVENT *ev=calloc(1,480);
+	struct EVENT_NIC_CAPABILITY_V2 *v2;
+	unsigned bytes=476,offset=0;
+	u32 result;
+
+	assert(ev && which<ARRAY_SIZE(sets));
+	wm=n9=&placeholder;
+	selected=problem==1?NULL:&sets[which];
+	cap_calls=cap_stage=cap_reset=cap_order=cap_fail=0;fgEfuseCtrlAxOn=0;
+	board_error=problem==6?-EINVAL:0;
+	ev->ucEID=EVENT_ID_NIC_CAPABILITY_V2;
+	ev->u2PacketLength=bytes;
+	v2=(void *)ev->aucBuffer;v2->u2TotalElementNum=ARRAY_SIZE(layout);
+	for(unsigned i=0;i<ARRAY_SIZE(layout);++i){
+		u8 *p=v2->aucBuffer+offset;
+		p[0]=layout[i][0];p[4]=layout[i][1];p[8]=p[0];
+		if (problem==2 && p[0]==8) p[0]=15;
+		if (problem==3 && p[0]==9) p[0]=15;
+		if (problem==4 && p[0]==30) p[0]=28;
+		if (problem==5 && p[0]==30) p[4]=8;
+		if (problem==8 && p[0]==9) p[0]=8;
+		offset+=8+layout[i][1];
+	}
+	assert(offset+16==bytes);
+	if(problem==7)ev->u2PacketLength=bytes=480;
+	if(problem==9)v2->u2TotalElementNum--;
+	if(problem==10)bytes--;
+	result=nicCmdEventQueryNicCapabilityV2(&ad,ev,bytes);
+	assert(cap_stage==expected);
+	if(!expected){
+		assert(!result && cap_calls==2 && cap_order==89 && !cap_reset);
+		assert(!strcmp(last_caps.result,"ready") && !strcmp(last_caps.profile,"n9"));
+		assert(!strcmp(last_caps.firmware,which?"eea":"v10"));
+		assert(last_caps.phy && last_caps.mac && !last_caps.sku);
+		assert(!last_caps.mismatch && last_caps.count==20 && last_caps.bytes==476);
+	}else{
+		assert(result && chip.u4ChipIpConfig==1 && chip.u4ChipIpVersion==2);
+		assert(chip.u2ADieChipVersion==3 && !fgEfuseCtrlAxOn);
+		if(expected==64)assert(cap_reset==1 && cap_calls==2);
+		else assert(!cap_reset && !cap_calls);
+	}
+	selected=NULL;wm=n9=NULL;board_error=0;free(ev);
+}
+
+/* Test the exact pair of registered callbacks, with a synthetic resource
+ * owner. No kernel call, register or firmware image is linked here. */
+#define READ_ONCE(v) (v)
+#define FALSE 0
+#define BL_WLAN_PROBE 8
+#define BL_WLAN_ON 15
+#define BL_WLAN_QUIESCE 16
+#define BL_WLAN_AXI_READY 53
+#define BL_WLAN_POOL_VERIFY 55
+#define BL_WLAN_POOL_FAULT 56
+static struct { void *cpu; size_t bytes; } chunks[1];
+static struct test_dev { int dev; } platform, *g_prPlatDev=&platform;
+static struct test_bus { struct { void *pucIoremapAddr; } rSwWfdmaInfo; } bus;
+static struct test_chip { struct test_bus *bus_info; } chip_under_test={&bus};
+static struct test_irq { unsigned u4ReadyFlag; } irq, *irq_glue;
+static int mt66xx_driver_data_soc5_0,fgIsResetting;
+static bool probed,probe_unwound,pool_attached=true,csr=true;
+static bool power_owned,fw_owned,live;
+static unsigned removes,stops,poweroffs,scenario;
+static struct test_chip *bl_chip(void) { return &chip_under_test; }
+static bool bl8000_wlan_owns_power(void) { return power_owned; }
+static bool bl8000_wlan_owns_rf(void) { return false; }
+static int bl8000_wlan_rf_off(void) { return 0; }
+static void bl8000_wlan_reset_live(bool on) { live=on; }
+static void bl8000_wlan_stage(unsigned stage) { assert(stage); }
+static int bl8000_wlan_last_error(void) { return cap_stage?-EIO:0; }
+static int bl8000_wlan_cal_prepare(void) { g_NvramFsm=NVRAM_STATE_READY;return 0; }
+static int bl8000_wlan_fw_prepare(int *dev)
+{
+	assert(dev==&platform.dev&&!fw_owned);fw_owned=true;return 0;
+}
+static void bl8000_wlan_fw_release(void) { fw_owned=false; }
+static int bl_pool_verify(void)
+{
+	assert(!power_owned && fw_owned && g_NvramFsm==NVRAM_STATE_READY);
+	return scenario==6 ? -ESTALE : 0;
+}
+static bool mt6877_emi_wlan_faulted(void) { return scenario==7; }
+static int asicConnac2xPwrOnWmMcu(struct test_chip *chip)
+{
+	assert(chip==bl_chip()&&!power_owned&&fw_owned);
+	if(scenario==1)return -ENODEV;
+	power_owned=true;
+	return scenario==2?-ETIMEDOUT:0;
+}
+static int asicConnac2xPwrOffWmMcu(struct test_chip *chip)
+{
+	assert(chip==bl_chip()&&power_owned&&!irq_glue&&!fw_owned);
+	++poweroffs;power_owned=false;return 0;
+}
+static int test_probe(void *device,void *data)
+{
+	assert(device==g_prPlatDev&&data==&mt66xx_driver_data_soc5_0&&power_owned);
+	if(scenario==3)return bl8000_wlan_fail(50,-EINVAL);
+	irq_glue=&irq;irq.u4ReadyFlag=1;bus.rSwWfdmaInfo.pucIoremapAddr=&irq;
+	if(scenario!=4)g_NvramFsm=NVRAM_STATE_SEND_TO_FW;
+	return 0;
+}
+static void test_remove(void)
+{
+	assert(power_owned&&probed&&irq_glue);++removes;
+	irq_glue=NULL;bus.rSwWfdmaInfo.pucIoremapAddr=NULL;
+}
+static int (*pfWlanProbe)(void *,void *)=test_probe;
+static void (*pfWlanRemove)(void)=test_remove;
+static int bl8000_sta_stop_result(void)
+{
+	++stops;return scenario==3?-EIO:0;
+}
+
+/* AXI */
+
+static void lifecycle(void)
+{
+	for(scenario=1;scenario<=7;scenario++){
+		cap_stage=removes=stops=poweroffs=0;
+		int rc=hifAxiProbe();
+		if(scenario==6){
+			assert(rc==-ESTALE&&cap_stage==BL_WLAN_POOL_VERIFY);
+			assert(!power_owned&&!fw_owned&&!live&&!probed&&!removes&&!stops);
+			assert(!poweroffs&&g_NvramFsm==NVRAM_STATE_INIT);
+			continue;
+		}
+		if(scenario==1){
+			assert(rc==-ENODEV&&!power_owned&&!fw_owned&&g_NvramFsm==NVRAM_STATE_INIT);
+			continue;
+		}
+		assert(power_owned&&!poweroffs&&!removes&&!stops);
+		assert((scenario==5)==(rc==0)&&live==(scenario==5));
+		if(scenario==3)assert(cap_stage==50&&probe_unwound&&!probed);
+		if(scenario==4)assert(cap_stage==BL_WLAN_AXI_READY&&probed);
+		if(scenario==7)assert(rc==-EIO&&cap_stage==BL_WLAN_POOL_FAULT&&probed);
+		assert(hifAxiRemove()==(scenario==3?-EIO:0));
+		assert(!power_owned&&!fw_owned&&!live&&!probed&&!probe_unwound&&!irq_glue);
+		assert(poweroffs==1&&stops==(scenario>=3)&&removes==(scenario>=4));
+		if(scenario==3){
+			assert(cap_stage==50&&!hifAxiRemove());
+			assert(poweroffs==1&&stops==1&&!removes);
+		}
+	}
+}
+
+int main(void)
+{
+	struct bl8000_wlan_cal_status result;
+	unsigned first,last,a,b;
+	normal();accepted("plain","none",262,19);
+	assert(bl8000_wlan_cal_check(synthetic,sizeof(synthetic)-1,&result)<0);
+	assert(!strcmp(result.detail,"size"));
+	init();first=tlv(7,3);last=tlv(10,1);mark();accepted("range","none",first,last-first);
+	init();first=tlv(7,1);tlv(8,1);tlv(11,2);tlv(9,1);last=tlv(10,1);
+	mark();accepted("range","none",first,last-first);
+	init();first=tlv(7,1);tlv(9,2);tlv(8,1);last=tlv(10,1);
+	mark();tlv(11,1);accepted("both","records",first,last-first);
+	normal();tlv(11,1497);accepted("tail","records",262,19);
+	normal();put16(260,pos-256+1);accepted("tail","marker",262,19);
+	normal();put16(260,pos-256+2);accepted("tail","marker",262,19);
+	init();first=tlv(7,509);last=tlv(10,1);mark();accepted("range","none",first,last-first);
+	normal();a=tlv(21,2);tlv(14,1);b=tlv(16,2);mark();
+	stage_record();assert(!bl_fem_record()&&bl_precal_size==32);
+	assert(!memcmp(g_aucNvram_OnlyPreCal+19,synthetic+a,5));
+	assert(!memcmp(g_aucNvram_OnlyPreCal+24,synthetic+b,5));
+	for(unsigned i=29;i<512;i++)assert(!g_aucNvram_OnlyPreCal[i]);
+	assert(!load_record()&&sent==pos);
+	forced_failure=2;assert(load_record()==WLAN_STATUS_FAILURE&&queued==2);
+	assert(g_NvramFsm==NVRAM_STATE_READY);
+	normal();synthetic[256]=1;rejected("control");
+	normal();put16(257,1);rejected("control_length");
+	normal();put16(260,0xffff);rejected("fem_limit");
+	normal();tlv(0,2);rejected("duplicate_control");
+	normal();tlv(7,1);rejected("duplicate_tag");
+	normal();tlv(16,2);rejected("fem_cross");
+	normal();put16(260,8);rejected("fem_cross");
+	init();tlv(10,1);mark();rejected("fem_order");
+	init();tlv(7,1);mark();rejected("fem_missing");
+	init();tlv(7,0);tlv(10,1);mark();rejected("fem_empty");
+	init();tlv(16,1);tlv(7,2);tlv(10,1);mark();rejected("fem_aux");
+	normal();tlv(16,2);tlv(21,2);mark();rejected("fem_overlap");
+	init();tlv(7,510);tlv(10,1);mark();rejected("fem_overflow");
+	normal();tlv(11,1498);rejected("fragment");
+	normal();synthetic[pos]=11;put16(pos+1,0xffff);rejected("tlv_size");
+	for(unsigned tail=0;tail<3;tail++){
+		normal();tlv(11,1497);tlv(12,1497);tlv(13,1497);
+		tlv(14,sizeof(synthetic)-pos-3-tail);
+		rejected(tail?"header":"missing_end");
+	}
+	gate();station();check_regions();
+	caps(0,0);caps(1,43);caps(2,43);caps(3,44);caps(4,45);caps(5,43);
+	for(unsigned v=0;v<2;v++){
+		n9_caps(v,0,0);n9_caps(v,1,63);n9_caps(v,2,44);n9_caps(v,3,44);
+		n9_caps(v,4,63);n9_caps(v,5,43);n9_caps(v,6,64);n9_caps(v,7,63);
+		n9_caps(v,8,43);n9_caps(v,9,63);n9_caps(v,10,43);
+	}
+	lifecycle();
+	puts("Offline Wi-Fi TLV, WMT, firmware regions, capability order and station checks completed.");
+	return 0;
+}

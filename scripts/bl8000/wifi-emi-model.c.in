@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Host-only. Mock DRAM, responses and tasks. No kernel headers or I/O. */
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+struct device;
+
+typedef int32_t s32;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef u64 dma_addr_t;
+typedef int atomic_t;
+#define CONFIG_MTK_BL8000_WLAN 1
+#define EPROBE_DEFER 517
+#define BIT(n) (1U << (n))
+#define GENMASK(h,l) ((~0U << (l)) & (~0U >> (31 - (h))))
+#define IS_ALIGNED(n,a) (!((n) & ((a)-1U)))
+#define SZ_64K 0x10000U
+#define SZ_16M 0x1000000U
+#define U32_MAX UINT32_MAX
+#define ATOMIC_INIT(n) (n)
+#define atomic_read(p) (*(p))
+#define smp_store_release(p,v) (*(p) = (v))
+#define smp_load_acquire(p) (*(p))
+#define in_interrupt() 0
+#define irqs_disabled() 0
+#define in_atomic() 0
+#define scnprintf snprintf
+#define dev_err(...) ((void)0)
+#define lockdep_assert_held(p) assert(*(p))
+#define mutex_lock(p) do { assert(!*(p)); *(p) = 1; } while (0)
+#define mutex_unlock(p) do { assert(*(p)); *(p) = 0; } while (0)
+
+/* TYPES */
+
+#define MOCK_POOL 0x72000000U
+#define FIRST 0x3200U
+#define LAST  0x32f1U
+#define LOW   0x00b6da28U
+#define HIGH  0x00b6db6dU
+
+struct arm_smccc_res { unsigned long a0; };
+struct device { int unused; };
+static struct device client;
+static int emi_lock;
+static struct {
+	u64 start, end;
+	bool ap_installed;
+	u32 ap_ack, wlan_ack;
+} mock, *emi = &mock;
+static struct emi_observed active[32];
+static unsigned int sets, reads, faults, fail_set, drift_read;
+static bool hidden, drop, malformed;
+static int atomic_xchg(int *p, int v) { int old = *p; *p = v; return old; }
+static void bl8000_wmt_emi_violation(void) { faults++; }
+
+/* Only replace OF/DMA ownership, threading and the monitor. */
+static int emi_wlan_pool(struct device *dev, dma_addr_t dma, size_t bytes, u64 *base)
+{
+	if (dev != &client || dma != MOCK_POOL || bytes != 0xf20000)
+		return -EINVAL;
+	*base = MOCK_POOL;
+	return 0;
+}
+
+static void arm_smccc_smc(u32 service, u32 op, u32 a, u32 b, u32 c,
+			  u32 x, u32 y, u32 z, struct arm_smccc_res *out)
+{
+	assert(emi_lock && service == 0xc200050bU && !x && !y && !z);
+	if (op == 2) {
+		assert(a <= 2 && b < 32 && c <= 1);
+		out->a0 = a == 0 ? active[b].sa : a == 1 ? active[b].ea :
+			  active[b].apc[c];
+		if (++reads == drift_read)
+			out->a0 ^= 1;
+		return;
+	}
+	assert(op == 0 && sets < 2);
+	assert(a == ((18U << 24) | 0x7200U));
+	assert(b == (((1U - sets) << 24) | 0x72f1U));
+	assert(c == (!sets ? HIGH : (LOW | BIT(31))));
+	sets++;
+	out->a0 = sets == fail_set ? 1U : 0U;
+	if (out->a0 || drop)
+		return;
+	active[18].sa = FIRST;
+	active[18].ea = LAST;
+	active[18].apc[b >> 24] = hidden ? (c & 0xffffffU) : c;
+	if (malformed && sets == 2)
+		active[18].apc[1] ^= 1;
+}
+
+/* POLICY */
+
+static void fresh(void)
+{
+	assert(!emi_lock);
+	memset(active, 0, sizeof(active));
+	memset(&wlan_emi, 0, sizeof(wlan_emi));
+	memset(&mock, 0, sizeof(mock));
+	mock.start = 0x40000000;
+	mock.end = 0x13fffffffULL;
+	mock.ap_installed = true;
+	mock.ap_ack = 3;
+	active[31].ea = 0xffff;
+	for (unsigned int i = 0; i < 16; i++)
+		active[31].apc[i / 8] |= ap_apc[i] << (3 * (i % 8));
+	wlan_fault_base = 0;
+	wlan_fault = 0;
+	sets = reads = faults = fail_set = drift_read = 0;
+	hidden = true;
+	drop = malformed = false;
+}
+
+static int bind_pool(void)
+{
+	return mt6877_emi_bind_wlan(&client, MOCK_POOL, 0xf20000);
+}
+
+static int verify(void)
+{
+	unsigned int before = sets;
+	int result = mt6877_emi_verify_wlan(&client, MOCK_POOL, 0xf20000);
+
+	assert(before == sets);
+	return result;
+}
+
+static void status(const char *label)
+{
+	char buf[256];
+	unsigned int before = reads + sets;
+	int n = mt6877_emi_wlan_status(buf, sizeof(buf));
+
+	assert(n > 0 && (size_t)n < sizeof(buf) && strstr(buf, label));
+	assert(buf[n - 1] == '\n' && before == reads + sets);
+}
+
+static void fault_at(u32 lo, u32 hi)
+{
+	u32 v[] = { 1, lo, hi };
+
+	emi_wlan_observe_fault(v);
+}
+
+int main(void)
+{
+	fresh();
+	status("wlan_emi=idle");
+	fault_at(FIRST << 16, 0);
+	assert(!faults && !mt6877_emi_wlan_faulted());
+	assert(verify() == -ESTALE && !sets);
+	assert(mt6877_emi_bind_wlan(NULL, MOCK_POOL, 0xf20000) == -EINVAL);
+	assert(mt6877_emi_bind_wlan(&client, MOCK_POOL + 1, 0xf20000) == -EINVAL);
+	assert(mt6877_emi_bind_wlan(&client, MOCK_POOL, 0xf10000) == -EINVAL);
+	assert(!sets && !reads);
+	assert(!bind_pool() && sets == 2);
+	assert(!verify() && !verify() && !bind_pool() && sets == 2);
+	status("ack=3 lock=requested checks=2 fault=0");
+	fault_at((FIRST << 16) - 1, 0);
+	fault_at((LAST + 1) << 16, 0);
+	fault_at(FIRST << 16, 1);
+	assert(!faults);
+	fault_at(FIRST << 16, 0);
+	fault_at((FIRST << 16) + 0xc000, 0);
+	assert(faults == 1 && verify() == -EIO);
+	status("detail=violation");
+	assert(bind_pool() == -EIO && sets == 2);
+
+	fresh();
+	hidden = false;
+	active[31].apc[0] |= BIT(31);
+	assert(!bind_pool() && !verify());
+	status("lock=visible");
+	active[18].apc[0] &= ~BIT(31);
+	assert(verify() == -EACCES && sets == 2);
+
+	fresh();
+	active[18] = (struct emi_observed){ FIRST, LAST, { LOW, HIGH } };
+	assert(bind_pool() == -EACCES && !sets);
+	active[18].apc[0] |= BIT(31);
+	assert(!bind_pool() && !verify() && !sets);
+	status("origin=existing");
+	status("ack=0 lock=visible");
+	memset(&active[18], 0, sizeof(active[18]));
+	assert(verify() == -ENODATA && bind_pool() == -ENODATA && !sets);
+
+	fresh();
+	mock.ap_ack = 2;
+	assert(bind_pool() == -ENODEV && !sets);
+	mock.ap_ack = 3;
+	active[31].apc[1] ^= 1;
+	assert(bind_pool() == -EACCES && !sets);
+	fresh();
+	active[27].sa = LAST;
+	active[27].ea = LAST + 1;
+	assert(bind_pool() == -EBUSY && !sets);
+	status("detail=overlap");
+	active[27].sa = 0xffff;
+	assert(bind_pool() == -ERANGE && !sets);
+	fresh();
+	active[18].ea = LAST;
+	assert(bind_pool() == -EBUSY && !sets);
+	active[18].sa = FIRST;
+	assert(bind_pool() == -EACCES && !sets);
+	status("detail=policy");
+	fresh();
+	drift_read = 129;
+	assert(bind_pool() == -EAGAIN && !sets);
+	fresh();
+	drift_read = 385;
+	assert(bind_pool() == -EAGAIN && sets == 2);
+	assert(bind_pool() == -EAGAIN && sets == 2);
+
+	for (unsigned int fail = 1; fail <= 2; fail++) {
+		fresh();
+		fail_set = fail;
+		assert(bind_pool() == -EIO && sets == fail);
+		status(fail == 1 ? "detail=set-high" : "detail=set-low");
+		status(fail == 1 ? "ack=0" : "ack=2");
+		assert(bind_pool() == -EIO && verify() == -EIO && sets == fail);
+	}
+	fresh();
+	drop = true;
+	assert(bind_pool() == -ENODATA && sets == 2);
+	assert(bind_pool() == -ENODATA && sets == 2);
+	fresh();
+	malformed = true;
+	assert(bind_pool() == -EACCES && sets == 2);
+	status("detail=policy");
+	fresh();
+	assert(!bind_pool() && !verify());
+	active[18].apc[0] ^= BIT(3);
+	assert(verify() == -EACCES && sets == 2);
+	puts("WLAN EMI mock policy and lifetime OK");
+	return 0;
+}

@@ -40,6 +40,7 @@
 #include <linux/memory_group_manager.h>
 
 #include <mali_kbase.h>
+#include <linux/soc/mediatek/bl8000-gbm.h>
 #include <mali_kbase_mem_linux.h>
 #include <tl/mali_kbase_tracepoints.h>
 #include <uapi/gpu/arm/midgard/mali_kbase_ioctl.h>
@@ -987,7 +988,8 @@ int kbase_mem_flags_change(struct kbase_context *kctx, u64 gpu_addr, unsigned in
 		goto out_unlock;
 	}
 
-	if (IS_ENABLED(CONFIG_MALI_DMA_BUF_MAP_ON_DEMAND)) {
+	if (IS_ENABLED(CONFIG_MALI_DMA_BUF_MAP_ON_DEMAND) ||
+	    bl8000_stream_buffer(reg->gpu_alloc->imported.umm.dma_buf)) {
 		/* Future use will use the new flags, existing mapping
 		 * will NOT be updated as memory should not be in use
 		 * by the GPU when updating the flags.
@@ -1064,7 +1066,8 @@ int kbase_mem_do_sync_imported(struct kbase_context *kctx,
 	 * Instead, only support syncing when we always map dma-bufs on import,
 	 * or if the particular buffer is mapped right now.
 	 */
-	if (IS_ENABLED(CONFIG_MALI_DMA_BUF_MAP_ON_DEMAND) &&
+	if ((IS_ENABLED(CONFIG_MALI_DMA_BUF_MAP_ON_DEMAND) ||
+	     bl8000_stream_buffer(reg->gpu_alloc->imported.umm.dma_buf)) &&
 	    !reg->gpu_alloc->imported.umm.current_mapping_usage_count)
 		return ret;
 
@@ -1148,7 +1151,9 @@ static void kbase_mem_umm_unmap_attachment(struct kbase_context *kctx,
 				 alloc->imported.umm.sgt, DMA_BIDIRECTIONAL);
 	alloc->imported.umm.sgt = NULL;
 
-	kbase_remove_dma_buf_usage(kctx, alloc);
+	/* A rejected SG list was never counted as an imported mapping. */
+	if (alloc->nents)
+		kbase_remove_dma_buf_usage(kctx, alloc);
 
 	memset(pa, 0xff, sizeof(*pa) * alloc->nents);
 	alloc->nents = 0;
@@ -1392,7 +1397,8 @@ void kbase_mem_umm_unmap(struct kbase_context *kctx,
 					       reg->start_pfn,
 					       reg->nr_pages,
 					       kctx->as_nr);
-		WARN_ON(err);
+		if (WARN_ON(err))
+			bl8000_stream_fault(alloc->imported.umm.dma_buf);
 	}
 
 	kbase_mem_umm_unmap_attachment(kctx, alloc);
@@ -1459,6 +1465,13 @@ static struct kbase_va_region *kbase_mem_from_umm(struct kbase_context *kctx,
 		return NULL;
 	}
 
+	if (bl8000_stream_buffer(dma_buf) &&
+	    (padding || (*flags & (BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
+				    BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP)))) {
+		dma_buf_detach(dma_buf, dma_attachment);
+		dma_buf_put(dma_buf);
+		return NULL;
+	}
 	*va_pages = (PAGE_ALIGN(dma_buf->size) >> PAGE_SHIFT) + padding;
 	if (!*va_pages) {
 		dma_buf_detach(dma_buf, dma_attachment);
@@ -1515,10 +1528,23 @@ static struct kbase_va_region *kbase_mem_from_umm(struct kbase_context *kctx,
 
 	reg->gpu_alloc = kbase_alloc_create(kctx, *va_pages,
 			KBASE_MEM_TYPE_IMPORTED_UMM, group_id);
-	if (IS_ERR_OR_NULL(reg->gpu_alloc))
+	if (IS_ERR_OR_NULL(reg->gpu_alloc)) {
+		dma_buf_detach(dma_buf, dma_attachment);
+		dma_buf_put(dma_buf);
 		goto no_alloc;
+	}
 
 	reg->cpu_alloc = kbase_mem_phy_alloc_get(reg->gpu_alloc);
+	/* The final put owns the attachment even if the first GPU
+	 * mapping fails. Establish ownership before validating flags.
+	 */
+	reg->gpu_alloc->type = KBASE_MEM_TYPE_IMPORTED_UMM;
+	reg->gpu_alloc->imported.umm.sgt = NULL;
+	reg->gpu_alloc->imported.umm.dma_buf = dma_buf;
+	reg->gpu_alloc->imported.umm.dma_attachment = dma_attachment;
+	reg->gpu_alloc->imported.umm.current_mapping_usage_count = 0;
+	reg->gpu_alloc->imported.umm.need_sync = need_sync;
+	reg->gpu_alloc->imported.umm.kctx = kctx;
 
 	if (kbase_update_region_flags(kctx, reg, *flags) != 0)
 		goto error_out;
@@ -1536,53 +1562,45 @@ static struct kbase_va_region *kbase_mem_from_umm(struct kbase_context *kctx,
 	if (padding)
 		reg->flags |= KBASE_REG_IMPORT_PAD;
 
-	reg->gpu_alloc->type = KBASE_MEM_TYPE_IMPORTED_UMM;
-	reg->gpu_alloc->imported.umm.sgt = NULL;
-	reg->gpu_alloc->imported.umm.dma_buf = dma_buf;
-	reg->gpu_alloc->imported.umm.dma_attachment = dma_attachment;
-	reg->gpu_alloc->imported.umm.current_mapping_usage_count = 0;
-	reg->gpu_alloc->imported.umm.need_sync = need_sync;
-	reg->gpu_alloc->imported.umm.kctx = kctx;
 	reg->extension = 0;
 
 #if IS_ENABLED(CONFIG_MTK_IOMMU_V2)
 	/* 64-bit address range is the max */
 	if (*va_pages > (U64_MAX / PAGE_SIZE))
-		return NULL;
+		goto error_out;
 
 	if (kctx->kbdev->client == NULL) {
 		dev_warn(kctx->kbdev->dev, "invalid ion client!\n");
-		return NULL;
+		goto error_out;
 	}
 
 	ion_handle = ion_import_dma_buf(kctx->kbdev->client, dma_buf);
 
 	if (IS_ERR(ion_handle)) {
 		dev_warn(kctx->kbdev->dev, "import ion handle failed!\n");
-		return NULL;
+		goto error_out;
 	}
 
 	reg->gpu_alloc->imported.umm.ion_client = kctx->kbdev->client;
 	reg->gpu_alloc->imported.umm.ion_handle = ion_handle;
 #endif
 
-	if (!IS_ENABLED(CONFIG_MALI_DMA_BUF_MAP_ON_DEMAND)) {
+	/* BL8000 GBM keeps the VA for the lifetime of a surface. Only
+	 * map physical pages inside the existing external-resource
+	 * window. Leave the normal OEM eager import path unchanged. */
+	if (!IS_ENABLED(CONFIG_MALI_DMA_BUF_MAP_ON_DEMAND) &&
+	    !bl8000_stream_buffer(dma_buf)) {
 		int err;
-
-		reg->gpu_alloc->imported.umm.current_mapping_usage_count = 1;
 
 		err = kbase_mem_umm_map_attachment(kctx, reg);
 		if (err) {
-#if IS_ENABLED(CONFIG_MTK_IOMMU_V2)
-			ion_free(kctx->kbdev->client, ion_handle);
-			ion_handle = NULL;
-#endif
 			dev_warn(kctx->kbdev->dev,
 				 "Failed to map dma-buf %pK on GPU: %d\n",
 				 dma_buf, err);
 			goto error_out;
 		}
 
+		reg->gpu_alloc->imported.umm.current_mapping_usage_count = 1;
 		*flags |= KBASE_MEM_IMPORT_HAVE_PAGES;
 	}
 

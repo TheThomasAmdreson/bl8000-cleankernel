@@ -8527,6 +8527,50 @@ static bool nl80211_valid_wpa_versions(u32 wpa_versions)
 				  NL80211_WPA_VERSION_2));
 }
 
+/* This 4.19 tree advertises a maxattr past SAE_PASSWORD. New station
+ * clients consequently use the WPA3 version bit for external SAE even
+ * though neither a password nor a PMK is offloaded to the driver.
+ * Require explicit per-interface SAE support and a single owned SAE
+ * transaction. Preserve the old mask on APs and other connect paths.
+ */
+static bool nl80211_external_sae_version(struct cfg80211_registered_device *rdev,
+					 struct genl_info *info,
+					 const struct cfg80211_crypto_settings *crypto)
+{
+	const struct wiphy *w = &rdev->wiphy;
+	const struct net_device *dev;
+	unsigned int i;
+	int j;
+
+	if (crypto->wpa_versions != NL80211_WPA_VERSION_3 ||
+	    info->genlhdr->cmd != NL80211_CMD_CONNECT ||
+	    !rdev->ops->external_auth || !(w->features & NL80211_FEATURE_SAE) ||
+	    !w->iftype_akm_suites || crypto->n_akm_suites != 1 ||
+	    crypto->akm_suites[0] != WLAN_AKM_SUITE_SAE ||
+	    !info->attrs[NL80211_ATTR_SOCKET_OWNER] ||
+	    !info->attrs[NL80211_ATTR_EXTERNAL_AUTH_SUPPORT] ||
+	    !info->attrs[NL80211_ATTR_AUTH_TYPE] ||
+	    nla_get_u32(info->attrs[NL80211_ATTR_AUTH_TYPE]) != NL80211_AUTHTYPE_SAE ||
+	    !info->attrs[NL80211_ATTR_USE_MFP] ||
+	    nla_get_u32(info->attrs[NL80211_ATTR_USE_MFP]) != NL80211_MFP_REQUIRED ||
+	    info->attrs[NL80211_ATTR_SAE_PASSWORD] || info->attrs[NL80211_ATTR_PMK])
+		return false;
+	dev = info->user_ptr[1];
+	if (!dev || !dev->ieee80211_ptr ||
+	    dev->ieee80211_ptr->iftype != NL80211_IFTYPE_STATION)
+		return false;
+	for (i = 0; i < w->num_iftype_akm_suites; i++) {
+		const struct wiphy_iftype_akm_suites *s = &w->iftype_akm_suites[i];
+
+		if (!(s->iftypes_mask & BIT(NL80211_IFTYPE_STATION)) || !s->akm_suites)
+			continue;
+		for (j = 0; j < s->n_akm_suites; j++)
+			if (s->akm_suites[j] == WLAN_AKM_SUITE_SAE)
+				return true;
+	}
+	return false;
+}
+
 static int nl80211_authenticate(struct sk_buff *skb, struct genl_info *info)
 {
 	struct cfg80211_registered_device *rdev = info->user_ptr[0];
@@ -8730,12 +8774,9 @@ static int nl80211_crypto_settings(struct cfg80211_registered_device *rdev,
 			return -EINVAL;
 	}
 
-	if (info->attrs[NL80211_ATTR_WPA_VERSIONS]) {
+	if (info->attrs[NL80211_ATTR_WPA_VERSIONS])
 		settings->wpa_versions =
 			nla_get_u32(info->attrs[NL80211_ATTR_WPA_VERSIONS]);
-		if (!nl80211_valid_wpa_versions(settings->wpa_versions))
-			return -EINVAL;
-	}
 
 	if (info->attrs[NL80211_ATTR_AKM_SUITES]) {
 		void *data;
@@ -8753,6 +8794,10 @@ static int nl80211_crypto_settings(struct cfg80211_registered_device *rdev,
 
 		memcpy(settings->akm_suites, data, len);
 	}
+
+	if (!nl80211_valid_wpa_versions(settings->wpa_versions) &&
+	    !nl80211_external_sae_version(rdev, info, settings))
+		return -EINVAL;
 
 	if (info->attrs[NL80211_ATTR_PMK]) {
 		if (nla_len(info->attrs[NL80211_ATTR_PMK]) != WLAN_PMK_LEN)

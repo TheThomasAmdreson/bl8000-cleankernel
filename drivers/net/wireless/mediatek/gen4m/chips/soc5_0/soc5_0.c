@@ -494,9 +494,11 @@ static void soc5_0asicConnac2xWfdmaManualPrefetch(
 		HAL_MCR_WR(prAdapter, u4Addr, u4WrVal);
 		u4WrVal += 0x00400000;
 	}
+	/* Factory .text+0x163d08..0x163d20. TX18 follows TX10 at
+	 * 0x04800004. Rewinding to 0x04000004 would alias TX9. */
 	HAL_MCR_WR(prAdapter,
 		   WF_WFDMA_HOST_DMA0_WPDMA_TX_RING18_EXT_CTRL_ADDR,
-		   0x04000004);
+		   u4WrVal);
 	u4WrVal += 0x00400000;
 
 	/* fill last dummy ring */
@@ -631,6 +633,10 @@ static void soc5_0asicConnac2xWpdmaConfig(struct GLUE_INFO *prGlueInfo,
 		HAL_MCR_WR(prAdapter, u4DmaCfgCr, GloCfg.word);
 		configWfdmaRxRingThreshold(prAdapter);
 	}
+	/* Both paths in V10 and EEA converge at .text+0x16388c.
+	 * +0x1638b4..0x1638bc writes 0x0f14 at 0x7c024260 + 0x88. */
+	HAL_MCR_WR(prAdapter, WF_WFDMA_HOST_DMA0_HOST_PER_DLY_INT_CFG_ADDR,
+		   0x00000f14);
 }
 
 static void soc5_0_triggerInt(struct GLUE_INFO *prGlueInfo)
@@ -765,6 +771,7 @@ static int wf_timeout_setup(void)
  */
 static int wf_pwr_on_consys_mcu(void)
 {
+	enum bl8000_wlan_stage stage = BL_WLAN_WM_POWER;
 	int ret, release;
 
 	bl8000_wlan_stage(BL_WLAN_WM_POWER);
@@ -778,20 +785,27 @@ static int wf_pwr_on_consys_mcu(void)
 	if (ret)
 		goto out;
 	wf_requested = true;
+	stage = BL_WLAN_WM_DOMAIN;
 	ret = wf_rmw(WFSYS_ON_TOP_PWR_CTL_ADDR, 0xffff0080, 0x57460080);
 	if (!ret)
 		ret = wf_poll(TOP_DBG_DUMMY_3_CONNSYS_PWR_STATUS_ADDR,
 			      BIT(30), BIT(30), 500, 11, false);
-	if (!ret)
+	if (!ret) {
+		stage = BL_WLAN_WM_SLEEP;
 		ret = wf_poll(CONN_INFRA_WF_SLP_STATUS, 0xa0000000, 0, 500, 101, false);
+	}
 	if (!ret)
 		ret = wf_poll(WF_TOP_SLPPROT_ON_STATUS, BIT(23), 0, 500, 101, false);
 	if (!ret)
 		ret = wf_poll(WF_TOP_SLPPROT_ON_STATUS, BIT(21), 0, 500, 101, false);
-	if (!ret)
+	if (!ret) {
+		stage = BL_WLAN_WM_VERSION;
 		ret = wf_poll(WFSYS_VERSION_ID_ADDR, ~0U, WFSYS_VERSION_ID, 500, 11, false);
-	if (!ret)
+	}
+	if (!ret) {
+		stage = BL_WLAN_WM_POWER;
 		ret = wf_timeout_setup();
+	}
 	if (!ret)
 		ret = bl8000_wlan_wmmcu_load();
 	if (!ret) {
@@ -799,15 +813,16 @@ static int wf_pwr_on_consys_mcu(void)
 		wmb();
 		ret = wf_rmw(WFSYS_CPU_SW_RST_B_ADDR, 0, BIT(0));
 	}
-	if (!ret)
+	if (!ret) {
+		stage = BL_WLAN_WM_ROM;
 		ret = wf_poll(CONNAC2X_MAILBOX_DBG_ADDR, ~0U,
 			      CONNSYS_ROM_DONE_CHECK, 1000, 1000, false);
+	}
 out:
 	release = wf_force(false);
-	ret = ret ?: release;
 	if (ret)
-		return bl8000_wlan_fail(BL_WLAN_WM_POWER, ret);
-	return 0;
+		return bl8000_wlan_fail(stage, ret);
+	return release ? bl8000_wlan_fail(BL_WLAN_WM_POWER, release) : 0;
 }
 
 static int wf_emi_pulse(u32 mask)

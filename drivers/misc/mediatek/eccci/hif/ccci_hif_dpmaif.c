@@ -644,8 +644,7 @@ static int dpmaif_start(unsigned char id)
 		ret = bl8000_md_start_permit(MD_SYS1);
 	if (ret)
 		return ret;
-	dp.touched = true;
-	ret = bl_dpmaif_hw_start(&dp.ctrl, dp.banks);
+	ret = bl_dpmaif_hw_start(&dp.ctrl, dp.banks, &dp.touched);
 	if (ret)
 		return ret;
 	dp.ctrl.dpmaif_state = HIFDPMAIF_STATE_PWRON;
@@ -721,7 +720,7 @@ static int dpmaif_stop(unsigned char id)
 		dp.settings = false;
 	}
 	if (dp.irq)
-		bl_hif_free_irq(dp.hw->irq[0], &dp);
+		bl_hif_free_irq(dp.hw, 0, &dp);
 	if (dp.workers)
 		destroy_workqueue(dp.workers);
 	bl_dpmaif_traffic_stop();

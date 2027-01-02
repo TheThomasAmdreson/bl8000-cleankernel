@@ -17,6 +17,7 @@ import tempfile
 import zlib
 from dataclasses import dataclass, replace
 
+import eea_profile
 import stock_material
 import station_packages
 import gpu_material
@@ -300,6 +301,8 @@ def populate(nodes, phone, usb, key, apks, assets, touch, vendor_img=None, facto
     if factory_image is not None:
         add(gpu_material.PATH, gpu_material.payload(factory_image), 0o600)
     add("sbin/phone-collect", read(assets / "phone-collect", 65536))
+    add("sbin/phone-check", read(assets / "phone-check", 65536))
+    add("sbin/phone-refresh-check", read(assets / "phone-refresh-check", 65536))
     add("etc/mdev.conf", read(assets / "mdev.conf", 65536), 0o644)
     for script in ("usb.sh", "ssh.sh"):
         add("lib/bl8000/" + script, read(assets / script, 65536))
@@ -338,7 +341,7 @@ def donor(base):
 
 def assemble(base, kernel, phone, apks, usb="ncm", key=None, assets=ASSETS,
              keep_overlay=False, manual_iram=False, usb2_only=False, vendor_img=None,
-             factory_image=None):
+             factory_image=None, eea_firmware=None, native=False):
     header, ramdisk, dtb = donor(base)
     original = header[64:576].rstrip(b"\0")
     args = original + CONSOLE
@@ -346,6 +349,12 @@ def assemble(base, kernel, phone, apks, usb="ncm", key=None, assets=ASSETS,
         args += b" bl8000.keep_overlay=1"
     if usb2_only:
         args += b" bl8000.usb2_only=1"
+    require(not (manual_iram and eea_firmware), "EEA requires the ordinary RAM profile")
+    args += eea_profile.verify(eea_firmware, vendor_img)
+    if native:
+        require(usb == "ncm" and usb2_only and not manual_iram and not keep_overlay,
+                "native needs ordinary NCM USB2 with one LK layer")
+        args += b" bl8000.kms=native"
     require(len(args) < 512 and not any(header[608:1632]),
             "unexpected command line capacity")
     # Retain bootopt and its LK parsing position. No other header flags change.
@@ -377,9 +386,12 @@ def main():
     parser.add_argument("--usb", choices=USB_MODES, default="ncm")
     parser.add_argument("--manual-iram", action="store_true", help="separate PID-bound kernel only")
     parser.add_argument("--usb2-only", action="store_true", help="BL8000 high-speed comparison profile")
+    parser.add_argument("--native", action="store_true",
+                        help="opt-in direct display, ordinary NCM USB2 only")
     parser.add_argument("--keep-overlay", action="store_true",
                         help="diagnostic control with the LK composition left in place")
     parser.add_argument("--authorized-key", type=Path, help="one lab Ed25519 public key")
+    parser.add_argument("--eea-firmware", type=Path, help="optional checked slot A backup for manual MD1")
     parser.add_argument("--vendor-img", type=Path, help="original BL8000 manufacturer files only")
     parser.add_argument("--factory-image", type=Path, help="stock raw ARM64 vendor-4.19.Image for Mali")
     args = parser.parse_args()
@@ -389,7 +401,7 @@ def main():
                         read(args.authorized_key, 8192) if args.authorized_key else None,
                         keep_overlay=args.keep_overlay, manual_iram=args.manual_iram,
                         usb2_only=args.usb2_only, vendor_img=args.vendor_img,
-                        factory_image=args.factory_image)
+                        factory_image=args.factory_image, eea_firmware=args.eea_firmware, native=args.native)
         publish(args.out, data)
         print(f"{hashlib.sha256(data).hexdigest()}  {args.out}")
     except (ValueError, OSError, zlib.error, tarfile.TarError) as exc:

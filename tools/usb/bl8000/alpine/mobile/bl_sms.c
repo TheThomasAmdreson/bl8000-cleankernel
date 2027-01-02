@@ -337,10 +337,10 @@ static int make_ud(uint8_t *udl, size_t *bytes, const char *s, size_t len,
 		if (rc)
 			return rc;
 		if (alphabet == BL_SMS_GSM7) {
-			uint8_t code[2];
+			uint8_t code[2] = {};
 			unsigned int i, n = gsm_code(cp, code);
 
-			if (!n)
+			if (!n || n > sizeof(code))
 				return -EILSEQ;
 			for (i = 0; i < n; i++) {
 				rc = put_septet(ud, used++, code[i]);
@@ -478,6 +478,69 @@ static int unhex(const char *hex, size_t len, uint8_t *raw)
 		raw[i / 2] = (uint8_t)((hi << 4) | lo);
 	}
 	return 0;
+}
+
+/* RIL EEA checkCbsDcs +3c84bc and handleOnUssd +3c4d78..+3c51b0.
+ * The modem has already expanded GSM septets to one byte per symbol.
+ * Do not reinterpret 8-bit data or control characters as terminal text.
+ */
+int bl_ussd_decode(const char *hex, size_t n, int dcs, char text[BL_USSD_TEXT])
+{
+	uint8_t raw[256] = {};
+	size_t i, used = 0;
+	bool ucs, escape = false;
+	int ret;
+
+	if (!text)
+		return -EINVAL;
+	text[0] = 0;
+	if (!hex || !n || n % 2 || n > sizeof(raw) * 2 || dcs < -1 || dcs > 255)
+		return -EBADMSG;
+	ucs = dcs == -1 || dcs == 0x11 || (dcs & 0x4c) == 0x48 || (dcs & 0x9c) == 0x98;
+	if (ucs && (n % 4 || (dcs == 0x11 && n <= 4)))
+		return -EBADMSG;
+	if (!ucs && ((dcs & 0x4c) == 0x44 || (dcs & 0x9c) == 0x94 ||
+		     (dcs & 0xf4) == 0xf4))
+		return -EOPNOTSUPP;
+	ret = unhex(hex, n, raw);
+	if (ret)
+		goto done;
+	for (i = dcs == 0x11 ? 2U : 0U; i < n / 2; ++i) {
+		uint16_t cp;
+
+		if (ucs) {
+			cp = (uint16_t)(raw[i] << 8) | raw[i + 1];
+			++i;
+		} else {
+			if (raw[i] >= 128) {
+				ret = -EILSEQ;
+				break;
+			}
+			if (!escape && raw[i] == GSM_ESC) {
+				escape = true;
+				continue;
+			}
+			cp = escape ? gsm_ext[raw[i]] : gsm_default[raw[i]];
+			escape = false;
+		}
+		if (!cp || !text_scalar(cp) || (cp >= 0x202a && cp <= 0x202e) ||
+		    (cp >= 0x2066 && cp <= 0x2069)) {
+			ret = -EILSEQ;
+			break;
+		}
+		if (cp < 0x20 || cp == 0x2028 || cp == 0x2029)
+			cp = ' ';
+		ret = put_char(text, BL_USSD_TEXT, &used, cp);
+		if (ret)
+			break;
+	}
+	if (escape)
+		ret = -EILSEQ;
+done:
+	scrub(raw, sizeof(raw));
+	if (ret)
+		scrub(text, BL_USSD_TEXT);
+	return ret;
 }
 
 static int skip_sca(struct cursor *c)

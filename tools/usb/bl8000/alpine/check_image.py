@@ -28,7 +28,7 @@ USB_F_NCM USB_F_ECM USB_F_ACM USB_U_ETHER NET INET UNIX SECCOMP_FILTER
 CONFIGFS_FS PROC_FS SYSFS TMPFS UEVENT_HELPER
 FB FB_BL8000_LK FB_DEFERRED_IO FB_SYS_FOPS COMMON_CLK_MT6877_DISPSYS
 BACKLIGHT_LCD_SUPPORT BACKLIGHT_CLASS_DEVICE BACKLIGHT_BL8000 BL8000_DSI_BLANK
-DRM DRM_KMS_HELPER DRM_BL8000_LK VT VT_CONSOLE FRAMEBUFFER_CONSOLE
+DRM DRM_KMS_HELPER DRM_BL8000_LK DRM_BL8000_NATIVE VT VT_CONSOLE FRAMEBUFFER_CONSOLE
 FONT_SUN12x22 MTK_PMQOS MT6877_HELIO_DVFSRC MEDIATEK_DRAMC
 PM CPU_IDLE CPU_IDLE_GOV_MTK_MENU MTK_LPM_MT6877 THERMAL MTK_LVTS_MT6877
 SUSPEND SUSPEND_FREEZER RTC_DRV_MT6358 BL8000_SYSTEM_SLEEP ARM_MTK_NEW_ARCH_CPUIDLE
@@ -45,6 +45,8 @@ BL8000_GPU_JM SYNC_FILE DMA_SHARED_BUFFER ARM64_4K_PAGES
 MTK_BL8000_CONNFEM MTK_BL8000_CONNINFRA MT6877_CLKBUF MEDIATEK_EMI
 MTK_BL8000_WMT
 WIRELESS PACKET WLAN WLAN_VENDOR_MEDIATEK CFG80211 MTK_BL8000_WLAN
+NETFILTER NETFILTER_ADVANCED NF_CONNTRACK NF_CONNTRACK_MARK NF_CT_NETLINK NF_NAT_IPV4
+NF_TABLES NF_TABLES_IPV4 NFT_CT NFT_CHAIN_NAT_IPV4 NFT_MASQ NFT_MASQ_IPV4
 CFG80211_REQUIRE_SIGNED_REGDB CFG80211_USE_KERNEL_REGDB_KEYS HAVE_GENERIC_DMA_COHERENT
 MT635X_AUXADC POWER_SUPPLY MT6360_PMU_CHARGER_TYPE_DETECT MTK_EXTERNAL_CHARGER_TYPE_DETECT
 SHMEM MEMFD_CREATE EPOLL TIMERFD EVENTFD SCSI_UFS_MEDIATEK USB_HID HID_GENERIC
@@ -110,10 +112,14 @@ def check_profile(config, experimental=False, power_lab=False):
                      f"unexpected driver or option: {n}")
 
 
-def check_cmdline(header, keep_overlay, usb2_only=False):
+def check_cmdline(header, keep_overlay, usb2_only=False, eea_marker=b"", native=False):
     expected = CMDLINE + (b" bl8000.keep_overlay=1" if keep_overlay else b"")
     if usb2_only:
         expected += b" bl8000.usb2_only=1"
+    expected += eea_marker
+    if native:
+        pack.require(usb2_only and not keep_overlay, "unexpected native display profile")
+        expected += b" bl8000.kms=native"
     pack.require(header[64:576].rstrip(b"\0") == expected and not any(header[608:1632]),
                  "unexpected LK parameters")
 
@@ -144,11 +150,31 @@ def check_touch_node(nodes, experimental):
     pack.check_touch(node.data)
 
 
+def verify_enrollment(nodes, expected_key=None):
+    """None inspects an existing image. Empty bytes require manual enrollment."""
+    auth = nodes.get("etc/bl8000/authorized_keys")
+    if auth is not None:
+        pack.require(auth.mode == 0o100644 and auth.uid == auth.gid == 0,
+                     "wrong permissions on lab public key")
+        pack.require(pack.public_key(auth.data) == auth.data, "bad lab key")
+    if expected_key is not None:
+        expected = pack.public_key(expected_key) if expected_key else b""
+        pack.require((auth.data if auth else b"") == expected, "lab key does not match this build")
+    return "one public key" if auth else "enroll via ACM"
+
+
 def verify(image, mode, config=None, image_raw=None, phone=None, keep_overlay=False,
-           expected_iram=None, usb2_only=False, power_lab=False, vendor_img=None, factory_image=None):
+           expected_iram=None, usb2_only=False, power_lab=False, vendor_img=None, factory_image=None,
+           expected_key=None, eea_firmware=None, native=False):
     pack.require(not (expected_iram is not None and power_lab), "ambiguous lab profile")
     header, kernel, ramdisk, dtb = pack.split_boot(image)
-    check_cmdline(header, keep_overlay, usb2_only)
+    pack.require(not (eea_firmware and (expected_iram is not None or power_lab)),
+                 "EEA requires the ordinary RAM profile")
+    if native:
+        pack.require(mode == "ncm" and expected_iram is None and not power_lab,
+                     "native only supported in the ordinary NCM profile")
+    check_cmdline(header, keep_overlay, usb2_only,
+                  pack.eea_profile.verify(eea_firmware, vendor_img), native)
     for offset, expected in ((12, 0x40080000), (20, 0x51100000), (32, 0x47c80000)):
         pack.require(struct.unpack_from("<I", header, offset)[0] == expected, "load address")
     pack.require(struct.unpack_from("<Q", header, 1652)[0] == 0x47c80000, "DTB address")
@@ -178,11 +204,13 @@ def verify(image, mode, config=None, image_raw=None, phone=None, keep_overlay=Fa
     pack.check_phone(nodes["sbin/phone"].data)
     if phone is not None:
         pack.require(nodes["sbin/phone"].data == phone, "phone binary mismatch")
-    for path in ("init", "sbin/phone-collect", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "etc/mdev.conf",
+    for path in ("init", "sbin/phone-collect", "sbin/phone-check", "sbin/phone-refresh-check",
+                 "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "etc/mdev.conf",
                  "etc/ssh/sshd_config"):
         target = pack.ASSETS / Path(path).name
         pack.require(nodes[path].data == target.read_bytes(), f"wrong content: {path}")
-    for path in ("init", "sbin/phone-collect", "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "sbin/phone",
+    for path in ("init", "sbin/phone-collect", "sbin/phone-check", "sbin/phone-refresh-check",
+                 "lib/bl8000/usb.sh", "lib/bl8000/ssh.sh", "sbin/phone",
                  "usr/bin/ssh-keygen", "usr/sbin/sshd", "usr/lib/ssh/sshd-auth",
                  "usr/lib/ssh/sshd-session"):
         n = nodes[path]
@@ -193,10 +221,7 @@ def verify(image, mode, config=None, image_raw=None, phone=None, keep_overlay=Fa
         if stat.S_ISREG(node.mode) and path not in ("usr/sbin/sshd", "usr/bin/ssh-keygen",
                                                     "usr/lib/ssh/sshd-auth", "usr/lib/ssh/sshd-session"):
             pack.require(b"-----BEGIN OPENSSH PRIVATE KEY-----" not in node.data, path)
-    auth = nodes.get("etc/bl8000/authorized_keys")
-    if auth:
-        pack.require(pack.public_key(auth.data) == auth.data, "bad lab key")
-    return "one public key" if auth else "enroll via ACM"
+    return verify_enrollment(nodes, expected_key)
 
 
 def main():
@@ -205,10 +230,15 @@ def main():
     parser.add_argument("--usb", choices=pack.USB_MODES, required=True)
     parser.add_argument("--keep-overlay", action="store_true")
     parser.add_argument("--usb2-only", action="store_true")
+    parser.add_argument("--native", action="store_true")
     parser.add_argument("--power-lab", action="store_true")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--raw", type=Path)
     parser.add_argument("--phone", type=Path)
+    pairing = parser.add_mutually_exclusive_group()
+    pairing.add_argument("--authorized-key", type=Path)
+    pairing.add_argument("--no-authorized-key", action="store_true")
+    parser.add_argument("--eea-firmware", type=Path)
     parser.add_argument("--vendor-img", type=Path)
     parser.add_argument("--factory-image", type=Path)
     parser.add_argument("--iram-report", type=Path)
@@ -218,11 +248,14 @@ def main():
         pack.require(bool(a.iram_report) == bool(a.iram_firmware),
                      "supply both --iram-report and --iram-firmware")
         expected = ili_profile.profile(a.iram_report, a.iram_firmware) if a.iram_report else None
+        expected_key = pack.read(a.authorized_key, 8192) if a.authorized_key else (
+            b"" if a.no_authorized_key else None)
         data = pack.read(a.image, pack.SLOT_SIZE)
         result = verify(data, a.usb, a.config and a.config.read_bytes(),
                         a.raw and a.raw.read_bytes(), a.phone and a.phone.read_bytes(),
                         keep_overlay=a.keep_overlay, expected_iram=expected, usb2_only=a.usb2_only,
-                        power_lab=a.power_lab, vendor_img=a.vendor_img, factory_image=a.factory_image)
+                        power_lab=a.power_lab, vendor_img=a.vendor_img, factory_image=a.factory_image,
+                        expected_key=expected_key, eea_firmware=a.eea_firmware, native=a.native)
         print(f"OK {a.usb} ({result})  {hashlib.sha256(data).hexdigest()}  {a.image.name}")
     except (OSError, KeyError, ValueError, zlib.error, struct.error) as exc:
         parser.error(str(exc))

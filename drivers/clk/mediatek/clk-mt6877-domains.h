@@ -7,8 +7,8 @@ static const struct mt6877_pg_desc mt6877_domains[] = {
 		.ctrl = 0xe00,
 		.status = { 0xef0, 0xef4, BIT(0) },
 		.protect = {
-			{ PROT_INFRA, 0x00000080 },
-			{ PROT_MD, 0x01010004 },
+			{ PROT_INFRA, MD1_INFRA_PROTECT },
+			{ PROT_MD, MD1_BUS_PROTECT },
 		},
 		.release = { 1, 0 },
 		.nsteps = 2,

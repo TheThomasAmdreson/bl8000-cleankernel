@@ -177,7 +177,7 @@ static int bl_rail_error(struct notifier_block *nb, unsigned long event,
 	if (event & (REGULATOR_EVENT_OVER_CURRENT | REGULATOR_EVENT_OVER_TEMP |
 		     REGULATOR_EVENT_UNDER_VOLTAGE | REGULATOR_EVENT_FAIL |
 		     REGULATOR_EVENT_FORCE_DISABLE))
-		bl_gpu_fault();
+		bl_gpu_rail_fault();
 	return NOTIFY_OK;
 }
 
@@ -190,38 +190,22 @@ static int bl_uV(struct regulator *reg, int uv)
 	return actual == uv ? 0 : -EIO;
 }
 
-static int bl_rails_match(struct bl_gpu_hw *hw, const struct bl_gpu_opp *p)
-{
-	int ret;
-
-	if (regulator_is_enabled(hw->core) != 1 ||
-	    regulator_is_enabled(hw->sram) != 1)
-		return -EIO;
-	ret = bl_uV(hw->core, p->core_uv);
-	if (ret)
-		return ret;
-	return bl_uV(hw->sram, p->sram_uv);
-}
-
 /*
  * MT6359P range regulators report the DA mirror in get_voltage_sel().
  * For an exclusive, disabled output preserve the programmed VSEL instead.
  * Both board rails have a linear, unshifted seven-bit selector. Read only
  * the selector advertised by the provider, never write through regmap.
  */
-static int bl_cold_uv(struct regulator *rail)
+static int bl_selector_uv(struct regulator *rail, unsigned int expected_reg)
 {
 	struct regmap *map;
 	unsigned int reg, mask, val;
 	int ret;
 
-	ret = regulator_is_enabled(rail);
-	if (ret)
-		return ret < 0 ? ret : -EBUSY;
 	ret = regulator_get_hardware_vsel_register(rail, &reg, &mask);
 	if (ret)
 		return ret;
-	if (mask != GENMASK(6, 0))
+	if (mask != GENMASK(6, 0) || (expected_reg && reg != expected_reg))
 		return -EINVAL;
 	map = regulator_get_regmap(rail);
 	if (IS_ERR(map))
@@ -231,6 +215,68 @@ static int bl_cold_uv(struct regulator *rail)
 		return ret;
 	ret = regulator_list_voltage(rail, val & mask);
 	return ret ? ret : -ERANGE;
+}
+
+static int bl_cold_uv(struct regulator *rail)
+{
+	int ret = regulator_is_enabled(rail);
+
+	if (ret)
+		return ret < 0 ? ret : -EBUSY;
+	return bl_selector_uv(rail, 0);
+}
+
+/* MT6359P descriptors 7 and 35. The enable bit, DA status, programmed
+ * selector and actual DA voltage must all agree. Never change hardware
+ * directly through regmap and never guess an unreadable selector.
+ */
+static int bl_live_uv(struct regulator *rail, bool core)
+{
+	struct regmap *map = regulator_get_regmap(rail);
+	unsigned int val;
+	int ret, set_uv;
+
+	if (IS_ERR(map))
+		return PTR_ERR(map);
+	ret = regulator_is_enabled(rail);
+	if (ret != 1)
+		return ret < 0 ? ret : -EBUSY;
+	set_uv = bl_selector_uv(rail, core ? 0x17b2 : 0x1b4a);
+	if (set_uv < 0)
+		return set_uv;
+	ret = regmap_read(map, core ? 0x17a8 : 0x1f32, &val);
+	if (ret)
+		return ret;
+	if (!(val & BIT(0)) || (val & 0xffff) == 0xffff)
+		return -EIO;
+	ret = regulator_get_voltage(rail);
+	if (ret < 0)
+		return ret;
+	return ret == set_uv ? ret : -ESTALE;
+}
+
+static int bl_rails_match(struct bl_gpu_hw *hw, const struct bl_gpu_opp *p)
+{
+	int ret;
+
+	if (hw->paired) {
+		if (hw->paired + hw->pair_at != p || hw->pair_at != hw->pair_next)
+			return -ESTALE;
+		ret = bl_live_uv(hw->core, true);
+		if (ret < 0 || (unsigned int)ret != p->core_uv)
+			return ret < 0 ? ret : -ESTALE;
+		ret = bl_live_uv(hw->sram, false);
+		if (ret < 0 || (unsigned int)ret != p->sram_uv)
+			return ret < 0 ? ret : -ESTALE;
+		return 0;
+	}
+	if (regulator_is_enabled(hw->core) != 1 ||
+	    regulator_is_enabled(hw->sram) != 1)
+		return -EIO;
+	ret = bl_uV(hw->core, p->core_uv);
+	if (ret)
+		return ret;
+	return bl_uV(hw->sram, p->sram_uv);
 }
 
 static int bl_set_cold_uv(struct regulator *rail, int uv)
@@ -257,28 +303,89 @@ static int bl_set_cold_uv(struct regulator *rail, int uv)
 	return ret == uv ? 0 : -EIO;
 }
 
-static int bl_rails_start(struct bl_gpu_hw *hw, const struct bl_gpu_opp *p)
+static bool bl_domains(struct bl_gpu_hw *hw, unsigned int mask);
+enum bl_pair_phase { PAIR_PREPARE, PAIR_DVFS, PAIR_RETURN };
+static int bl_pair_move(struct bl_gpu_hw *hw, unsigned int target,
+			enum bl_pair_phase phase);
+
+/* +792990..+792a58 reads the two live rails before the first transition.
+ * The Alpine owner accepts only two disabled outputs or a stable, matched
+ * pair belonging to this board. A single live output is not a handoff.
+ */
+static int bl_rail_entry(struct bl_gpu_hw *hw, struct bl_gpu_policy *policy)
 {
+	const struct bl_gpu_opp *t = policy->opp;
+	int core, sram, ret;
+	unsigned int i;
+
+	hw->power_step = "rail_state";
+	core = regulator_is_enabled(hw->core);
+	if (core < 0)
+		return core;
+	sram = regulator_is_enabled(hw->sram);
+	if (sram < 0)
+		return sram;
+	if (core != sram || core > 1) {
+		hw->rail_entry = "split";
+		return -EBUSY;
+	}
+	hw->rail_entry = core ? "live" : "cold";
+	hw->power_step = core ? "core_live" : "core_cold";
+	ret = core ? bl_live_uv(hw->core, true) : bl_cold_uv(hw->core);
+	if (ret < 0)
+		return ret;
+	hw->old_core_uv = ret;
+	hw->power_step = sram ? "sram_live" : "sram_cold";
+	ret = sram ? bl_live_uv(hw->sram, false) : bl_cold_uv(hw->sram);
+	if (ret < 0)
+		return ret;
+	hw->old_sram_uv = ret;
+	if (!core)
+		return 0;
+
+	hw->power_step = "pair_check";
+	if (regulator_get_regmap(hw->core) != regulator_get_regmap(hw->sram) ||
+	    hw->old_sram_uv != 750000 || hw->old_core_uv > hw->old_sram_uv)
+		return -ERANGE;
+	/* The known 750/750 mV handoff is OPP 5 on all three tables.
+	 * Identify a voltage pair only. Do not set the corresponding PLL
+	 * rate. Keep the inherited SRAM selector fixed for the whole session.
+	 */
+	for (i = BL_GPU_FLOOR_IDX; ; i--) {
+		if (t[i].sram_uv != hw->old_sram_uv)
+			break;
+		if (t[i].core_uv == hw->old_core_uv && i) {
+			policy->rail_top = i;
+			hw->rail_entry = "paired";
+			return 0;
+		}
+		if (i == policy->top)
+			break;
+	}
+	return -ERANGE;
+}
+
+static int bl_rails_start(struct bl_gpu_hw *hw, struct bl_gpu_policy *policy)
+{
+	const struct bl_gpu_opp *p = &policy->opp[BL_GPU_FLOOR_IDX];
 	struct regulator *rail;
 	int ret;
 
-	/* No dummy rails or adoption of an already powered external owner. */
+	/* Reject dummy rails and any existing Linux consumer. */
+	hw->power_step = "core_get";
 	rail = regulator_get_exclusive(hw->dev, "_vgpu");
 	if (IS_ERR(rail))
 		return PTR_ERR(rail);
 	hw->core = rail;
+	hw->power_step = "sram_get";
 	rail = regulator_get_exclusive(hw->dev, "_vsram_gpu");
 	if (IS_ERR(rail))
 		return PTR_ERR(rail);
 	hw->sram = rail;
-	ret = bl_cold_uv(hw->core);
-	if (ret < 0)
+	ret = bl_rail_entry(hw, policy);
+	if (ret)
 		return ret;
-	hw->old_core_uv = ret;
-	ret = bl_cold_uv(hw->sram);
-	if (ret < 0)
-		return ret;
-	hw->old_sram_uv = ret;
+	hw->power_step = "rail_notify";
 	hw->core_nb.notifier_call = bl_rail_error;
 	hw->sram_nb.notifier_call = bl_rail_error;
 	ret = regulator_register_notifier(hw->core, &hw->core_nb);
@@ -290,11 +397,28 @@ static int bl_rails_start(struct bl_gpu_hw *hw, const struct bl_gpu_opp *p)
 		return ret;
 	hw->sram_notify = true;
 
+	if (policy->rail_top) {
+		/* No enable/disable request on a boot-enabled output.
+		 * Distinguish inherited state from our own cold enable votes.
+		 */
+		hw->power_step = "pair_ramp";
+		hw->paired = policy->opp;
+		hw->pair_start = policy->rail_top;
+		hw->pair_at = hw->pair_next = hw->pair_start;
+		ret = bl_pair_move(hw, BL_GPU_FLOOR_IDX, PAIR_PREPARE);
+		if (ret)
+			return ret;
+		hw->power_step = "pair_floor";
+		return bl_rails_match(hw, p);
+	}
+
 	/* Program the cold floor while both outputs are still off. */
+	hw->power_step = "core_vote";
 	hw->vote_core = true;
 	ret = bl_set_cold_uv(hw->core, p->core_uv);
 	if (ret)
 		return ret;
+	hw->power_step = "sram_vote";
 	hw->vote_sram = true;
 	ret = bl_set_cold_uv(hw->sram, p->sram_uv);
 	if (ret)
@@ -303,26 +427,44 @@ static int bl_rails_start(struct bl_gpu_hw *hw, const struct bl_gpu_opp *p)
 	/* Regulator lookup and programming can sleep. A trip or a stale
 	 * cooling sample must stop this transition before the next output.
 	 */
+	hw->power_step = "core_limits";
 	ret = bl_gpu_check_raise(BL_GPU_FLOOR_IDX);
 	if (ret)
 		return ret;
+	hw->power_step = "core_enable";
 	ret = regulator_enable(hw->core);
 	if (ret)
 		return ret;
 	hw->core_on = true;
+	hw->power_step = "sram_limits";
 	ret = bl_gpu_check_raise(BL_GPU_FLOOR_IDX);
 	if (ret)
 		return ret;
+	hw->power_step = "sram_enable";
 	ret = regulator_enable(hw->sram);
 	if (ret)
 		return ret;
 	hw->sram_on = true;
+	hw->power_step = "rail_check";
 	return bl_rails_match(hw, p);
 }
 
 static int bl_rails_stop(struct bl_gpu_hw *hw)
 {
 	int ret;
+
+	if (hw->paired) {
+		if (hw->pair_written) {
+			ret = bl_pair_move(hw, hw->pair_start, PAIR_RETURN);
+			if (ret) {
+				hw->rail_return = "failed";
+				return ret;
+			}
+			hw->rail_return = "restored";
+		}
+		hw->pair_written = false;
+		hw->paired = NULL;
+	}
 
 	/* Leave the preceding stage intact when a disable failed. */
 	if (hw->sram_on) {
@@ -371,10 +513,16 @@ static int bl_rails_stop(struct bl_gpu_hw *hw)
 }
 
 /* Voltage slopes and rail order from +791660..+791778. */
-static int bl_one_voltage(struct regulator *r, int old, int uv, bool core)
+static void bl_settle_voltage(int old, int uv, bool core)
 {
 	unsigned int slope = uv > old ? (core ? 10000 : 12500) : 5000;
 	unsigned int settle = abs(uv - old) / slope + (core ? 9 : 8);
+
+	usleep_range(settle, settle + 10);
+}
+
+static int bl_one_voltage(struct regulator *r, int old, int uv, bool core)
+{
 	int ret;
 
 	if (old == uv)
@@ -382,8 +530,106 @@ static int bl_one_voltage(struct regulator *r, int old, int uv, bool core)
 	ret = regulator_set_voltage(r, uv, uv);
 	if (ret)
 		return ret;
-	usleep_range(settle, settle + 10);
+	bl_settle_voltage(old, uv, core);
 	return bl_uV(r, uv);
+}
+
+/* An I/O error may follow a completed VSEL write. Only the last
+ * confirmed step and its immediately adjacent request can be ours.
+ * The SRAM output must still match its original value throughout.
+ */
+static int bl_pair_observe(struct bl_gpu_hw *hw)
+{
+	const struct bl_gpu_opp *t = hw->paired;
+	int uv;
+
+	uv = bl_live_uv(hw->sram, false);
+	if (uv < 0 || (unsigned int)uv != hw->old_sram_uv)
+		return uv < 0 ? uv : -ESTALE;
+	uv = bl_live_uv(hw->core, true);
+	if (uv < 0)
+		return uv;
+	if ((unsigned int)uv == t[hw->pair_next].core_uv)
+		hw->pair_at = hw->pair_next;
+	else if ((unsigned int)uv != t[hw->pair_at].core_uv)
+		return -ESTALE;
+	return 0;
+}
+
+static int bl_pair_guard(struct bl_gpu_hw *hw, enum bl_pair_phase phase,
+			 unsigned int next)
+{
+	if (READ_ONCE(hw->rail_fault) ||
+	    (readl(hw->infra + POWER_STATUS) & POWER_TRIP))
+		return -EIO;
+	if (phase == PAIR_DVFS) {
+		if (!bl_domains(hw, MFG_ALL))
+			return -EIO;
+		return next < hw->pair_at ? bl_gpu_check_raise(next) : 0;
+	}
+	if (hw->nr_pg || hw->clocks || !bl_domains(hw, 0))
+		return -EBUSY;
+	return phase == PAIR_RETURN ? bl_gpu_restore_permit() :
+				      bl_gpu_check_raise(BL_GPU_FLOOR_IDX);
+}
+
+static int bl_pair_move(struct bl_gpu_hw *hw, unsigned int target,
+			enum bl_pair_phase phase)
+{
+	const struct bl_gpu_opp *t = hw->paired;
+	unsigned int from, next;
+	int ret;
+
+	if (!t || target < hw->pair_start || target > BL_GPU_FLOOR_IDX ||
+	    hw->pair_at > BL_GPU_FLOOR_IDX || hw->pair_next > BL_GPU_FLOOR_IDX)
+		return -ERANGE;
+	ret = bl_pair_observe(hw);
+	if (ret)
+		return ret;
+	while (hw->pair_at != target) {
+		from = hw->pair_at;
+		next = from < target ? from + 1 : from - 1;
+		if (t[next].sram_uv != hw->old_sram_uv ||
+		    t[next].core_uv > hw->old_core_uv ||
+		    t[next].core_uv > t[next].sram_uv ||
+		    t[next].sram_uv - t[next].core_uv > 200000)
+			return -ERANGE;
+		ret = bl_pair_guard(hw, phase, next);
+		if (ret)
+			return ret;
+		hw->pair_next = next;
+		if (t[next].core_uv != t[from].core_uv) {
+			hw->pair_written = true;
+			hw->rail_return = "pending";
+			ret = regulator_set_voltage(hw->core, t[next].core_uv,
+						    t[next].core_uv);
+			bl_settle_voltage(t[from].core_uv, t[next].core_uv, true);
+			if (ret)
+				return ret;
+		}
+		ret = bl_pair_observe(hw);
+		if (ret)
+			return ret;
+		/* A lost ACK on the outbound path may leave a cached consumer
+		 * vote for the return step. Only resync a successful request
+		 * after verifying that hardware stayed at the previous step.
+		 */
+		if (hw->pair_at != next && phase == PAIR_RETURN) {
+			ret = bl_pair_guard(hw, phase, next);
+			if (ret)
+				return ret;
+			ret = regulator_sync_voltage(hw->core);
+			bl_settle_voltage(t[from].core_uv, t[next].core_uv, true);
+			if (ret)
+				return ret;
+			ret = bl_pair_observe(hw);
+			if (ret)
+				return ret;
+		}
+		if (hw->pair_at != next)
+			return -EIO;
+	}
+	return 0;
 }
 
 /* The floor may be 200 mV below VSRAM. Do not jump over intermediate
@@ -395,6 +641,11 @@ static int bl_voltage_path(struct bl_gpu_hw *hw,
 	int step = idx < old ? -1 : 1;
 	int ret;
 
+	if (hw->paired) {
+		if (hw->paired != t || old != hw->pair_at)
+			return -ESTALE;
+		return bl_pair_move(hw, idx, PAIR_DVFS);
+	}
 	while (old != idx) {
 		const struct bl_gpu_opp *a = &t[old], *b = &t[old + step];
 
@@ -746,26 +997,41 @@ int bl_gpu_health(struct bl_gpu_hw *hw, const struct bl_gpu_opp *opp)
 	return ret;
 }
 
-int bl_gpu_power_up(struct bl_gpu_hw *hw, const struct bl_gpu_opp *opp)
+int bl_gpu_power_up(struct bl_gpu_hw *hw, struct bl_gpu_policy *policy)
 {
+	const struct bl_gpu_opp *opp = &policy->opp[BL_GPU_FLOOR_IDX];
+	static const char * const pg[] = { "mfg0", "mfg1", "mfg2",
+					   "mfg3", "mfg4", "mfg5" };
 	unsigned int i;
 	int ret;
 
-	if (hw->core || hw->sram || hw->clocks || hw->nr_pg)
+	hw->power_step = "ownership";
+	if (hw->core || hw->sram || hw->clocks || hw->nr_pg || hw->paired)
 		return -EBUSY;
+	hw->power_step = "spm";
 	if (!bl_domains(hw, 0) || (readl(hw->infra + POWER_STATUS) & POWER_TRIP))
 		return -EBUSY;
+	hw->power_step = "clock_tree";
 	ret = bl_clock_tree(hw);
 	if (ret)
 		return ret;
 	WRITE_ONCE(hw->fault, false);
-	ret = bl_rails_start(hw, opp);
+	ret = bl_rails_start(hw, policy);
 	if (ret)
 		return ret;
-	for (i = 0; i < 6; i++) {
+	BUILD_BUG_ON(ARRAY_SIZE(pg) != BL_NR_CLK - BL_PG0);
+	for (i = 0; i < ARRAY_SIZE(pg); i++) {
+		hw->power_step = "domain_limits";
 		ret = bl_gpu_check_raise(BL_GPU_FLOOR_IDX);
 		if (ret)
 			return ret;
+		if (hw->paired) {
+			hw->power_step = "pair_readback";
+			ret = bl_rails_match(hw, opp);
+			if (ret)
+				return ret;
+		}
+		hw->power_step = pg[i];
 		ret = bl_clk_on(hw, BL_PG0 + i);
 		if (ret)
 			return ret;
@@ -774,6 +1040,7 @@ int bl_gpu_power_up(struct bl_gpu_hw *hw, const struct bl_gpu_opp *opp)
 			return -EIO;
 	}
 
+	hw->power_step = "pll_claim";
 	ret = clk_rate_exclusive_get(hw->clk[BL_MAIN]);
 	if (ret)
 		return ret;
@@ -787,6 +1054,7 @@ int bl_gpu_power_up(struct bl_gpu_hw *hw, const struct bl_gpu_opp *opp)
 	 * source can be PLL4, whose rate is not a verified parking rate.
 	 */
 	hw->parent_saved = true;
+	hw->power_step = "park";
 	ret = clk_set_parent(hw->sub_mux, hw->park_26m);
 	if (ret)
 		return ret;
@@ -796,9 +1064,11 @@ int bl_gpu_power_up(struct bl_gpu_hw *hw, const struct bl_gpu_opp *opp)
 	ret = bl_mux(hw, BL_SUB);
 	if (ret)
 		return ret;
+	hw->power_step = "mux_enable";
 	ret = bl_clk_on(hw, BL_MUX);
 	if (ret)
 		return ret;
+	hw->power_step = "pll_enable";
 	ret = bl_clk_on(hw, BL_MAIN);
 	if (ret)
 		return ret;
@@ -807,26 +1077,36 @@ int bl_gpu_power_up(struct bl_gpu_hw *hw, const struct bl_gpu_opp *opp)
 		return -EIO;
 	hw->have_pcw = true;
 	/* Program the floor on the parked, gated domain before opening BG3D. */
+	hw->power_step = "pll_program";
 	ret = bl_program(hw, bl_pcw(opp));
 	if (ret)
 		return ret;
+	hw->power_step = "pll_readback";
 	ret = bl_sync_ccf(hw, opp->khz);
 	if (ret)
 		return ret;
+	hw->power_step = "gate_limits";
 	ret = bl_gpu_check_raise(BL_GPU_FLOOR_IDX);
 	if (ret)
 		return ret;
+	hw->power_step = "bg3d";
 	ret = bl_clk_on(hw, BL_GATE);
 	if (ret)
 		return ret;
+	hw->power_step = "mux_main";
 	ret = bl_mux(hw, BL_MAIN);
 	if (ret)
 		return ret;
+	hw->power_step = "cg_setup";
 	ret = bl_cg_setup(hw);
 	if (ret)
 		return ret;
 	hw->idx = BL_GPU_FLOOR_IDX;
-	return bl_gpu_health(hw, opp);
+	hw->power_step = "readback";
+	ret = bl_gpu_health(hw, opp);
+	if (!ret)
+		hw->power_step = "ready";
+	return ret;
 }
 
 int bl_gpu_power_down(struct bl_gpu_hw *hw)
@@ -887,7 +1167,7 @@ int bl_gpu_power_down(struct bl_gpu_hw *hw)
 		if (!bl_domains(hw, BIT(hw->nr_pg) - 1))
 			return -EIO;
 	}
-	if ((hw->core_on || hw->sram_on) && !bl_domains(hw, 0))
+	if ((hw->core_on || hw->sram_on || hw->paired) && !bl_domains(hw, 0))
 		return -EBUSY;
 	return bl_rails_stop(hw);
 }
@@ -903,6 +1183,8 @@ int bl_gpu_change(struct bl_gpu_hw *hw, const struct bl_gpu_opp *table,
 	ret = bl_gpu_health(hw, &table[hw->idx]);
 	if (ret || idx == hw->idx)
 		return ret;
+	if (hw->paired && idx < hw->pair_start)
+		return -ERANGE;
 	p = &table[idx];
 	if (idx < hw->idx) {
 		ret = bl_voltage_path(hw, table, hw->idx, idx);

@@ -25,6 +25,7 @@
 
 #ifdef CONFIG_MTK_BL8000_WLAN
 #include <bl8000_wlan.h>
+#include <linux/soc/mediatek/mt6877-emi.h>
 int mtk_wcn_wlan_gen4_init(void);
 void mtk_wcn_wlan_gen4_exit(void);
 #endif
@@ -53,6 +54,26 @@ static bool resume_requested;
 static u32 generation, restarting, parked, resumes, recoveries;
 static int failure, cleanup;
 
+/* Historical, per accepted manual check or start. All fields below are protected
+ * by owner. A successful stop, recovery or resume does not start a new
+ * attempt and may not overwrite the original failure.
+ */
+struct wmt_attempt {
+	u32 number;
+	const char *step;
+	int error;
+	unsigned int driver;
+	const char *nv_step;
+	int nv_error;
+	const char *cal_mode;
+	const char *cal_check;
+	const char *cal_detail;
+	const char *cal_path;
+	const char *cal_tail;
+};
+
+static struct wmt_attempt attempt;
+
 static bool owns_device(void)
 {
 #ifdef CONFIG_MTK_BL8000_WLAN
@@ -65,6 +86,46 @@ static bool owns_device(void)
 static int normalized(int ret)
 {
 	return ret > 0 || ret < -MAX_ERRNO ? -EIO : ret;
+}
+
+static int driver_snapshot(unsigned int *stage)
+{
+#ifdef CONFIG_MTK_BL8000_WLAN
+	return bl8000_wlan_snapshot(stage);
+#else
+	*stage = 0;
+	return 0;
+#endif
+}
+
+static void begin_attempt(void)
+{
+	u32 next = attempt.number + 1;
+
+	lockdep_assert_held(&owner);
+	attempt = (struct wmt_attempt){ .number = next ?: 1 };
+	failure = cleanup = 0;
+}
+
+static int first_failure(const char *step, int error, unsigned int driver)
+{
+	lockdep_assert_held(&owner);
+	if (attempt.number && error && !attempt.error) {
+		attempt.step = step;
+		attempt.error = normalized(error);
+		attempt.driver = driver;
+	}
+	return error;
+}
+
+static void driver_failure(const char *step, int fallback)
+{
+	unsigned int stage;
+	int error;
+
+	lockdep_assert_held(&owner);
+	error = driver_snapshot(&stage);
+	first_failure(step, error ?: fallback, error ? stage : 0);
 }
 
 static void forget_calibration(void)
@@ -142,11 +203,14 @@ int bl8000_wmt_calibration(void *out, size_t bytes)
 /* Do not take down a running MCU or a live DMA mapping from here.
  * Its owner has to drain first. If PG failed while the WM was never
  * granted, an incomplete supplier rollback has its own retry path. */
-static int release_locked(enum wmt_state next)
+static int release_locked(enum wmt_state next, const char *step)
 {
 	int ret = 0, power;
 
 	lockdep_assert_held(&owner);
+	/* Preserve a runtime driver failure before any release callback. */
+	if (state == WMT_ON)
+		driver_failure("gen4m", 0);
 	WRITE_ONCE(state, WMT_STOPPING);
 	if (need_remove || owns_device()) {
 		ret = client.wlan_remove_cb ? normalized(client.wlan_remove_cb()) : -ENODEV;
@@ -164,6 +228,7 @@ static int release_locked(enum wmt_state next)
 		ret = power < 0 ? power : -EBUSY;
 	cleanup = ret;
 	if (ret) {
+		driver_failure(step, ret);
 		atomic_set(&permit, 0);
 		resume_requested = false;
 		WRITE_ONCE(state, WMT_FAULT);
@@ -173,33 +238,39 @@ static int release_locked(enum wmt_state next)
 	return ret;
 }
 
-static int start_locked(void)
+static int start_locked(const char *step)
 {
-	int ret;
+	unsigned int stage;
+	int ret, driver_error;
 
 	lockdep_assert_held(&owner);
 	if (!atomic_read(&permit) || closing || !bound || sleeping)
-		return -ECANCELED;
+		return first_failure(step, -ECANCELED, 0);
 	if (!loaded || !client.wlan_probe_cb || !client.wlan_remove_cb || !calibration)
-		return -ENOLINK;
+		return first_failure(step, -ENOLINK, 0);
 	if (need_remove || owns_device() || conninfra_wlan_power_state())
-		return -EBUSY;
+		return first_failure(step, -EBUSY, 0);
 	WRITE_ONCE(state, WMT_STARTING);
 	WRITE_ONCE(consumer, current);
 	ret = normalized(client.wlan_probe_cb());
 	WRITE_ONCE(consumer, NULL);
-	/* A failed probe owns its own rollback. A remaining grant or
-	 * unfinished quiesce, however, must be retried by the client. */
+	/* AXI only rolls back its private staging before PG. Once power
+	 * is owned we preserve the first error, revoke permission, and
+	 * run release_locked exactly once. A second explicit stop can
+	 * retry a failed release, never a second station destruction.
+	 */
 	need_remove = !ret || owns_device();
+	driver_error = driver_snapshot(&stage);
 #ifdef CONFIG_MTK_BL8000_WLAN
-	if (ret && bl8000_wlan_last_stage() == BL_WLAN_QUIESCE)
+	if (ret && stage == BL_WLAN_QUIESCE)
 		need_remove = true;
-	if (!ret && (bl8000_wlan_last_stage() != BL_WLAN_ON ||
-		     bl8000_wlan_last_error() || !bl8000_wlan_owns_power()))
+	if (!ret && (stage != BL_WLAN_ON || driver_error || !bl8000_wlan_owns_power()))
 		ret = -EIO;
 #endif
+	if (ret)
+		first_failure(step, driver_error ?: ret, driver_error ? stage : 0);
 	if (!ret && conninfra_wlan_power_state() != 1)
-		ret = -EIO;
+		ret = first_failure("power", -EIO, 0);
 	if (!ret && (!atomic_read(&permit) || conninfra_reset_stop_only()))
 		ret = -ECANCELED;
 	if (!ret) {
@@ -207,9 +278,9 @@ static int start_locked(void)
 		WRITE_ONCE(state, WMT_ON);
 		return 0;
 	}
-	failure = ret;
+	failure = first_failure(step, ret, 0);
 	atomic_set(&permit, 0);
-	if (release_locked(WMT_OFF))
+	if (release_locked(WMT_OFF, "cleanup"))
 		return cleanup;
 	return ret;
 }
@@ -229,13 +300,15 @@ int bl8000_wmt_reset_pre(void)
 	restarting = generation;
 	restart = atomic_read(&permit) && !sleeping && !closing &&
 		  !conninfra_reset_stop_only();
-	ret = release_locked(restart ? WMT_RESET : WMT_OFF);
+	ret = release_locked(restart ? WMT_RESET : WMT_OFF, "reset_pre");
 	if (ret || !restart || conninfra_reset_stop_only()) {
-		atomic_set(&permit, 0);
+		bool was_permitted = atomic_xchg(&permit, 0);
+
 		if (!ret) {
 			WRITE_ONCE(state, WMT_OFF);
-			if (restart || !sleeping)
-				failure = -ECANCELED;
+			/* A concurrent manual stop or park is intentional. */
+			if (was_permitted && !sleeping && !closing)
+				failure = first_failure("reset_pre", -ECANCELED, 0);
 		}
 		forget_calibration();
 	}
@@ -249,19 +322,36 @@ int bl8000_wmt_reset_post(void)
 	int ret;
 
 	mutex_lock(&owner);
-	if (state != WMT_RESET || generation != restarting || !atomic_read(&permit) ||
-	    closing || sleeping || conninfra_reset_stop_only()) {
+	/* A callback from a retired generation owns neither the current
+	 * calibration nor its diagnostic receipt.
+	 */
+	if (state != WMT_RESET || generation != restarting) {
+		ret = -ECANCELED;
+		goto out;
+	}
+	if (!atomic_read(&permit) || closing || sleeping || conninfra_reset_stop_only()) {
 		ret = -ECANCELED;
 	} else {
-		ret = start_locked();
+		ret = start_locked("reset_post");
 		if (!ret)
 			recoveries++;
 	}
-	if (ret && state != WMT_ON) {
-		atomic_set(&permit, 0);
-		failure = ret;
+	if (ret) {
+		bool was_permitted = atomic_xchg(&permit, 0);
+
+		if (ret != -ECANCELED || was_permitted)
+			failure = first_failure("reset_post", ret, 0);
+		/* A cancelled post has no authority to power-cycle. The pre
+		 * callback already completed removal before WMT_RESET.
+		 */
+		if (state == WMT_RESET) {
+			cleanup = need_remove || owns_device() || conninfra_wlan_power_state() ?
+				  -EBUSY : 0;
+			WRITE_ONCE(state, cleanup ? WMT_FAULT : WMT_OFF);
+		}
 		forget_calibration();
 	}
+out:
 	mutex_unlock(&owner);
 	return ret;
 }
@@ -288,60 +378,119 @@ static int load_station(void)
 #endif
 }
 
-static int manual_start(void)
+/* Validate in place before any power permit. Keep only closed labels,
+ * never the offsets, lengths, tags, identity or contents of the record.
+ */
+static int validate_calibration(void)
 {
+#ifdef CONFIG_MTK_BL8000_WLAN
+	struct bl8000_wlan_cal_status result = {};
 	int ret;
 
+	lockdep_assert_held(&owner);
+	BUILD_BUG_ON(BL8000_WIFI_CAL_SIZE != BL8000_WLAN_CAL_BYTES);
+	ret = bl8000_wlan_cal_check(calibration, BL8000_WIFI_CAL_SIZE, &result);
+	attempt.cal_check = ret ? "failed" : "ok";
+	attempt.cal_detail = result.detail;
+	attempt.cal_path = result.path;
+	attempt.cal_tail = result.tail;
+	return ret ? first_failure("gen4m", ret, BL_WLAN_CAL_FILE) : 0;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+static int manual_request(bool check_only)
+{
+	struct bl_nv_failure nv = {};
+	int ret;
+
+	lockdep_assert_held(&admin);
 	mutex_lock(&owner);
-	if (!bound || closing) {
-		ret = -ENODEV;
-		goto done;
+	if (closing) {
+		mutex_unlock(&owner);
+		return -ENODEV;
 	}
 	if (state == WMT_ON) {
 		mutex_unlock(&owner);
 		return -EALREADY;
 	}
 	if (sleeping || state != WMT_OFF || need_remove || calibration ||
+	    resume_requested || atomic_read(&permit) ||
 	    conninfra_reset_status() == -EINPROGRESS) {
 		mutex_unlock(&owner);
 		return -EBUSY;
 	}
-	mutex_unlock(&owner);
-
-	ret = load_station();
-	mutex_lock(&owner);
-	if (ret)
-		goto done;
-	if (!client.wlan_probe_cb || !client.wlan_remove_cb || !bound || closing) {
-		ret = -ENODEV;
+	begin_attempt();
+	attempt.cal_mode = check_only ? "check" : "start";
+	if (!check_only)
+		pr_info("BL8000 Wi-Fi WMT begin=%u\n", attempt.number);
+	if (!bound) {
+		ret = first_failure("bind", -ENODEV, 0);
 		goto done;
 	}
+	if (!IS_ENABLED(CONFIG_MTK_BL8000_WLAN)) {
+		ret = first_failure("bind", -EOPNOTSUPP, 0);
+		goto done;
+	}
+#ifdef CONFIG_MTK_BL8000_WLAN
+	/* A second cold start can reuse the AXI binding. Do not attribute
+	 * a previous Gen4m error to a fresh failure before its new probe.
+	 */
+	if (!owns_device() && !conninfra_wlan_power_state())
+		bl8000_wlan_begin(loaded ? BL_WLAN_OFF : BL_WLAN_IDLE);
+#endif
+	if (!check_only) {
+		mutex_unlock(&owner);
+		ret = load_station();
+		mutex_lock(&owner);
+		if (ret) {
+			driver_failure("bind", ret);
+			goto done;
+		}
+		if (!client.wlan_probe_cb || !client.wlan_remove_cb || !bound || closing) {
+			ret = first_failure("bind", -ENODEV, 0);
+			goto done;
+		}
+	}
 	if (conninfra_wlan_power_state() || owns_device()) {
-		ret = -EBUSY;
+		ret = first_failure("power", -EBUSY, 0);
 		goto done;
 	}
 	calibration = kzalloc(BL8000_WIFI_CAL_SIZE, GFP_KERNEL);
 	if (!calibration) {
-		ret = -ENOMEM;
+		ret = bl_nv_fail(&nv, "wifi", "wifi_alloc", -ENOMEM);
 		goto done;
 	}
-	/* The only storage read, after an explicit start-nvdata command.
-	 * Do not pass data to the client until the temporary read finished. */
-	ret = bl8000_nv_wifi_read(calibration, BL8000_WIFI_CAL_SIZE);
+	/* Only the existing, fixed record. No caller-supplied path. */
+	ret = bl8000_nv_wifi_read_status(calibration, BL8000_WIFI_CAL_SIZE, &nv);
 	if (!ret && (!memchr_inv(calibration, 0, BL8000_WIFI_CAL_SIZE) ||
 		     !memchr_inv(calibration, 0xff, BL8000_WIFI_CAL_SIZE)))
-		ret = -ENODATA;
-	if (!ret) {
+		ret = bl_nv_fail(&nv, "wifi", "wifi_empty", -ENODATA);
+	if (!ret)
+		ret = validate_calibration();
+	if (!ret && (state != WMT_OFF || atomic_read(&permit) || owns_device() ||
+		     conninfra_wlan_power_state() || conninfra_reset_status() == -EINPROGRESS))
+		ret = first_failure("power", -EBUSY, 0);
+	if (!ret && !check_only) {
 		++generation;
 		atomic_set(&permit, 1);
-		ret = start_locked();
+		ret = start_locked("gen4m");
 	}
 done:
 	if (ret) {
+		if (nv.error && !attempt.error) {
+			first_failure(nv.step, nv.error, 0);
+			attempt.nv_step = nv.detail;
+			attempt.nv_error = nv.error;
+		}
 		atomic_set(&permit, 0);
-		failure = ret;
-		forget_calibration();
+		failure = first_failure("start", ret, 0);
 	}
+	if (ret || check_only)
+		forget_calibration();
+	if (!check_only)
+		pr_info("BL8000 Wi-Fi WMT end=%u\n", attempt.number);
 	mutex_unlock(&owner);
 	return ret;
 }
@@ -358,11 +507,52 @@ static int manual_stop(void)
 	resume_requested = false;
 	if (bound && (state != WMT_OFF || need_remove || owns_device() ||
 		      conninfra_wlan_power_state() == -EUCLEAN))
-		ret = release_locked(WMT_OFF);
+		ret = release_locked(WMT_OFF, "stop");
 	forget_calibration();
 	mutex_unlock(&owner);
 	return ret;
 }
+
+#ifdef CONFIG_MTK_BL8000_WLAN
+/* Only the first hit in the verified DMA range reaches this path.
+ * Revoke in IRQ context. WMT handles teardown in the normal order,
+ * without requesting a reset or replaying an incomplete release. */
+static u32 emi_epoch;
+
+static void emi_stop_workfn(struct work_struct *work)
+{
+	bool stop = false;
+
+	mutex_lock(&admin);
+	mutex_lock(&owner);
+	if (READ_ONCE(emi_epoch) == generation && !atomic_read(&permit) &&
+	    bound && !closing && state == WMT_ON) {
+		driver_failure("gen4m", -EIO);
+		stop = true;
+	}
+	mutex_unlock(&owner);
+	if (stop) {
+		int ret = manual_stop();
+
+		mutex_lock(&owner);
+		failure = ret ?: -EIO;
+		mutex_unlock(&owner);
+	}
+	mutex_unlock(&admin);
+}
+static DECLARE_WORK(emi_stop_work, emi_stop_workfn);
+
+void bl8000_wmt_emi_violation(void)
+{
+	u32 epoch = READ_ONCE(generation);
+
+	if (!atomic_xchg(&permit, 0))
+		return;
+	bl8000_wlan_fail(BL_WLAN_POOL_FAULT, -EIO);
+	WRITE_ONCE(emi_epoch, epoch);
+	queue_work(system_unbound_wq, &emi_stop_work);
+}
+#endif
 
 /* cfg80211 may notify the station with RTNL held. Closing the network
  * device there can deadlock. Withdraw the grant immediately, then let
@@ -374,8 +564,13 @@ static void regulatory_workfn(struct work_struct *work)
 	mutex_lock(&admin);
 	if (READ_ONCE(regulatory_epoch) == READ_ONCE(generation) &&
 	    !atomic_read(&permit)) {
-		int ret = manual_stop();
+		int ret;
 
+		mutex_lock(&owner);
+		driver_failure("gen4m", 0);
+		first_failure("regulatory", -EACCES, 0);
+		mutex_unlock(&owner);
+		ret = manual_stop();
 		mutex_lock(&owner);
 		failure = ret ?: -EACCES;
 		mutex_unlock(&owner);
@@ -405,7 +600,7 @@ static void resume_workfn(struct work_struct *work)
 	resume_requested = false;
 	if (generation == parked && !closing && !sleeping && bound && calibration) {
 		atomic_set(&permit, 1);
-		ret = start_locked();
+		ret = start_locked("resume");
 	}
 	if (!ret) {
 		resumes++;
@@ -413,7 +608,7 @@ static void resume_workfn(struct work_struct *work)
 		atomic_set(&permit, 0);
 		if (state == WMT_PARKED)
 			WRITE_ONCE(state, WMT_OFF);
-		failure = ret;
+		failure = first_failure("resume", ret, 0);
 		forget_calibration();
 	}
 done:
@@ -469,8 +664,9 @@ static int wmt_pm(struct notifier_block *nb, unsigned long action, void *ptr)
 	if (!calibration || !bound || closing || state != WMT_ON)
 		ret = -ECANCELED;
 	else
-		ret = release_locked(WMT_PARKED);
+		ret = release_locked(WMT_PARKED, "suspend");
 	if (ret) {
+		first_failure("suspend", ret, 0);
 		sleeping = false;
 		forget_calibration();
 	} else {
@@ -486,24 +682,40 @@ static struct notifier_block wmt_notifier = { .notifier_call = wmt_pm };
 
 static ssize_t state_show(struct kobject *obj, struct kobj_attribute *a, char *buf)
 {
-	int stage = 0, err = 0, power, reset;
+	struct wmt_attempt snapshot;
+	unsigned int stage;
+	int err, power, reset;
 	ssize_t n;
 
 	mutex_lock(&owner);
-#ifdef CONFIG_MTK_BL8000_WLAN
-	stage = bl8000_wlan_last_stage();
-	err = bl8000_wlan_last_error();
-#endif
+	snapshot = attempt;
+	err = driver_snapshot(&stage);
+	/* A driver failure may precede its asynchronous WMT teardown.
+	 * Never mutate the receipt or launch work from this read.
+	 */
+	if (state == WMT_ON && !snapshot.error && err) {
+		snapshot.error = normalized(err);
+		snapshot.step = "gen4m";
+		snapshot.driver = stage;
+	}
 	power = conninfra_wlan_power_state();
 	reset = conninfra_reset_status();
 	n = scnprintf(buf, PAGE_SIZE,
 			"state=%s bound=%u driver=%u registered=%u grant=%d power=%d "
-			"stage=%d driver_error=%d error=%d cleanup=%d reset=%d "
-			"recoveries=%u parked=%u resumes=%u\n",
+			"stage=%u driver_error=%d error=%d cleanup=%d reset=%d "
+			"recoveries=%u parked=%u resumes=%u "
+			"attempt=%u first_step=%s first_error=%d first_driver=%u "
+			"nv_step=%s nv_error=%d cal_mode=%s cal_check=%s "
+			"cal_detail=%s cal_path=%s cal_tail=%s\n",
 			states[state], bound, IS_ENABLED(CONFIG_MTK_BL8000_WLAN),
 			!!client.wlan_probe_cb, atomic_read(&permit), power,
 			stage, err, failure, cleanup, reset, recoveries,
-			resume_requested, resumes);
+			resume_requested, resumes, snapshot.number,
+			snapshot.step ?: "none", snapshot.error, snapshot.driver,
+			snapshot.nv_step ?: "none", snapshot.nv_error,
+			snapshot.cal_mode ?: "none", snapshot.cal_check ?: "unread",
+			snapshot.cal_detail ?: "none", snapshot.cal_path ?: "none",
+			snapshot.cal_tail ?: "none");
 	mutex_unlock(&owner);
 	return n;
 }
@@ -520,7 +732,9 @@ static ssize_t command_store(struct kobject *obj, struct kobj_attribute *a,
 	if (mutex_lock_interruptible(&admin))
 		return -ERESTARTSYS;
 	if (sysfs_streq(buf, "start-nvdata"))
-		ret = manual_start();
+		ret = manual_request(false);
+	else if (sysfs_streq(buf, "check-nvdata"))
+		ret = manual_request(true);
 	else if (sysfs_streq(buf, "stop"))
 		ret = manual_stop();
 	else
@@ -531,7 +745,57 @@ static ssize_t command_store(struct kobject *obj, struct kobj_attribute *a,
 
 static struct kobj_attribute state_attr = __ATTR_RO_MODE(state, 0400);
 static struct kobj_attribute command_attr = __ATTR(command, 0200, NULL, command_store);
-static struct attribute *wmt_attrs[] = { &state_attr.attr, &command_attr.attr, NULL };
+#ifdef CONFIG_MTK_BL8000_WLAN
+static ssize_t memory_show(struct kobject *obj, struct kobj_attribute *a,
+			   char *buf)
+{
+	return bl8000_wlan_memory_status(buf, PAGE_SIZE);
+}
+static struct kobj_attribute memory_attr = __ATTR_RO_MODE(memory, 0400);
+
+static ssize_t caps_show(struct kobject *obj, struct kobj_attribute *a, char *buf)
+{
+	int n;
+
+	mutex_lock(&owner);
+	n = bl8000_wlan_caps_status(buf, PAGE_SIZE, attempt.number);
+	mutex_unlock(&owner);
+	return n;
+}
+static struct kobj_attribute caps_attr = __ATTR_RO_MODE(caps, 0400);
+
+static ssize_t join_show(struct kobject *obj, struct kobj_attribute *a, char *buf)
+{
+	int n;
+
+	mutex_lock(&owner);
+	n = bl8000_join_status(buf, PAGE_SIZE, attempt.number);
+	mutex_unlock(&owner);
+	return n;
+}
+static struct kobj_attribute join_attr = __ATTR_RO_MODE(join, 0400);
+
+static ssize_t roles_show(struct kobject *obj, struct kobj_attribute *a, char *buf)
+{
+	int n;
+
+	mutex_lock(&owner);
+	n = bl8000_role_status(buf, PAGE_SIZE, attempt.number);
+	mutex_unlock(&owner);
+	return n;
+}
+static struct kobj_attribute roles_attr = __ATTR_RO_MODE(roles, 0400);
+#endif
+static struct attribute *wmt_attrs[] = {
+	&state_attr.attr, &command_attr.attr,
+#ifdef CONFIG_MTK_BL8000_WLAN
+	&memory_attr.attr,
+	&caps_attr.attr,
+	&join_attr.attr,
+	&roles_attr.attr,
+#endif
+	NULL,
+};
 static const struct attribute_group wmt_group = { .attrs = wmt_attrs };
 
 static int supplier(struct device *dev, const char *compat)
@@ -584,6 +848,9 @@ static void wmt_shutdown(struct platform_device *pdev)
 	mutex_unlock(&admin);
 	cancel_work_sync(&resume_work);
 	cancel_work_sync(&regulatory_work);
+#ifdef CONFIG_MTK_BL8000_WLAN
+	cancel_work_sync(&emi_stop_work);
+#endif
 }
 
 static int wmt_remove(struct platform_device *pdev)

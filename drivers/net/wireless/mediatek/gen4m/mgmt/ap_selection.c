@@ -55,6 +55,7 @@
  * Disabled interfaces are not registered by this built-in driver.
  */
 #include "precomp.h"
+#include "bl8000_wlan.h"
 
 /*
  * definition for AP selection algrithm
@@ -638,6 +639,7 @@ static u_int8_t scanSanityCheckBssDesc(struct ADAPTER *prAdapter,
 
 	if (!rsnPerformPolicySelection(prAdapter, prBssDesc,
 		ucBssIndex)) {
+		bl8000_join_note(BL_JOIN_RSN_SKIP, 0);
 		log_dbg(SCN, WARN, MACSTR " rsn policy select fail.\n",
 			MAC2STR(prBssDesc->aucBSSID));
 		return FALSE;

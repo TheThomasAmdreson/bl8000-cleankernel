@@ -59,6 +59,8 @@ int gpu_command(int argc, char **argv)
 		return 2;
 	if (!strcmp(op, "info"))
 		return gpu_info();
+	if (!strcmp(op, "frame"))
+		return gpu_frame();
 	if (!strcmp(op, "limits")) {
 		ret = gpu_read(GPU_ROOT "limits", "thermal_valid=");
 	} else if (!strcmp(op, "budget")) {

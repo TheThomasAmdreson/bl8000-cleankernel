@@ -336,6 +336,19 @@ config DRM_BL8000_LK
 	  scanout owner as the existing fbdev console. This driver does not
 	  register a second fbdev, start DSI from reset or import DMA-BUFs.
 
+config DRM_BL8000_NATIVE
+	bool "BL8000 MT6877 primary display with CMDQ and DSI0 IRQ"
+	depends on DRM_BL8000_LK && ARM64_4K_PAGES && BL8000_DSI_BLANK
+	depends on MT6877_HELIO_DVFSRC && MTK_CMDQ_MBOX=n && MTK_IOMMU=n
+	select DMA_SHARED_BUFFER
+	select SYNC_FILE
+	help
+	  Add a second, opt-in boot profile for a powered LK display.
+	  Keep the original console and use two padded reserved slots
+	  for a single DRM plane. Use DSI0 frame interrupts and only
+	  display CFG0 commands. The normal profile remains unchanged.
+	  This is a board driver, not a generic MTK IOMMU or CMDQ service.
+
 source "drivers/gpu/drm/zte/Kconfig"
 
 source "drivers/gpu/drm/mxsfb/Kconfig"

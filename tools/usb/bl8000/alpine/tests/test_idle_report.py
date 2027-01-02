@@ -80,6 +80,29 @@ assert 'Первый пропуск' in check and 'корректных кадр
 assert 'счётчик state3' not in current
 bad = video(151, 4, uses='1,2,3,39')
 assert 'счётчик state3' in '\n'.join(report.describe([guarded[0],bad]))
+# Idle reports from older kernels lack these optional history tokens.
+assert not report.infra_lines(parsed)
+evidence = video(181, 21, infra="unavailable", infra_invalid=3,
+                 infra_cause="all_ones", infra_dcm_boot="reference")
+note = "\n".join(report.describe([evidence]))
+assert "0x178 и 0x17c" in note and "0xffffffff" in note
+assert "совпали с заводским образцом" in note and "не подтверждено" in note
+assert evidence.infra == "unavailable" and evidence.eligible
+for bit, where in ((1, "0x178"), (2, "0x17c")):
+    single = video(182, 22, infra="unavailable", infra_invalid=bit, infra_cause="all_ones")
+    assert where in "\n".join(report.infra_lines([single]))
+mapped = video(184, 25, infra="unavailable", infra_invalid=0, infra_cause="mapping")
+assert "доступа к паре" in "\n".join(report.infra_lines([mapped]))
+invalid = video(186, 27, infra="match", infra_invalid=3,
+                infra_cause="all_ones", infra_dcm_boot="PRIVATE")
+assert not report.infra_lines([invalid])
+assert "PRIVATE" not in "\n".join(report.describe([invalid]))
+other = video(187, 29, infra="unavailable", infra_dcm_boot="all_ones")
+assert "расходятся" in "\n".join(report.infra_lines([evidence, other]))
+for tag in ("reference", "other", "partial", "all_ones", "all_zero", "unknown"):
+    known = video(189, 31, infra="unavailable", infra_dcm_boot=tag)
+    assert known.infra_dcm_boot == tag and report.infra_lines([known])
+
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp)/"history.txt"
     path.write_text('androidboot.serialno=PRIVATE\n' + '\r\n'.join(rows))

@@ -1006,7 +1006,7 @@ void qmAdjustTcQuotaPle(IN struct ADAPTER *prAdapter,
 			OUT struct TX_TCQ_ADJUST *prTcqAdjust,
 			IN struct TX_TCQ_STATUS *prTcqStatus);
 
-#if ARP_MONITER_ENABLE
+#if defined(ARP_MONITER_ENABLE) && ARP_MONITER_ENABLE
 void qmDetectArpNoResponse(struct ADAPTER *prAdapter,
 			   struct MSDU_INFO *prMsduInfo);
 void qmResetArpDetect(void);

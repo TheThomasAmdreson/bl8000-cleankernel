@@ -73,6 +73,7 @@
  * Disabled interfaces are not registered by this built-in driver.
  */
 #include "precomp.h"
+#include "bl8000_wlan.h"
 
 /*******************************************************************************
  *                              C O N S T A N T S
@@ -253,8 +254,14 @@ saaFsmSteps(IN struct ADAPTER *prAdapter,
 				cnmStaRecChangeState(prAdapter, prStaRec,
 						     STA_STATE_1);
 
-				rStatus = authSendAuthFrame(prAdapter, prStaRec,
-						AUTH_TRANSACTION_SEQ_1);
+				rStatus = authSendAuthFrame(prAdapter,
+						      prStaRec,
+						      prStaRec->ucBssIndex,
+						      NULL,
+						      AUTH_TRANSACTION_SEQ_1,
+						      STATUS_CODE_RESERVED);
+				bl8000_join_note(BL_JOIN_AUTH,
+					rStatus == WLAN_STATUS_SUCCESS ? 0 : -EIO);
 				if (rStatus != WLAN_STATUS_SUCCESS) {
 					cnmTimerInitTimer(prAdapter,
 					   &prStaRec->rTxReqDoneOrRxRespTimer,
@@ -293,7 +300,10 @@ saaFsmSteps(IN struct ADAPTER *prAdapter,
 
 				rStatus = authSendAuthFrame(prAdapter,
 						      prStaRec,
-						      AUTH_TRANSACTION_SEQ_3);
+						      prStaRec->ucBssIndex,
+						      NULL,
+						      AUTH_TRANSACTION_SEQ_3,
+						      STATUS_CODE_RESERVED);
 				if (rStatus != WLAN_STATUS_SUCCESS) {
 					cnmTimerInitTimer(prAdapter,
 					   &prStaRec->rTxReqDoneOrRxRespTimer,
@@ -337,6 +347,8 @@ saaFsmSteps(IN struct ADAPTER *prAdapter,
 
 				rStatus = assocSendReAssocReqFrame(prAdapter,
 								   prStaRec);
+				bl8000_join_note(BL_JOIN_ASSOC,
+					rStatus == WLAN_STATUS_SUCCESS ? 0 : -EIO);
 				if (rStatus != WLAN_STATUS_SUCCESS) {
 					cnmTimerInitTimer(prAdapter,
 					    &prStaRec->rTxReqDoneOrRxRespTimer,
@@ -418,6 +430,30 @@ saaFsmSendEventJoinComplete(IN struct ADAPTER *prAdapter,
 	}
 
 	/* For wlan0 (AP) + p2p0, don't check the prAisBssInfo for the P2P. */
+	if ((prAdapter->fgIsP2PRegistered) && (IS_STA_IN_P2P(prStaRec))) {
+		struct MSG_SAA_FSM_COMP *prSaaFsmCompMsg;
+
+		prSaaFsmCompMsg = cnmMemAlloc(prAdapter, RAM_TYPE_MSG,
+					      sizeof(struct MSG_SAA_FSM_COMP));
+		if (!prSaaFsmCompMsg)
+			return WLAN_STATUS_RESOURCES;
+
+		if (rJoinStatus == WLAN_STATUS_SUCCESS)
+			prStaRec->u2StatusCode = STATUS_CODE_SUCCESSFUL;
+
+		prSaaFsmCompMsg->rMsgHdr.eMsgId = MID_SAA_P2P_JOIN_COMPLETE;
+		prSaaFsmCompMsg->ucSeqNum = prStaRec->ucAuthAssocReqSeqNum;
+		prSaaFsmCompMsg->rJoinStatus = rJoinStatus;
+		prSaaFsmCompMsg->prStaRec = prStaRec;
+		prSaaFsmCompMsg->prSwRfb = prSwRfb;
+
+		/* NOTE(Kevin): Set to UNBUF for immediately JOIN complete */
+		mboxSendMsg(prAdapter, MBOX_ID_0,
+			    (struct MSG_HDR *) prSaaFsmCompMsg,
+			    MSG_SEND_METHOD_UNBUF);
+
+		return WLAN_STATUS_SUCCESS;
+	}
 
 	if (IS_STA_IN_AIS(prStaRec)) {
 		struct MSG_SAA_FSM_COMP *prSaaFsmCompMsg;
@@ -643,6 +679,8 @@ saaFsmRunEventTxDone(IN struct ADAPTER *prAdapter,
 						 WLAN_STATUS_SUCCESS)
 				break;
 
+			bl8000_join_note(rTxDoneStatus == TX_RESULT_SUCCESS ?
+					 BL_JOIN_AUTH_DONE : BL_JOIN_AUTH_TX_ERR, 0);
 			if (rTxDoneStatus == TX_RESULT_SUCCESS) {
 				eNextState = SAA_STATE_WAIT_AUTH2;
 
@@ -714,6 +752,8 @@ saaFsmRunEventTxDone(IN struct ADAPTER *prAdapter,
 				!= WLAN_STATUS_SUCCESS)
 				break;
 
+			bl8000_join_note(rTxDoneStatus == TX_RESULT_SUCCESS ?
+					 BL_JOIN_ASSOC_DONE : BL_JOIN_ASSOC_TX_ERR, 0);
 			if (rTxDoneStatus == TX_RESULT_SUCCESS) {
 				eNextState = SAA_STATE_WAIT_ASSOC2;
 
@@ -888,6 +928,8 @@ void saaFsmRunEventRxAuth(IN struct ADAPTER *prAdapter,
 					  &prStaRec->rTxReqDoneOrRxRespTimer);
 
 			/* Record the Status Code of Authentication Request */
+			bl8000_join_note(BL_JOIN_AUTH_RX,
+				u2StatusCode == STATUS_CODE_SUCCESSFUL ? 0 : -ECONNREFUSED);
 			prStaRec->u2StatusCode = u2StatusCode;
 
 			if (u2StatusCode == STATUS_CODE_SUCCESSFUL) {
@@ -1076,6 +1118,8 @@ uint32_t saaFsmRunEventRxAssoc(IN struct ADAPTER *prAdapter,
 					  &prStaRec->rTxReqDoneOrRxRespTimer);
 
 			/* Record the Status Code of Authentication Request */
+			bl8000_join_note(BL_JOIN_ASSOC_RX,
+				u2StatusCode == STATUS_CODE_SUCCESSFUL ? 0 : -ECONNREFUSED);
 			prStaRec->u2StatusCode = u2StatusCode;
 			prRetainedSwRfb = prSwRfb;
 
@@ -1250,6 +1294,13 @@ uint32_t saaFsmRunEventRxDeauth(IN struct ADAPTER *prAdapter,
 					      FRM_DEAUTH);
 				}
 			}
+		}
+		else if (prAdapter->fgIsP2PRegistered &&
+			 IS_STA_IN_P2P(prStaRec)) {
+			/* TODO(Kevin) */
+			p2pRoleFsmRunEventRxDeauthentication(prAdapter,
+							     prStaRec,
+							     prSwRfb);
 		}
 		else
 			ASSERT(0);
@@ -1467,6 +1518,12 @@ uint32_t saaFsmRunEventRxDisassoc(IN struct ADAPTER *prAdapter,
 					      FRM_DISASSOC);
 				}
 			}
+		}
+		else if (prAdapter->fgIsP2PRegistered &&
+			 (IS_STA_IN_P2P(prStaRec))) {
+			/* TODO(Kevin) */
+			p2pRoleFsmRunEventRxDisassociation(prAdapter,
+							   prStaRec, prSwRfb);
 		}
 		else
 			ASSERT(0);

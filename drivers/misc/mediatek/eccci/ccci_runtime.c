@@ -15,6 +15,7 @@
 #include "md_sys1_platform.h"
 #include "ccci_rtc.h"
 #include "ccci_fsm_scp.h"
+#include "bl8000-lk.h"
 
 struct ap_cursor {
 	u8 *buf;
@@ -188,6 +189,24 @@ static void config_ap_side_feature(struct ccci_modem *md,
 
 	md_feature->feature_set[MD_MEM_AP_VIEW_INF].support_mask =
 		CCCI_FEATURE_OPTIONAL_SUPPORT;
+
+	/* A CCIF-only owner has no network or DMA endpoint. Do not give
+	 * the peer a contiguous AP range covering a returned interval.
+	 * A mandatory request is rejected before publishing AP data.
+	 * The independently owned NC/cache details remain in HS1 v2/v2.1.
+	 */
+	if (!bl8000_md_data_enabled()) {
+		md_feature->feature_set[MISC_INFO_HIF_DMA_REMAP].support_mask =
+			CCCI_FEATURE_NOT_SUPPORT;
+		md_feature->feature_set[AP_CCMNI_MTU].support_mask =
+			CCCI_FEATURE_NOT_SUPPORT;
+		md_feature->feature_set[CCCI_FAST_HEADER].support_mask =
+			CCCI_FEATURE_NOT_SUPPORT;
+		md_feature->feature_set[MD_IMAGE_START_MEMORY].support_mask =
+			CCCI_FEATURE_NOT_SUPPORT;
+		md_feature->feature_set[MD_MEM_AP_VIEW_INF].support_mask =
+			CCCI_FEATURE_NOT_SUPPORT;
+	}
 }
 static void ccci_sib_region_set_runtime(struct ccci_runtime_feature *rt_feature,
 	struct ccci_runtime_share_memory *rt_shm)
@@ -294,7 +313,7 @@ static int build_ap_features(unsigned char md_id, unsigned char *data,
 			CCCI_FEATURE_MUST_SUPPORT &&
 		    md_feature_ap.feature_set[i].support_mask <
 			CCCI_FEATURE_MUST_SUPPORT) {
-
+			bl8000_md_hs1_required(i);
 			return -EOPNOTSUPP;
 		}
 

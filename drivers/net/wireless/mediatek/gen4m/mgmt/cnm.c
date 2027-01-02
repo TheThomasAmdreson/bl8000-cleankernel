@@ -73,6 +73,7 @@
  * Disabled interfaces are not registered by this built-in driver.
  */
 #include "precomp.h"
+#include "bl8000_wlan.h"
 #include "wsys_cmd_handler_fw.h"
 
 /*******************************************************************************
@@ -769,7 +770,9 @@ void cnmChMngrRequestPrivilege(struct ADAPTER
 				      0	/* u4SetQueryBufferLen */
 				     );
 
-	/* ASSERT(rStatus == WLAN_STATUS_PENDING); */
+	if (prMsgChReq->eReqType == CH_REQ_TYPE_JOIN)
+		bl8000_join_note(BL_JOIN_QUEUED,
+				 rStatus == WLAN_STATUS_PENDING ? 0 : -EIO);
 
 	cnmMemFree(prAdapter, prCmdBody);
 	cnmMemFree(prAdapter, prMsgHdr);
@@ -852,6 +855,8 @@ void cnmChMngrAbortPrivilege(struct ADAPTER *prAdapter,
 		return;
 	}
 
+	/* Even an abort sends the full 0x18-byte command. */
+	kalMemZero(prCmdBody, sizeof(*prCmdBody));
 	prCmdBody->ucBssIndex = prMsgChAbort->ucBssIndex;
 	prCmdBody->ucTokenID = prMsgChAbort->ucTokenID;
 	prCmdBody->ucAction = CMD_CH_ACTION_ABORT;	/* Abort */
@@ -917,17 +922,33 @@ void cnmChMngrHandleChEvent(struct ADAPTER *prAdapter,
 	struct EVENT_CH_PRIVILEGE *prEventBody;
 	struct MSG_CH_GRANT *prChResp;
 	struct BSS_INFO *prBssInfo;
-	struct CNM_INFO *prCnmInfo;
 
 	ASSERT(prAdapter);
 	ASSERT(prEvent);
 
 	prEventBody = (struct EVENT_CH_PRIVILEGE *)(
 			      prEvent->aucBuffer);
+	bl8000_join_note(BL_JOIN_CH_EVENT, 0);
+	/* A P2P device uses the reserved final BSS slot. */
+	if (prEventBody->ucBssIndex >= ARRAY_SIZE(prAdapter->aprBssInfo) ||
+	    prEventBody->ucBssIndex > prAdapter->ucHwBssIdNum ||
+	    prEventBody->ucStatus != EVENT_CH_STATUS_GRANT) {
+		bl8000_join_note(BL_JOIN_CH_BAD, -EPROTO);
+		return;
+	}
+	prBssInfo = prAdapter->aprBssInfo[prEventBody->ucBssIndex];
+	if (!prBssInfo ||
+	    !(IS_BSS_AIS(prBssInfo) ?
+	      IS_BSS_INDEX_AIS(prAdapter, prEventBody->ucBssIndex) :
+	      (prAdapter->fgIsP2PRegistered && IS_BSS_P2P(prBssInfo)))) {
+		bl8000_join_note(BL_JOIN_CH_BAD, -ENODEV);
+		return;
+	}
 	prChResp = (struct MSG_CH_GRANT *)
 		   cnmMemAlloc(prAdapter, RAM_TYPE_MSG,
 			       sizeof(struct MSG_CH_GRANT));
 	if (!prChResp) {
+		bl8000_join_note(BL_JOIN_CH_BAD, -ENOMEM);
 		log_dbg(CNM, ERROR,
 		       "ChGrant: fail to get buf (net=%d, token=%d)\n",
 		       prEventBody->ucBssIndex, prEventBody->ucTokenID);
@@ -941,21 +962,9 @@ void cnmChMngrHandleChEvent(struct ADAPTER *prAdapter,
 	       prEventBody->ucPrimaryChannel,
 	       prEventBody->ucRfSco, prEventBody->u4GrantInterval);
 
-	ASSERT(prEventBody->ucBssIndex <=
-	       prAdapter->ucHwBssIdNum);
-	ASSERT(prEventBody->ucStatus == EVENT_CH_STATUS_GRANT);
-
-	prBssInfo =
-		prAdapter->aprBssInfo[prEventBody->ucBssIndex];
-
-	/* Decide message ID based on network and response status */
-	if (IS_BSS_AIS(prBssInfo))
-		prChResp->rMsgHdr.eMsgId = MID_CNM_AIS_CH_GRANT;
-	else {
-		cnmMemFree(prAdapter, prChResp);
-		return;
-	}
-
+	/* Both roles must validate the request token before using the channel. */
+	prChResp->rMsgHdr.eMsgId = IS_BSS_AIS(prBssInfo) ?
+		MID_CNM_AIS_CH_GRANT : MID_CNM_P2P_CH_GRANT;
 	prChResp->ucBssIndex = prEventBody->ucBssIndex;
 	prChResp->ucTokenID = prEventBody->ucTokenID;
 	prChResp->ucPrimaryChannel =
@@ -979,12 +988,6 @@ void cnmChMngrHandleChEvent(struct ADAPTER *prAdapter,
 
 	mboxSendMsg(prAdapter, MBOX_ID_0,
 		    (struct MSG_HDR *)prChResp, MSG_SEND_METHOD_BUF);
-
-	/* Record current granted BSS for TXM's reference */
-	prCnmInfo = &prAdapter->rCnmInfo;
-	prCnmInfo->ucBssIndex = prEventBody->ucBssIndex;
-	prCnmInfo->ucTokenID = prEventBody->ucTokenID;
-	prCnmInfo->fgChGranted = TRUE;
 }
 
 #define CFG_SUPPORT_IDC_CROSS_BAND_SWITCH   1
@@ -1065,6 +1068,24 @@ u_int8_t cnmAisInfraChannelFixed(struct ADAPTER
 
 		if (!IS_NET_ACTIVE(prAdapter, i))
 			continue;
+
+		if (prBssInfo->eNetworkType == NETWORK_TYPE_P2P
+			&& !cnmSapIsConcurrent(prAdapter)) {
+			u_int8_t fgFixedChannel =
+				p2pFuncIsAPMode(
+					prAdapter->rWifiVar.prP2PConnSettings[
+						prBssInfo->u4PrivateData]);
+
+			if (fgFixedChannel) {
+
+				*prBand = prBssInfo->eBand;
+				*pucPrimaryChannel
+					= prBssInfo->ucPrimaryChannel;
+
+				return TRUE;
+
+			}
+		}
 
 	}
 
@@ -1270,6 +1291,10 @@ uint8_t cnmGetBssMaxBw(struct ADAPTER *prAdapter,
 			ucMaxBandwidth = prAdapter->rWifiVar.ucStaBandwidth;
 	}
 
+	/* Never widen a cfg80211 20 MHz AP/GO or Direct request. */
+	if (IS_BSS_P2P(prBssInfo))
+		ucMaxBandwidth = MAX_BW_20MHZ;
+
 	if (IS_BSS_AIS(prBssInfo) && prBssDesc) {
 		ucChannelBw = rlmDomainGetChannelBw(prBssDesc->eBand,
 			prBssDesc->ucChannelNum);
@@ -1314,7 +1339,29 @@ struct BSS_INFO *cnmGetBssInfoAndInit(struct ADAPTER *prAdapter,
 	uint8_t i, ucBssIndex, ucOwnMacIdx;
 
 	ASSERT(prAdapter);
-	if (fgIsP2pDevice || eNetworkType != NETWORK_TYPE_AIS)
+	/*specific case for p2p device scan*/
+	if (eNetworkType == NETWORK_TYPE_P2P && fgIsP2pDevice) {
+		prBssInfo =
+			prAdapter->aprBssInfo[prAdapter->ucP2PDevBssIdx];
+
+		prBssInfo->fgIsInUse = TRUE;
+		prBssInfo->ucBssIndex = prAdapter->ucP2PDevBssIdx;
+		prBssInfo->eNetworkType = eNetworkType;
+		prBssInfo->ucOwnMacIndex = prAdapter->ucHwBssIdNum;
+
+		/* initialize wlan id and status for keys */
+		prBssInfo->ucBMCWlanIndex = WTBL_RESERVED_ENTRY;
+		prBssInfo->wepkeyWlanIdx = WTBL_RESERVED_ENTRY;
+		for (i = 0; i < MAX_KEY_NUM; i++) {
+			prBssInfo->ucBMCWlanIndexSUsed[i] = FALSE;
+			prBssInfo->ucBMCWlanIndexS[i] = WTBL_RESERVED_ENTRY;
+			prBssInfo->wepkeyUsed[i] = FALSE;
+		}
+
+		return prBssInfo;
+	}
+	if (fgIsP2pDevice || (eNetworkType != NETWORK_TYPE_AIS &&
+			       eNetworkType != NETWORK_TYPE_P2P))
 		return NULL;
 
 	/*reserve ownMAC0 for MBSS*/
@@ -3521,3 +3568,35 @@ void cnmWmmQuotaSetMaxQuota(
  * @return
  */
 /*----------------------------------------------------------------------------*/
+
+u_int8_t cnmP2PIsPermitted(struct ADAPTER *prAdapter)
+{
+	struct BSS_INFO *prBssInfo;
+	uint8_t i;
+	u_int8_t fgBowIsActive;
+
+	ASSERT(prAdapter);
+
+	fgBowIsActive = FALSE;
+
+	for (i = 0; i < prAdapter->ucHwBssIdNum; i++) {
+		prBssInfo = prAdapter->aprBssInfo[i];
+
+		if (prBssInfo && IS_BSS_ACTIVE(prBssInfo)) {
+			if (prBssInfo->eCurrentOPMode == OP_MODE_IBSS)
+				return FALSE;
+			else if (IS_BSS_BOW(prBssInfo))
+				fgBowIsActive = TRUE;
+		}
+	}
+
+	return TRUE;
+}
+
+u_int8_t cnmSapIsConcurrent(IN struct ADAPTER *prAdapter)
+{
+	if (prAdapter)
+		return (prAdapter->u4P2pMode == RUNNING_P2P_AP_MODE);
+	else
+		return FALSE;
+}

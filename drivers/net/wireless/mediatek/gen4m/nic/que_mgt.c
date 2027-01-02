@@ -71,6 +71,7 @@
  * Adapted under GPLv2. Factory symbol matches are in the NIC review table.
  */
 #include "precomp.h"
+#include "bl8000_wlan.h"
 #include "queue.h"
 #include "mddp.h"
 /*******************************************************************************
@@ -2197,24 +2198,15 @@ struct SW_RFB *qmHandleRxPackets(IN struct ADAPTER *prAdapter,
 				continue;
 			}
 
-			if (prBssInfo->eCurrentOPMode ==
-				OP_MODE_ACCESS_POINT) {
-				if (IS_BMCAST_MAC_ADDR(
-					pucEthDestAddr)) {
-					prCurrSwRfb->eDst =
-				RX_PKT_DESTINATION_HOST_WITH_FORWARD;
-				} else if (
-					secLookupStaRecIndexFromTA(
-					prAdapter,
-					pucEthDestAddr)
-					!=
-					STA_REC_INDEX_NOT_FOUND) {
-
-					prCurrSwRfb->eDst =
-					RX_PKT_DESTINATION_FORWARD;
-				}
-			}
-			else if (hs20IsFrameFilterEnabled(prAdapter,
+			if (prBssInfo->eCurrentOPMode == OP_MODE_ACCESS_POINT) {
+				/* No shortcut around the AP controlled port or the
+				 * LAN firewall. Deliver multicast to the host only.
+				 */
+				if (!IS_BMCAST_MAC_ADDR(pucEthDestAddr) &&
+				    !EQUAL_MAC_ADDR(pucEthDestAddr,
+						    prBssInfo->aucOwnMacAddr))
+					prCurrSwRfb->eDst = RX_PKT_DESTINATION_NULL;
+			} else if (hs20IsFrameFilterEnabled(prAdapter,
 				prBssInfo) &&
 				hs20IsUnsecuredFrame(prAdapter,
 				prBssInfo,
@@ -2355,6 +2347,7 @@ struct SW_RFB *qmHandleRxPackets(IN struct ADAPTER *prAdapter,
 		}
 		if (fgIsBMC && prBssInfoRly && IS_BSS_AIS(prBssInfoRly) &&
 			qmHandleRxReplay(prAdapter, prCurrSwRfb)) {
+			bl8000_join_note(BL_JOIN_GTK_DROP, 0);
 			prCurrSwRfb->eDst = RX_PKT_DESTINATION_NULL;
 			QUEUE_INSERT_TAIL(prReturnedQue,
 				(struct QUE_ENTRY *) prCurrSwRfb);

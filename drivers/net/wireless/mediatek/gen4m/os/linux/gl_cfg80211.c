@@ -22,9 +22,23 @@
  * action frames, off-channel operations or arbitrary command handlers.
  */
 const struct ieee80211_txrx_stypes bl8000_sta_stypes[NUM_NL80211_IFTYPES] = {
+	[NL80211_IFTYPE_AP] = {
+		.tx = BIT(IEEE80211_STYPE_PROBE_RESP >> 4),
+		.rx = BIT(IEEE80211_STYPE_PROBE_REQ >> 4),
+	},
 	[NL80211_IFTYPE_STATION] = {
-		.tx = BIT(IEEE80211_STYPE_AUTH >> 4),
-		.rx = BIT(IEEE80211_STYPE_AUTH >> 4),
+		.tx = BIT(IEEE80211_STYPE_AUTH >> 4) | BIT(IEEE80211_STYPE_ACTION >> 4) |
+		      BIT(IEEE80211_STYPE_PROBE_RESP >> 4),
+		.rx = BIT(IEEE80211_STYPE_AUTH >> 4) | BIT(IEEE80211_STYPE_ACTION >> 4) |
+		      BIT(IEEE80211_STYPE_PROBE_REQ >> 4),
+	},
+	[NL80211_IFTYPE_P2P_CLIENT] = {
+		.tx = BIT(IEEE80211_STYPE_ACTION >> 4),
+		.rx = BIT(IEEE80211_STYPE_ACTION >> 4),
+	},
+	[NL80211_IFTYPE_P2P_GO] = {
+		.tx = BIT(IEEE80211_STYPE_ACTION >> 4) | BIT(IEEE80211_STYPE_PROBE_RESP >> 4),
+		.rx = BIT(IEEE80211_STYPE_ACTION >> 4) | BIT(IEEE80211_STYPE_PROBE_REQ >> 4),
 	},
 };
 
@@ -41,7 +55,8 @@ static struct GLUE_INFO *sta_glue(struct wiphy *w, struct net_device *dev)
 	    dev != sta->wdev.netdev || dev->ieee80211_ptr != &sta->wdev ||
 	    !READ_ONCE(glue->fgIsRegistered) || !READ_ONCE(glue->u4ReadyFlag) ||
 	    !glue->prAdapter || kalIsResetting() || READ_ONCE(g_u4HaltFlag) ||
-	    wlanIsChipAssert(glue->prAdapter) || wlanGetBssIdx(dev) != 0)
+	    wlanIsChipAssert(glue->prAdapter) || wlanGetBssIdx(dev) != 0 ||
+	    sta->wdev.iftype != NL80211_IFTYPE_STATION || sta->role_fault)
 		return NULL;
 	return glue;
 }
@@ -99,7 +114,7 @@ void mtk_reg_notify(struct wiphy *w, struct regulatory_request *req)
 		return;
 	sta = wiphy_priv(w);
 	ad = sta->glue->prAdapter;
-	if (!ad || !regd_is_single_sku_en())
+	if (!bl8000_wlan_domain_bound(ad))
 		return;
 	/* An immutable board country is never replaced by a later
 	 * request. Still propagate the kernel's stricter channel map.
@@ -127,12 +142,23 @@ void mtk_reg_notify(struct wiphy *w, struct regulatory_request *req)
 		}
 	}
 	rlmDomainParsingChannel(w);
-	ad->rWifiVar.u2CountryCode = (u16)rlmDomainGetCountryCode();
+	/* The subband protocol retains the calibrated country, including
+	 * its byte order. Linux can still impose stricter channel flags. */
+	if (regd_is_single_sku_en())
+		ad->rWifiVar.u2CountryCode = (u16)rlmDomainGetCountryCode();
 	if (!rlmDomainGetActiveChannelCount(KAL_BAND_2GHZ) &&
 	    !rlmDomainGetActiveChannelCount(KAL_BAND_5GHZ))
 		ret = -ENODATA;
 	else
 		ret = rlmDomainSendCmd(ad);
+	if (!ret && sta->role && bl_is_go(sta->wdev.iftype)) {
+		struct bl_role *r = bl_role_state(sta);
+		u8 number = READ_ONCE(r->channel);
+
+		if (number && bl8000_scan_passive(number <= 14 ? BAND_2G4 : BAND_5G,
+						  number))
+			ret = -EPERM;
+	}
 	if (!ret) {
 		WRITE_ONCE(sta->regd_applied, true);
 		return;
@@ -144,7 +170,7 @@ void mtk_reg_notify(struct wiphy *w, struct regulatory_request *req)
 		return;
 	WRITE_ONCE(sta->regd_failed, true);
 	WRITE_ONCE(sta->glue->u4ReadyFlag, 0);
-	bl8000_wlan_fail(BL_WLAN_PROBE, ret);
+	bl8000_wlan_fail(BL_WLAN_STA_REGD, ret);
 	if (READ_ONCE(sta->net_registered)) {
 		netif_carrier_off(sta->wdev.netdev);
 		netif_device_detach(sta->wdev.netdev);
@@ -241,6 +267,15 @@ static int mtk_cfg80211_scan(struct wiphy *w, struct cfg80211_scan_request *req)
 	    req->ie_len > min_t(size_t, w->max_scan_ie_len, MAX_IE_LENGTH) ||
 	    !valid_ies(req->ie, req->ie_len))
 		return -EINVAL;
+	/* On a shared interface, ordinary infrastructure scans may also
+	 * carry a P2P IE. Only the Direct wildcard, a P2P target search
+	 * or a group client selects the device context.
+	 */
+	if (req->wdev->iftype == NL80211_IFTYPE_P2P_CLIENT ||
+	    (req->n_ssids == 1 && req->ssids[0].ssid_len >= 7 &&
+	     !memcmp(req->ssids[0].ssid, P2P_WILDCARD_SSID, 7) &&
+	     cfg80211_find_vendor_ie(0x506f9a, 9, req->ie, req->ie_len)))
+		return bl_direct_scan(w, req);
 	glue = sta_glue(w, req->wdev->netdev);
 	if (!glue || glue->prAdapter->fgIsRadioOff)
 		return -ENETDOWN;
@@ -306,7 +341,8 @@ static int mtk_cfg80211_scan(struct wiphy *w, struct cfg80211_scan_request *req)
 	scan->u4Flags = req->flags;
 	scan->ucBssIndex = 0;
 	GLUE_ACQUIRE_SPIN_LOCK(glue, SPIN_LOCK_NET_DEV);
-	if (glue->prScanRequest || glue->bl_scan_done || glue->bl_scan_cancel ||
+	if ((glue->prP2PDevInfo && READ_ONCE(glue->prP2PDevInfo->prScanRequest)) ||
+	    glue->prScanRequest || glue->bl_scan_done || glue->bl_scan_cancel ||
 	    glue->bl_scan_armed ||
 	    !READ_ONCE(glue->u4ReadyFlag)) {
 		GLUE_RELEASE_SPIN_LOCK(glue, SPIN_LOCK_NET_DEV);
@@ -336,6 +372,8 @@ static void mtk_cfg80211_abort_scan(struct wiphy *w, struct wireless_dev *wdev)
 
 	if (glue && READ_ONCE(glue->prScanRequest))
 		sta_set(glue, wlanoidAbortScan, &unused, sizeof(unused), true);
+	else
+		bl_direct_abort_scan(w, wdev);
 }
 
 static void sta_auth_invalidate(struct bl8000_sta *sta)
@@ -406,6 +444,7 @@ static void sta_auth_worker(struct work_struct *work)
 
 		ret = cfg80211_external_auth_request(sta->wdev.netdev, &request,
 						     GFP_KERNEL);
+		bl8000_join_note(BL_JOIN_EXTERNAL, ret);
 		memzero_explicit(&request, sizeof(request));
 		spin_lock_irqsave(&sta->auth_lock, flags);
 		if (!sta->external || epoch != sta->auth_epoch ||
@@ -500,6 +539,7 @@ static int mtk_cfg80211_external_auth(struct wiphy *w, struct net_device *dev,
 	}
 	ether_addr_copy(auth.bssid, sta->auth_peer);
 	auth.status = p->status;
+	bl8000_join_note(BL_JOIN_EXT_REPLY, p->status ? -ECONNREFUSED : 0);
 	sta->auth_completing = true;
 	sta_auth_invalidate(sta);
 	spin_unlock_irqrestore(&sta->auth_lock, flags);
@@ -552,6 +592,9 @@ static int mtk_cfg80211_mgmt_tx(struct wiphy *w, struct wireless_dev *wdev,
 	u16 fc, seq;
 	u8 *buf;
 
+	if (params && params->buf && params->len >= WLAN_MAC_MGMT_HEADER_LEN &&
+	    !ieee80211_is_auth(((const struct ieee80211_hdr *)params->buf)->frame_control))
+		return bl_role_tx(w, wdev, params, cookie);
 	if (!glue)
 		return -ENETDOWN;
 	if (!params || !params->buf || !cookie || params->offchan ||
@@ -611,6 +654,7 @@ static int mtk_cfg80211_mgmt_tx(struct wiphy *w, struct wireless_dev *wdev,
 	msg->fgIsWaitRsp = !params->dont_wait_for_ack;
 	msg->u4Duration = params->wait;
 	msg->prMgmtMsduInfo = packet;
+	bl8000_join_note(BL_JOIN_EXT_TX, 0);
 	mboxSendMsg(glue->prAdapter, MBOX_ID_0, &msg->rMsgHdr, MSG_SEND_METHOD_BUF);
 	return 0;
 }
@@ -633,6 +677,20 @@ static int sta_cipher(u32 suite, u32 *mask)
 	default:
 		return -EOPNOTSUPP;
 	}
+}
+
+/* Both factory images select the two ciphers separately at +b3f10
+ * and +b3fa0. Only the group key can use the legacy selector here.
+ * Keep the ordinary pairwise cipher allowlist unchanged.
+ */
+static bool sta_ccmp_group_request(const struct cfg80211_crypto_settings *crypto)
+{
+	return crypto->wpa_versions == NL80211_WPA_VERSION_2 &&
+	       crypto->n_ciphers_pairwise == 1 &&
+	       crypto->ciphers_pairwise[0] == WLAN_CIPHER_SUITE_CCMP &&
+	       crypto->n_akm_suites == 1 &&
+	       crypto->akm_suites[0] == WLAN_AKM_SUITE_PSK &&
+	       crypto->cipher_group == WLAN_CIPHER_SUITE_TKIP;
 }
 
 static int sta_security(struct ADAPTER *ad, struct cfg80211_connect_params *sme,
@@ -664,12 +722,20 @@ static int sta_security(struct ADAPTER *ad, struct cfg80211_connect_params *sme,
 		*enc = ENUM_ENCRYPTION_DISABLED;
 		return 0;
 	}
-	if (crypto->wpa_versions != NL80211_WPA_VERSION_2 ||
-	    crypto->n_ciphers_pairwise != 1 || crypto->n_akm_suites != 1)
+	if (crypto->n_ciphers_pairwise != 1 || crypto->n_akm_suites != 1 ||
+	    (crypto->wpa_versions != NL80211_WPA_VERSION_2 &&
+	     (crypto->wpa_versions != NL80211_WPA_VERSION_3 ||
+	      crypto->akm_suites[0] != WLAN_AKM_SUITE_SAE)))
 		return -EOPNOTSUPP;
-	if (sta_cipher(crypto->ciphers_pairwise[0], &info->u4CipherPairwise) ||
-	    sta_cipher(crypto->cipher_group, &info->u4CipherGroup))
+	if (sta_cipher(crypto->ciphers_pairwise[0], &info->u4CipherPairwise))
 		return -EOPNOTSUPP;
+	if (sta_ccmp_group_request(crypto))
+		info->u4CipherGroup = IW_AUTH_CIPHER_TKIP;
+	else if (sta_cipher(crypto->cipher_group, &info->u4CipherGroup))
+		return -EOPNOTSUPP;
+	/* Gen4m represents RSN here. The selected AKM, AUTH_MODE_WPA3_SAE,
+	 * external authentication and mandatory PMF remain distinct below.
+	 */
 	info->u4WpaVersion = IW_AUTH_WPA_VERSION_WPA2;
 	info->fgPrivacyInvoke = TRUE;
 	switch (crypto->akm_suites[0]) {
@@ -709,10 +775,19 @@ static int sta_security(struct ADAPTER *ad, struct cfg80211_connect_params *sme,
 		ENUM_ENCRYPTION4_ENABLED : ENUM_ENCRYPTION3_ENABLED;
 
 	ie = sme->ie_len ? cfg80211_find_ie(ELEM_ID_RSN, sme->ie, sme->ie_len) : NULL;
+	if (info->u4CipherGroup == IW_AUTH_CIPHER_TKIP && !ie)
+		return -EINVAL;
 	if (ie) {
 		struct RSN_INFO rsn = {};
 
 		if (!rsnParseRsnIE(ad, (struct RSN_INFO_ELEM *)ie, &rsn))
+			return -EINVAL;
+		if (info->u4CipherGroup == IW_AUTH_CIPHER_TKIP &&
+		    (rsn.u4GroupKeyCipherSuite != RSN_CIPHER_SUITE_TKIP ||
+		     rsn.u4PairwiseKeyCipherSuiteCount != 1 ||
+		     rsn.au4PairwiseKeyCipherSuite[0] != RSN_CIPHER_SUITE_CCMP ||
+		     rsn.u4AuthKeyMgtSuiteCount != 1 ||
+		     rsn.au4AuthKeyMgtSuite[0] != RSN_AKM_SUITE_PSK))
 			return -EINVAL;
 		if (rsn.u2RsnCap & ELEM_WPA_CAP_MFPC)
 			info->ucRSNMfpCap = rsn.u2RsnCap & ELEM_WPA_CAP_MFPR ?
@@ -780,9 +855,11 @@ static int mtk_cfg80211_connect(struct wiphy *w, struct net_device *dev,
 	if (!wpa || !conn || !mib)
 		return -ENODEV;
 	ret = sta_security(ad, sme, &info, &mode, &enc, &akm);
+	bl8000_join_note(BL_JOIN_POLICY, ret);
 	if (ret)
 		return ret;
 	ret = sta_set(glue, wlanoidSetInfrastructureMode, &op, sizeof(op), true);
+	bl8000_join_note(BL_JOIN_INFRA, ret);
 	if (ret)
 		return ret;
 
@@ -822,6 +899,7 @@ static int mtk_cfg80211_connect(struct wiphy *w, struct net_device *dev,
 		}
 	}
 	ret = sta_set(glue, wlanoidSetAuthMode, &mode, sizeof(mode), false);
+	bl8000_join_note(BL_JOIN_AUTH_MODE, ret);
 	if (ret)
 		return ret;
 	for (i = 0; i < MAX_NUM_SUPPORTED_AKM_SUITES; i++) {
@@ -832,6 +910,7 @@ static int mtk_cfg80211_connect(struct wiphy *w, struct net_device *dev,
 			akm && entry->dot11RSNAConfigAuthenticationSuite == akm;
 	}
 	ret = sta_set(glue, wlanoidSetEncryptionStatus, &enc, sizeof(enc), false);
+	bl8000_join_note(BL_JOIN_CIPHER, ret);
 	if (ret)
 		return ret;
 	target.u4CenterFreq = sme->channel ? sme->channel->center_freq : 0;
@@ -849,10 +928,44 @@ static int mtk_cfg80211_disconnect(struct wiphy *w, struct net_device *dev,
 {
 	struct GLUE_INFO *glue = sta_glue(w, dev);
 
+	if (dev->ieee80211_ptr->iftype == NL80211_IFTYPE_P2P_CLIENT)
+		return bl_direct_disconnect(w, dev, reason);
 	bl8000_sta_auth_clear(wiphy_priv(w));
 	if (!glue)
 		return -ENETDOWN;
 	return sta_set(glue, wlanoidSetDisassociate, NULL, 0, true);
+}
+
+/* Linux and the firmware use opposite MIC subkey order in the TKIP
+ * layout. The two OEM objects both dispatch selector 2 to +b2888
+ * and exchange those fields at +b2944..+b2954. Keep the caller's
+ * buffer immutable. This is layout conversion, never key generation.
+ */
+static void sta_copy_group_tkip(u8 *dst, const u8 *src)
+{
+	BUILD_BUG_ON(WLAN_KEY_LEN_TKIP != 32 || MIC_KEY_LEN != 8);
+	memcpy(dst, src, 16);
+	memcpy(dst + 16, src + 24, MIC_KEY_LEN);
+	memcpy(dst + 24, src + 16, MIC_KEY_LEN);
+}
+
+static bool sta_group_tkip_allowed(struct GLUE_INFO *glue, u8 index,
+				   bool pairwise, const u8 *peer)
+{
+	struct ADAPTER *ad = glue->prAdapter;
+	struct GL_WPA_INFO *info = aisGetWpaInfo(ad, 0);
+	struct BSS_INFO *bss = aisGetAisBssInfo(ad, 0);
+
+	return !pairwise && index < 4 && (!peer || is_broadcast_ether_addr(peer)) &&
+	       info && bss && IS_BSS_AIS(bss) &&
+	       kalGetMediaStateIndicated(glue, 0) == MEDIA_STATE_CONNECTED &&
+	       info->u4WpaVersion == IW_AUTH_WPA_VERSION_WPA2 &&
+	       info->u4CipherGroup == IW_AUTH_CIPHER_TKIP &&
+	       info->u4CipherPairwise == IW_AUTH_CIPHER_CCMP &&
+	       aisGetAuthMode(ad, 0) == AUTH_MODE_WPA2_PSK &&
+	       bss->u4RsnSelectedGroupCipher == RSN_CIPHER_SUITE_TKIP &&
+	       bss->u4RsnSelectedPairwiseCipher == RSN_CIPHER_SUITE_CCMP &&
+	       bss->u4RsnSelectedAKMSuite == RSN_AKM_SUITE_PSK;
 }
 
 /* Translate cfg80211 objects into the normal Gen4m STA commands.
@@ -862,14 +975,16 @@ static int mtk_cfg80211_add_key(struct wiphy *w, struct net_device *dev,
 				u8 index, bool pairwise, const u8 *peer,
 				struct key_params *params)
 {
-	struct GLUE_INFO *glue = sta_glue(w, dev);
+	u8 idx = wlanGetBssIdx(dev);
+	struct GLUE_INFO *glue = idx ? bl_role_glue(w, dev) : sta_glue(w, dev);
 	struct PARAM_KEY key = {};
 	int ret;
 
 	if (!glue)
 		return -ENETDOWN;
 	if (!params || !params->key ||
-	    params->key_len != (params->cipher == WLAN_CIPHER_SUITE_GCMP_256 ? 32 : 16) ||
+	    params->key_len != ((params->cipher == WLAN_CIPHER_SUITE_GCMP_256 ||
+				 params->cipher == WLAN_CIPHER_SUITE_TKIP) ? 32 : 16) ||
 	    params->seq_len < 0 || params->seq_len > (int)sizeof(key.rKeyRSC) ||
 	    (params->seq_len && !params->seq))
 		return -EINVAL;
@@ -879,6 +994,12 @@ static int mtk_cfg80211_add_key(struct wiphy *w, struct net_device *dev,
 	    (pairwise || index < 4 || index > 5) : index > 3)
 		return -EINVAL;
 	switch (params->cipher) {
+	case WLAN_CIPHER_SUITE_TKIP:
+		if (!sta_group_tkip_allowed(glue, index, pairwise, peer) ||
+		    (params->seq_len && params->seq_len != 6))
+			return -EOPNOTSUPP;
+		key.ucCipher = CIPHER_SUITE_TKIP;
+		break;
 	case WLAN_CIPHER_SUITE_CCMP:
 		key.ucCipher = CIPHER_SUITE_CCMP;
 		break;
@@ -894,7 +1015,12 @@ static int mtk_cfg80211_add_key(struct wiphy *w, struct net_device *dev,
 	default:
 		return -EOPNOTSUPP;
 	}
+	if (idx && params->cipher != WLAN_CIPHER_SUITE_CCMP)
+		return -EOPNOTSUPP;
+	key.ucBssIdx = idx;
 	key.u4KeyIndex = index;
+	if (idx && bl_is_go(dev->ieee80211_ptr->iftype))
+		key.u4KeyIndex |= BIT(28);
 	if (pairwise) {
 		key.u4KeyIndex |= BIT(31) | BIT(30);
 		ether_addr_copy(key.arBSSID, peer);
@@ -905,8 +1031,19 @@ static int mtk_cfg80211_add_key(struct wiphy *w, struct net_device *dev,
 		memcpy(&key.rKeyRSC, params->seq, params->seq_len);
 	key.u4KeyLength = params->key_len;
 	key.u4Length = offsetof(struct PARAM_KEY, aucKeyMaterial) + key.u4KeyLength;
-	memcpy(key.aucKeyMaterial, params->key, params->key_len);
+	if (key.ucCipher == CIPHER_SUITE_TKIP)
+		sta_copy_group_tkip(key.aucKeyMaterial, params->key);
+	else
+		memcpy(key.aucKeyMaterial, params->key, params->key_len);
 	ret = sta_set(glue, wlanoidSetAddKey, &key, key.u4Length, true);
+	if (idx)
+		bl8000_role_note(pairwise ? BL_ROLE_PTK : BL_ROLE_GTK, ret);
+	if (idx && !ret)
+		bl_role_key(dev, peer, pairwise, index, true);
+	else if (!ret && !pairwise && key.ucCipher == CIPHER_SUITE_TKIP)
+		bl8000_join_note(BL_JOIN_GTK_TKIP, 0);
+	else if (!ret && !pairwise && key.ucCipher == CIPHER_SUITE_CCMP)
+		bl8000_join_note(BL_JOIN_GTK_CCMP, 0);
 	memzero_explicit(&key, sizeof(key));
 	return ret;
 }
@@ -914,7 +1051,8 @@ static int mtk_cfg80211_add_key(struct wiphy *w, struct net_device *dev,
 static int mtk_cfg80211_del_key(struct wiphy *w, struct net_device *dev,
 				u8 index, bool pairwise, const u8 *peer)
 {
-	struct GLUE_INFO *glue = sta_glue(w, dev);
+	u8 idx = wlanGetBssIdx(dev);
+	struct GLUE_INFO *glue = idx ? bl_role_glue(w, dev) : sta_glue(w, dev);
 	struct PARAM_REMOVE_KEY remove = {};
 	struct BSS_INFO *bss;
 
@@ -923,9 +1061,12 @@ static int mtk_cfg80211_del_key(struct wiphy *w, struct net_device *dev,
 	if (index > 5 || (pairwise &&
 	    (index > 3 || !peer || !is_valid_ether_addr(peer))))
 		return -EINVAL;
-	bss = GET_BSS_INFO_BY_INDEX(glue->prAdapter, 0);
+	bss = GET_BSS_INFO_BY_INDEX(glue->prAdapter, idx);
 	if (!bss)
 		return -ENODEV;
+	remove.ucBssIdx = idx;
+	if (idx)
+		bl_role_key(dev, peer, pairwise, index, false);
 	if (READ_ONCE(bss->encryptedDeauthIsInProcess) &&
 	    !wait_for_completion_timeout(&bss->rDeauthComp, HZ))
 		return -ETIMEDOUT;
@@ -941,8 +1082,10 @@ static int mtk_cfg80211_del_key(struct wiphy *w, struct net_device *dev,
 static int mtk_cfg80211_set_default_key(struct wiphy *w, struct net_device *dev,
 					u8 index, bool unicast, bool multicast)
 {
-	struct GLUE_INFO *glue = sta_glue(w, dev);
+	u8 idx = wlanGetBssIdx(dev);
+	struct GLUE_INFO *glue = idx ? bl_role_glue(w, dev) : sta_glue(w, dev);
 	struct PARAM_DEFAULT_KEY key = {
+		.ucBssIdx = idx,
 		.ucKeyID = index,
 		.ucUnicast = unicast,
 		.ucMulticast = multicast,
@@ -1073,19 +1216,64 @@ static int sta_station(struct wiphy *w, struct net_device *dev, const u8 *peer,
 static int mtk_cfg80211_get_station(struct wiphy *w, struct net_device *dev,
 				    const u8 *peer, struct station_info *info)
 {
+	if (wlanGetBssIdx(dev))
+		return bl_peer_info(w, dev, peer, 0, NULL, info);
 	return sta_station(w, dev, peer, NULL, info);
 }
 
 static int mtk_cfg80211_dump_station(struct wiphy *w, struct net_device *dev,
 				     int index, u8 *peer, struct station_info *info)
 {
+	if (wlanGetBssIdx(dev))
+		return bl_peer_info(w, dev, NULL, index, peer, info);
 	if (index)
 		return -ENOENT;
 	return sta_station(w, dev, NULL, peer, info);
 }
 
+/* Count the invocation and the actual return, including early rejection.
+ * No nl80211 argument or per-network identity enters the receipt.
+ */
+static int sta_join_scan(struct wiphy *w, struct cfg80211_scan_request *req)
+{
+	int ret;
+
+	bl8000_join_note(BL_JOIN_SCAN, 0);
+	ret = mtk_cfg80211_scan(w, req);
+	bl8000_join_note(ret ? BL_JOIN_SCAN_ERR : BL_JOIN_SCAN_OK, ret);
+	return ret;
+}
+
+static int sta_join_connect(struct wiphy *w, struct net_device *dev,
+			    struct cfg80211_connect_params *sme)
+{
+	int ret;
+
+	bl8000_join_note(BL_JOIN_CONNECT, 0);
+	ret = dev->ieee80211_ptr->iftype == NL80211_IFTYPE_P2P_CLIENT ?
+		bl_direct_connect(w, dev, sme) : mtk_cfg80211_connect(w, dev, sme);
+	bl8000_join_note(ret ? BL_JOIN_REJECTED : BL_JOIN_SUBMITTED, ret);
+	return ret;
+}
+
+static int sta_join_key(struct wiphy *w, struct net_device *dev, u8 index,
+			bool pairwise, const u8 *peer, struct key_params *params)
+{
+	int ret = mtk_cfg80211_add_key(w, dev, index, pairwise, peer, params);
+
+	bl8000_join_note(ret ? BL_JOIN_KEY_ERR : BL_JOIN_KEY, ret);
+	return ret;
+}
+
 const struct cfg80211_ops bl8000_sta_ops = {
-	.add_key = mtk_cfg80211_add_key,
+	.change_virtual_intf = bl_role_change,
+	.start_ap = bl_start_ap,
+	.change_beacon = bl_change_beacon,
+	.stop_ap = bl_stop_ap,
+	.change_bss = bl_change_bss,
+	.change_station = bl_change_station,
+	.del_station = bl_del_station,
+	.add_key = sta_join_key,
 	.del_key = mtk_cfg80211_del_key,
 	.set_default_key = mtk_cfg80211_set_default_key,
 	.set_pmksa = mtk_cfg80211_set_pmksa,
@@ -1093,11 +1281,15 @@ const struct cfg80211_ops bl8000_sta_ops = {
 	.flush_pmksa = mtk_cfg80211_flush_pmksa,
 	.get_station = mtk_cfg80211_get_station,
 	.dump_station = mtk_cfg80211_dump_station,
-	.scan = mtk_cfg80211_scan,
+	.scan = sta_join_scan,
 	.abort_scan = mtk_cfg80211_abort_scan,
-	.connect = mtk_cfg80211_connect,
+	.connect = sta_join_connect,
 	.disconnect = mtk_cfg80211_disconnect,
 	.external_auth = mtk_cfg80211_external_auth,
+	.remain_on_channel = bl_direct_roc,
+	.cancel_remain_on_channel = bl_direct_cancel,
+	.mgmt_tx_cancel_wait = bl_direct_cancel_tx,
+	.mgmt_frame_register = bl_role_register,
 	.mgmt_tx = mtk_cfg80211_mgmt_tx,
 	.set_power_mgmt = mtk_cfg80211_set_power_mgmt,
 };

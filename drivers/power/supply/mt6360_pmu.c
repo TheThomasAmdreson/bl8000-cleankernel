@@ -56,6 +56,13 @@ struct mt6360_pmu {
 	bool meter_attr;
 	bool meter_blocked;
 	bool meter_suspended;
+	/* Exclude a racing mapping of hwirq 44 while borrowing the ADC. */
+	bool meter_reserved;
+	bool meter_irq_mapped;
+	bool meter_used;
+	u8 meter_tail_ctrl[3];
+	u8 meter_tail_report;
+	int meter_tail_epoch;
 	struct irq_domain *domain;
 	int gpio;
 	int irq;
@@ -162,8 +169,17 @@ int mt6360_pmu_reg_update_bits(struct mt6360_pmu *pmu, u8 reg, u8 mask,
 #define MT6360_ADC_EVENT		(MT6360_PMU_IRQ_STATUS + 5)
 #define MT6360_ADC_BIT			BIT(4)
 #define MT6360_ADC_EN			BIT(7)
+#define MT6360_ADC_ZCV			BIT(6)
+#define MT6360_ADC_CHANNELS_HI		GENMASK(2, 0)
+#define MT6360_ADC_TAG			GENMASK(3, 0)
+#define MT6360_ADC_IDLE_DEFAULT		10
+#define MT6360_ADC_GUARD_MS		76
+#define MT6360_ADC_GUARD_NS		(75ULL * NSEC_PER_MSEC)
+#define MT6360_ADC_KNOWN_OFF_MS		26
+#define MT6360_ADC_KNOWN_OFF_NS		(25ULL * NSEC_PER_MSEC)
 #define MT6360_ADC_DIE			8
 #define MT6360_ADC_VBUS			1
+#define MT6360_ADC_LK_VBUS		((MT6360_ADC_VBUS << 4) | MT6360_ADC_VBUS)
 #define MT6360_ADC_IBUS			5
 #define MT6360_ADC_AICR			0x13
 #define MT6360_ADC_CHRDET		0xe7
@@ -171,15 +187,53 @@ int mt6360_pmu_reg_update_bits(struct mt6360_pmu *pmu, u8 reg, u8 mask,
 #define MT6360_ADC_TIMEOUT_MS		240
 #define MT6360_ADC_TOTAL_MS		1200
 
+struct mt6360_meter_state {
+	u8 ctrl[3];
+	u8 report;
+	bool done;
+};
+
+/* Local to a single channel. Preserve evidence of the first failure,
+ * never a partial measurement. Times are offsets, not wall clock time.
+ */
+struct mt6360_meter_trace {
+	const char *timeout;
+	const char *at;
+	const char *retry;
+	u64 entered_ns;
+	u64 ack_ns;
+	u32 polls, ready, tagged, matched;
+	u32 guard_ms, first_ms, ack_ms;
+	bool candidate;
+};
+
 struct mt6360_meter_reading {
 	const char *stage;
+	const char *detail;
+	const char *pause_stage;
+	struct device_node *adc;
+	int cleanup;
+	u64 armed_ns;
 	u64 start_ns;
+	u64 failure_ns;
+	struct mt6360_meter_trace trace;
+	u32 die_ms, vbus_ms, prev_pauses;
 	int epoch;
 	int online;
 	int aicr;
 	u8 channel;
-	u8 ctrl[3];
+	struct mt6360_meter_state idle;
+	u8 active[2];
 	u8 select;
+	bool manual;
+	bool held_idle;
+	bool selected;
+	bool confirmed;
+	bool stopping;
+	bool tail_expected;
+	bool inherited;
+	bool fenced;
+	bool lagged;
 	u16 raw_die, raw_vbus, raw_ibus;
 };
 
@@ -239,43 +293,103 @@ out:
 	return ok;
 }
 
+/* Preserve the first reason even if an I/O error also affects cleanup. */
+static int mt6360_meter_error(struct mt6360_meter_reading *s,
+			       const char *why, int err)
+{
+	if (!s->detail) {
+		s->detail = why;
+		s->failure_ns = ktime_get_boot_ns();
+		if (!s->trace.at)
+			s->trace.at = s->stage;
+	}
+	return err;
+}
+
+static u32 mt6360_meter_ms(u64 end, u64 start)
+{
+	return start && end >= start ? div_u64(end - start, NSEC_PER_MSEC) : 0;
+}
+
+static int mt6360_meter_timeout(struct mt6360_meter_reading *s,
+				 const char *detail, const char *kind, const char *at)
+{
+	if (!s->detail) {
+		s->trace.timeout = kind;
+		s->trace.at = at;
+	}
+	return mt6360_meter_error(s, detail, -ETIMEDOUT);
+}
+
 /*
- * The parent IRQ thread ANDs pending[] with ~masks[] before its W1C.
- * Never unmask or retrigger the PMU here. Only a conversion we started
- * can authorize acknowledging a masked ADC_DONE latch (D5 bit 4).
- * Do not keep mask_lock over a conversion delay.
+ * The IRQ parent owns the masks. Its thread filters out masked pending
+ * bits before its W1C, including ADC_DONE. We never enable that IRQ,
+ * change either mask or write the global interrupt indicator here.
+ * The caller holds mask_lock. Order: meter_lock -> mask_lock -> io_lock.
  */
-static int mt6360_meter_event(struct mt6360_pmu *pmu, bool clear)
+static int mt6360_meter_state(struct mt6360_pmu *pmu,
+			       struct mt6360_meter_reading *s,
+			       struct mt6360_meter_state *v)
 {
 	int ret;
 
-	mutex_lock(&pmu->mask_lock);
-	ret = -EBUSY;
-	if (!(pmu->masks[5] & MT6360_ADC_BIT) ||
+	if (!of_device_is_available(s->adc) ||
+	    of_node_check_flag(s->adc, OF_POPULATED))
+		return mt6360_meter_error(s, "adc_owner", -EBUSY);
+	if (pmu->meter_irq_mapped ||
 	    irq_find_mapping(pmu->domain, MT6360_ADC_DONE))
-		goto out;
+		return mt6360_meter_error(s, "irq_claimed", -EBUSY);
+	if (!(pmu->masks[5] & MT6360_ADC_BIT))
+		return mt6360_meter_error(s, "mask_sw", -EBUSY);
 	ret = mt6360_pmu_reg_read(pmu, MT6360_ADC_MASK);
 	if (ret < 0)
-		goto out;
-	if (!(ret & MT6360_ADC_BIT)) {
-		ret = -EBUSY;
-		goto out;
-	}
+		return mt6360_meter_error(s, "io", ret);
+	if (!(ret & MT6360_ADC_BIT))
+		return mt6360_meter_error(s, "mask_hw", -EBUSY);
+
+	ret = mt6360_block_read(pmu, MT6360_ADC_CTRL, sizeof(v->ctrl),
+				v->ctrl);
+	if (ret)
+		return mt6360_meter_error(s, "io", ret);
 	ret = mt6360_pmu_reg_read(pmu, MT6360_ADC_EVENT);
 	if (ret < 0)
-		goto out;
-	ret = !!(ret & MT6360_ADC_BIT);
-	if (!ret || !clear)
-		goto out;
+		return mt6360_meter_error(s, "io", ret);
+	v->done = !!(ret & MT6360_ADC_BIT);
+	ret = mt6360_pmu_reg_read(pmu, MT6360_ADC_REPORT);
+	if (ret < 0)
+		return mt6360_meter_error(s, "io", ret);
+	v->report = ret;
+	return 0;
+}
+
+/* The current conversion must have been observed on the wire. A masked
+ * pending bit alone, even in the LK handoff state, never authorizes W1C.
+ * Called with mask_lock held and an already checked active or restored
+ * configuration. A positive result is NOT an ACK. It allows only the
+ * controlled stop of this channel, never consumption of the report.
+ */
+static int mt6360_meter_ack(struct mt6360_pmu *pmu,
+			     struct mt6360_meter_reading *s,
+			     const struct mt6360_meter_state *v,
+			     bool may_pause)
+{
+	int ret;
+
+	if (!s->confirmed || !v->done ||
+	    (v->report & MT6360_ADC_TAG) != s->channel)
+		return mt6360_meter_error(s, "pending", -EBUSY);
 	ret = mt6360_pmu_reg_write(pmu, MT6360_ADC_EVENT, MT6360_ADC_BIT);
 	if (ret)
-		goto out;
+		return mt6360_meter_error(s, "io", ret);
 	ret = mt6360_pmu_reg_read(pmu, MT6360_ADC_EVENT);
-	if (ret >= 0)
-		ret = ret & MT6360_ADC_BIT ? -EAGAIN : 0;
-out:
-	mutex_unlock(&pmu->mask_lock);
-	return ret;
+	if (ret < 0)
+		return mt6360_meter_error(s, "io", ret);
+	if (ret & MT6360_ADC_BIT) {
+		if (may_pause)
+			return 1;
+		return mt6360_meter_error(s, "sticky", -EAGAIN);
+	}
+	return 0;
 }
 
 /* Detect a cable change even if the final level equals the first one. */
@@ -286,7 +400,7 @@ static int mt6360_meter_source(struct mt6360_pmu *pmu,
 
 	if (ktime_get_boot_ns() - s->start_ns >=
 	    MT6360_ADC_TOTAL_MS * NSEC_PER_MSEC)
-		return -ETIMEDOUT;
+		return mt6360_meter_timeout(s, "source", "total", "source");
 	online = mt6360_pmu_reg_read(pmu, MT6360_ADC_CHRDET);
 	if (online < 0)
 		return online;
@@ -302,164 +416,625 @@ static int mt6360_meter_source(struct mt6360_pmu *pmu,
 	return 0;
 }
 
-/* No ADC channels or extra scan features may be active at entry.
- * Preserve ADC_EN and the previous preferred-channel selector.
+/* No channel may be selected in either scan bitmap. Preserve the
+ * 0x58 idle timer even on rollback. The only nonzero
+ * value considered here is adc_idle_t from the Image defaults at
+ * +0x1965270. The actual probe programs 80 00 00 (+0x5b054..+0x5b0a8).
+ * Timing bits in 0x56 and ZCV are outside the meter's ownership.
  */
+static int mt6360_meter_quiet(struct mt6360_meter_reading *s,
+			       const struct mt6360_meter_state *v)
+{
+	if ((v->ctrl[0] & MT6360_ADC_CHANNELS_HI) || v->ctrl[1])
+		return mt6360_meter_error(s, "channels", -EBUSY);
+	if (v->ctrl[0] & MT6360_ADC_ZCV)
+		return mt6360_meter_error(s, "zcv", -EBUSY);
+	if (v->ctrl[0] & ~MT6360_ADC_EN)
+		return mt6360_meter_error(s, "auxiliary", -EBUSY);
+	if (v->ctrl[2] && v->ctrl[2] != MT6360_ADC_IDLE_DEFAULT)
+		return mt6360_meter_error(s, "timer", -EBUSY);
+	return 0;
+}
+
+/* A post-stop completion can arrive after the last status read. Only
+ * recognize our own preceding channel on the same cable or the exact
+ * one-time VBUS handoff left by LK +0x58cfc, +0x58b2a..+0x58b5e.
+ * In particular, 0xf in the preference field is not proof of ownership.
+ */
+static bool mt6360_meter_tail(struct mt6360_pmu *pmu,
+			      const struct mt6360_meter_reading *s,
+			      const struct mt6360_meter_state *v)
+{
+	if ((v->report & MT6360_ADC_TAG) == s->channel)
+		return false;
+	if (!pmu->meter_used && s->channel == MT6360_ADC_DIE &&
+	    v->ctrl[0] == MT6360_ADC_EN && !v->ctrl[1] && !v->ctrl[2] &&
+	    v->report == MT6360_ADC_LK_VBUS)
+		return true;
+	return pmu->meter_tail_report &&
+	       v->report == pmu->meter_tail_report &&
+	       pmu->meter_tail_epoch == s->epoch &&
+	       !memcmp(v->ctrl, pmu->meter_tail_ctrl, sizeof(v->ctrl));
+}
+
+/* Recheck a recognized idle timer or completion after a whole long
+ * guard. Keep the reservation if the selector has already been changed,
+ * but never sleep with an I/O or mask lock held.
+ */
+static int mt6360_meter_settle(struct mt6360_pmu *pmu,
+				struct mt6360_meter_reading *s,
+				const struct mt6360_meter_state *before)
+{
+	struct mt6360_meter_state after;
+	u64 start = ktime_get_boot_ns();
+	int ret;
+
+	mutex_unlock(&pmu->mask_lock);
+	msleep(MT6360_ADC_GUARD_MS);
+	ret = mt6360_meter_source(pmu, s);
+	mutex_lock(&pmu->mask_lock);
+	if (ret)
+		return mt6360_meter_error(s, "source", ret);
+	if (ktime_get_boot_ns() - start <= MT6360_ADC_GUARD_NS)
+		return mt6360_meter_timeout(s, "age", "age", "settle");
+	ret = mt6360_meter_state(pmu, s, &after);
+	if (ret)
+		return ret;
+	if (after.ctrl[2] != before->ctrl[2])
+		return mt6360_meter_error(s, "timer", -EBUSY);
+	if (memcmp(after.ctrl, before->ctrl, sizeof(after.ctrl)) ||
+	    after.report != before->report || after.done != before->done)
+		return mt6360_meter_error(s, "unstable", -EBUSY);
+	return 0;
+}
+
 static int mt6360_meter_idle(struct mt6360_pmu *pmu,
 			      struct mt6360_meter_reading *s)
 {
-	int val, ret;
+	struct mt6360_meter_state *idle = &s->idle;
+	struct mt6360_meter_state check;
+	int ret;
 
-	ret = mt6360_block_read(pmu, MT6360_ADC_CTRL, sizeof(s->ctrl),
-				s->ctrl);
+	ret = mt6360_meter_state(pmu, s, idle);
 	if (ret)
 		return ret;
-	if ((s->ctrl[0] & ~MT6360_ADC_EN) || s->ctrl[1] || s->ctrl[2])
-		return -EBUSY;
-	val = mt6360_pmu_reg_read(pmu, MT6360_ADC_REPORT);
-	if (val < 0)
-		return val;
-	s->select = val & MT6360_ADC_PREF;
-	ret = mt6360_meter_event(pmu, false);
-	return ret > 0 ? -EBUSY : ret;
+	ret = mt6360_meter_quiet(s, idle);
+	if (ret)
+		return ret;
+	if (!idle->done && !idle->ctrl[2]) {
+		/* Catch a completion racing the second idle snapshot. */
+		ret = mt6360_meter_state(pmu, s, &check);
+		if (ret)
+			return ret;
+		if (check.ctrl[2] != idle->ctrl[2])
+			return mt6360_meter_error(s, "timer", -EBUSY);
+		if (memcmp(check.ctrl, idle->ctrl, sizeof(check.ctrl)) ||
+		    check.report != idle->report)
+			return mt6360_meter_error(s, "unstable", -EBUSY);
+		idle->done = check.done;
+	}
+	if (idle->done && !mt6360_meter_tail(pmu, s, idle))
+		return mt6360_meter_error(s, "pending", -EBUSY);
+	if (idle->ctrl[2] || idle->done) {
+		ret = mt6360_meter_settle(pmu, s, idle);
+		if (ret)
+			return ret;
+		if (idle->done && !mt6360_meter_tail(pmu, s, idle))
+			return mt6360_meter_error(s, "unstable", -EBUSY);
+	}
+	if (ktime_get_boot_ns() - s->start_ns >=
+	    MT6360_ADC_TOTAL_MS * NSEC_PER_MSEC)
+		return mt6360_meter_timeout(s, "deadline", "total", "idle");
+
+	s->tail_expected = !idle->done && !idle->ctrl[2] &&
+			   mt6360_meter_tail(pmu, s, idle);
+	pmu->meter_reserved = true;
+	pmu->meter_used = true;
+	pmu->meter_tail_report = 0;
+	s->select = idle->report & MT6360_ADC_PREF;
+	s->held_idle = false;
+	s->selected = false;
+	s->confirmed = false;
+	s->stopping = false;
+	s->fenced = false;
+	s->lagged = false;
+	s->inherited = idle->done;
+	s->active[0] = MT6360_ADC_EN;
+	s->active[1] = 0;
+	s->active[s->channel < 8] |= BIT(s->channel % 8);
+	return 0;
 }
 
-/* Restore and read back even after a lost write acknowledgment. Only the
- * high nibble of ADC_REPORT is software-controlled. An unverified restore
- * latches a fault and prevents subsequent requests.
- */
-static int mt6360_meter_restore(struct mt6360_pmu *pmu,
-				 struct mt6360_meter_reading *s, bool armed)
+static int mt6360_meter_active(struct mt6360_meter_reading *s,
+				const struct mt6360_meter_state *v)
 {
-	u8 ctrl[3];
-	int ret, sel;
+	if (v->ctrl[2] != s->idle.ctrl[2])
+		return mt6360_meter_error(s, "timer", -EBUSY);
+	if (memcmp(v->ctrl, s->active, sizeof(s->active)))
+		return mt6360_meter_error(s, "channels", -EBUSY);
+	if ((v->report >> 4) != s->channel)
+		return mt6360_meter_error(s, "selector", -EBUSY);
+	return 0;
+}
 
-	if (armed) {
-		u8 mine[2] = { MT6360_ADC_EN, 0 };
+/* A plain update_bits() would silently replace an unexpected preference
+ * observed by its read. Validate that read under io_lock. Keep the live
+ * report tag intact and record an attempted write even if its ACK is lost.
+ */
+static int mt6360_meter_select(struct mt6360_pmu *pmu,
+				struct mt6360_meter_reading *s, bool restore)
+{
+	u8 requested = s->channel << 4;
+	u8 expected = restore ? requested : s->select;
+	u8 target = restore ? s->select : requested;
+	u8 val;
+	int ret;
 
-		/* Never clobber an unexpected channel during rollback. */
-		mine[s->channel < 8] |= BIT(s->channel % 8);
-		ret = mt6360_block_read(pmu, MT6360_ADC_CTRL, sizeof(ctrl),
-					ctrl);
-		if (ret)
-			return ret;
-		if ((ctrl[0] & ~mine[0]) || (ctrl[1] & ~mine[1]) || ctrl[2])
-			return -EBUSY;
-		ret = mt6360_block_write(pmu, MT6360_ADC_CTRL, 2, s->ctrl);
-		if (ret)
-			return ret;
-		ret = mt6360_block_read(pmu, MT6360_ADC_CTRL,
-					sizeof(ctrl), ctrl);
-		if (ret || memcmp(ctrl, s->ctrl, sizeof(ctrl)))
-			return ret ?: -EIO;
+	if (expected == target)
+		return 0;
+	mutex_lock(&pmu->io_lock);
+	ret = mt6360_read_locked(pmu, MT6360_ADC_REPORT, 1, &val);
+	if (!ret && ((val & MT6360_ADC_PREF) != expected ||
+		     (!restore && val != s->idle.report)))
+		ret = mt6360_meter_error(s, "selector", -EBUSY);
+	if (!ret) {
+		val = (val & MT6360_ADC_TAG) | target;
+		if (!restore)
+			s->selected = true;
+		ret = i2c_smbus_write_i2c_block_data(pmu->client,
+						      MT6360_ADC_REPORT, 1, &val);
 	}
-	sel = mt6360_pmu_reg_read(pmu, MT6360_ADC_REPORT);
-	if (sel < 0)
-		return sel;
-	if ((sel & MT6360_ADC_PREF) != ((unsigned int)s->channel << 4) &&
-	    (sel & MT6360_ADC_PREF) != s->select)
-		return -EBUSY;
-	ret = mt6360_pmu_reg_update_bits(pmu, MT6360_ADC_REPORT,
-					  MT6360_ADC_PREF, s->select);
+	mutex_unlock(&pmu->io_lock);
+	return ret ? mt6360_meter_error(s, "io", ret) : 0;
+}
+
+static const char *mt6360_meter_limit(const struct mt6360_meter_reading *s, u64 reserve_ms)
+{
+	u64 now = ktime_get_boot_ns();
+
+	if (now - s->start_ns >= MT6360_ADC_TOTAL_MS * NSEC_PER_MSEC)
+		return "total";
+	if (now - s->armed_ns >= MT6360_ADC_TIMEOUT_MS * NSEC_PER_MSEC)
+		return "channel";
+	if (now - s->start_ns >= (MT6360_ADC_TOTAL_MS - reserve_ms) * NSEC_PER_MSEC)
+		return "total_reserve";
+	if (now - s->armed_ns >= (MT6360_ADC_TIMEOUT_MS - reserve_ms) * NSEC_PER_MSEC)
+		return "channel_reserve";
+	return NULL;
+}
+
+static int mt6360_meter_deadline(struct mt6360_meter_reading *s,
+				  u64 reserve_ms, const char *at)
+{
+	const char *limit = mt6360_meter_limit(s, reserve_ms);
+
+	return limit ? mt6360_meter_timeout(s, "deadline", limit, at) : 0;
+}
+
+/* A single W1C can leave the signal high, or clear it without a second
+ * completion. Both paths require a proven matching event before W1C.
+ * Pause only our own channel with ADC_EN still set. The original deadline
+ * covers both windows and the intervening quiet time. Called with
+ * mask_lock held. Keep the same exclusive ADC reservation.
+ */
+static int mt6360_meter_pause(struct mt6360_pmu *pmu,
+			       struct mt6360_meter_reading *s, u8 report,
+			       bool pending)
+{
+	const u64 reserve = MT6360_ADC_GUARD_MS + MT6360_ADC_KNOWN_OFF_MS + 5;
+	struct mt6360_meter_state v;
+	u64 resumed;
+	int ret;
+
+	/* Reserve both delays and the next 4-5 ms poll. Never refresh
+	 * armed_ns or start_ns. If an empty latch leaves insufficient
+	 * time to pause, retain the normal wait for the next event.
+	 */
+	if (!pending) {
+		if (mt6360_meter_limit(s, reserve))
+			return 0;
+		ret = mt6360_meter_source(pmu, s);
+		if (ret)
+			return mt6360_meter_error(s, "source", ret);
+	} else {
+		s->trace.retry = "reassert";
+		s->pause_stage = "verify";
+		ret = mt6360_meter_deadline(s, reserve, "pause");
+		if (ret)
+			return ret;
+	}
+	ret = mt6360_meter_state(pmu, s, &v);
 	if (ret)
 		return ret;
-	sel = mt6360_pmu_reg_read(pmu, MT6360_ADC_REPORT);
-	if (sel < 0)
-		return sel;
-	if ((sel & MT6360_ADC_PREF) != s->select)
-		return -EIO;
-	if (!armed)
-		return 0;
+	ret = mt6360_meter_active(s, &v);
+	if (ret)
+		return ret;
+	if (v.report != report || (pending && !v.done))
+		return mt6360_meter_error(s, "unstable", -EAGAIN);
+	if (!pending) {
+		/* An event may have arrived during the recheck. Leave it
+		 * untouched for the normal, fully validated sample path.
+		 */
+		if (v.done || mt6360_meter_limit(s, reserve))
+			return 0;
+		s->trace.retry = "quiet";
+	}
 
-	return mt6360_meter_event(pmu, true);
+	/* Reuse the verified 80 00 stop sequence, +5bc78..+5bc90.
+	 * Keep the original preference saved for final cleanup.
+	 */
+	s->pause_stage = "stop";
+	s->inherited = false;
+	s->stopping = true;
+	ret = mt6360_block_write(pmu, MT6360_ADC_CTRL, 2, s->idle.ctrl);
+	if (ret)
+		return mt6360_meter_error(s, "io", ret);
+	s->held_idle = true;
+	ret = mt6360_meter_state(pmu, s, &v);
+	if (ret)
+		return ret;
+	if (memcmp(v.ctrl, s->idle.ctrl, sizeof(v.ctrl)) || v.report != report)
+		return mt6360_meter_error(s, "unstable", -EBUSY);
+	s->pause_stage = "settle";
+	ret = mt6360_meter_settle(pmu, s, &v);
+	if (ret)
+		return ret;
+	ret = mt6360_meter_deadline(s, MT6360_ADC_KNOWN_OFF_MS + 5, "pause");
+	if (ret)
+		return ret;
+	s->pause_stage = "clear";
+	if (v.done) {
+		ret = mt6360_meter_ack(pmu, s, &v, false);
+		if (ret)
+			return ret;
+	}
+	ret = mt6360_meter_state(pmu, s, &v);
+	if (ret)
+		return ret;
+	if (memcmp(v.ctrl, s->idle.ctrl, sizeof(v.ctrl)) || v.report != report)
+		return mt6360_meter_error(s, "unstable", -EBUSY);
+	if (v.done)
+		return mt6360_meter_error(s, "sticky", -EAGAIN);
+	ret = mt6360_meter_deadline(s, MT6360_ADC_KNOWN_OFF_MS + 5, "pause");
+	if (ret)
+		return ret;
+
+	/* Begin a new arm only from a confirmed empty latch. A lost I2C
+	 * acknowledgement here must use the same rollback as the first arm.
+	 */
+	s->pause_stage = "rearm";
+	s->confirmed = false;
+	s->stopping = false;
+	s->held_idle = false;
+	ret = mt6360_block_write(pmu, MT6360_ADC_CTRL, sizeof(s->active),
+				 s->active);
+	if (ret)
+		return mt6360_meter_error(s, "io", ret);
+	resumed = ktime_get_boot_ns();
+	ret = mt6360_meter_state(pmu, s, &v);
+	if (ret)
+		return ret;
+	ret = mt6360_meter_active(s, &v);
+	if (ret)
+		return ret;
+	s->confirmed = true;
+	if (v.done || v.report != report)
+		return mt6360_meter_error(s, "unstable", -EAGAIN);
+
+	/* Image +5ba38..+5ba80 permits 25 ms only after >50 ms off.
+	 * The preceding identical quiet snapshots were >75 ms apart.
+	 * The caller still requires a fresh matching ADC_DONE afterwards.
+	 */
+	s->pause_stage = "guard";
+	mutex_unlock(&pmu->mask_lock);
+	msleep(MT6360_ADC_KNOWN_OFF_MS);
+	ret = mt6360_meter_source(pmu, s);
+	mutex_lock(&pmu->mask_lock);
+	if (ret)
+		return mt6360_meter_error(s, "source", ret);
+	if (ktime_get_boot_ns() - resumed <= MT6360_ADC_KNOWN_OFF_NS)
+		return mt6360_meter_timeout(s, "age", "age", "resume");
+	s->pause_stage = "fresh";
+	return 0;
+}
+
+/* The first matching completion proves that the converter has changed
+ * hands. A stale tag is never a sample and never a reason to clear an
+ * unverified event. Establish an empty latch after the age guard, then
+ * require another ADC_DONE and one coherent three-byte report.
+ */
+static int mt6360_meter_poll(struct mt6360_pmu *pmu,
+			      struct mt6360_meter_reading *s, u16 *result,
+			      bool more_polls)
+{
+	struct mt6360_meter_trace *t = &s->trace;
+	struct mt6360_meter_state v;
+	bool may_pause, tagged;
+	u8 report[3];
+	int ret;
+
+	ret = mt6360_meter_state(pmu, s, &v);
+	if (ret)
+		return ret;
+	ret = mt6360_meter_active(s, &v);
+	if (ret)
+		return ret;
+	may_pause = more_polls && s->manual && !s->pause_stage &&
+		    s->online == 1 && s->idle.ctrl[0] == MT6360_ADC_EN;
+	tagged = (v.report & MT6360_ADC_TAG) == s->channel;
+	t->polls++;
+	t->ready += v.done;
+	t->tagged += tagged;
+	if (v.done && tagged) {
+		if (!t->matched)
+			t->first_ms = mt6360_meter_ms(ktime_get_boot_ns(), s->armed_ns);
+		t->matched++;
+	}
+	ret = mt6360_meter_deadline(s, 0, "after_poll");
+	if (ret)
+		return ret;
+	if (!v.done) {
+		if (s->inherited)
+			return mt6360_meter_error(s, "unstable", -EAGAIN);
+		if (!tagged)
+			t->ack_ns = 0;
+		/* IBUS only. After a confirmed empty ACK, allow one
+		 * controlled pause if an entire nominal conversion period
+		 * has passed with no next event. Never infer a sample from
+		 * a correct tag alone, a missed event or a previous channel.
+		 */
+		if (may_pause && s->channel == MT6360_ADC_IBUS && tagged &&
+		    s->fenced && !s->lagged && t->ready == 1 &&
+		    t->matched == 1 && t->ack_ns &&
+		    ktime_get_boot_ns() - t->ack_ns > MT6360_ADC_KNOWN_OFF_NS)
+			return mt6360_meter_pause(pmu, s, v.report, false);
+		s->fenced = true;
+		return 0;
+	}
+	if (!tagged) {
+		s->lagged = true;
+		s->fenced = false;
+		return 0;
+	}
+	if (!s->fenced) {
+		ret = mt6360_meter_ack(pmu, s, &v, may_pause);
+		if (ret > 0)
+			ret = mt6360_meter_pause(pmu, s, v.report, true);
+		else if (!ret) {
+			t->ack_ns = ktime_get_boot_ns();
+			t->ack_ms = mt6360_meter_ms(t->ack_ns, s->armed_ns);
+		}
+		if (ret)
+			return ret;
+		s->inherited = false;
+		s->fenced = true;
+		return 0;
+	}
+	ret = mt6360_block_read(pmu, MT6360_ADC_REPORT, sizeof(report), report);
+	if (ret)
+		return mt6360_meter_error(s, "io", ret);
+	if (report[0] != v.report)
+		return mt6360_meter_error(s, "report", -EPROTO);
+	if (s->channel == MT6360_ADC_IBUS) {
+		/* +0x5bda4..+0x5bdcc chooses the current scale while the
+		 * IBUS report is live. Reject a changed limit even if it
+		 * returns to the old setting during controller cleanup.
+		 */
+		ret = mt6360_pmu_reg_read(pmu, MT6360_ADC_AICR);
+		if (ret < 0)
+			return mt6360_meter_error(s, "io", ret);
+		if (ret != s->aicr)
+			return mt6360_meter_error(s, "source", -EAGAIN);
+	}
+	ret = mt6360_meter_state(pmu, s, &v);
+	if (ret)
+		return ret;
+	ret = mt6360_meter_active(s, &v);
+	if (ret)
+		return ret;
+	if (!v.done || v.report != report[0])
+		return mt6360_meter_error(s, "unstable", -EAGAIN);
+	*result = (report[1] << 8) | report[2];
+	if (*result == 0xffff)
+		return mt6360_meter_error(s, "range", -ERANGE);
+	return 1;
 }
 
 static int mt6360_meter_wait(struct mt6360_pmu *pmu,
 			      struct mt6360_meter_reading *s, u16 *result)
 {
-	u64 start = ktime_get_boot_ns();
-	u8 report[3];
-	int ret, i;
+	u64 now;
+	int ret, i, late;
 
-	/* Image +5ba38..5bb80. Always use the longer (75 ms) interval.
-	 * Discard any earlier completion. A new ADC_DONE is mandatory.
+	/* Image +0x5ba38..+0x5bb80. Use the longer interval, even if we
+	 * have no timestamp for the previous sample of this channel.
 	 */
-	msleep(76);
-	if (ktime_get_boot_ns() - start <= 75 * NSEC_PER_MSEC)
-		return -ETIMEDOUT;
-	ret = mt6360_meter_event(pmu, true);
+	ret = mt6360_meter_deadline(s, 0, "before_guard");
 	if (ret)
 		return ret;
-	for (i = 0; i < 25; i++) {
-		usleep_range(4000, 5000);
-		if (ktime_get_boot_ns() - start >=
-		    MT6360_ADC_TIMEOUT_MS * NSEC_PER_MSEC)
-			return -ETIMEDOUT;
-		ret = mt6360_meter_event(pmu, false);
-		if (ret < 0)
-			return ret;
-		if (!ret)
-			continue;
-		ret = mt6360_block_read(pmu, MT6360_ADC_REPORT,
-					sizeof(report), report);
+	msleep(MT6360_ADC_GUARD_MS);
+	now = ktime_get_boot_ns();
+	s->trace.guard_ms = mt6360_meter_ms(now, s->armed_ns);
+	if (now - s->armed_ns <= MT6360_ADC_GUARD_NS)
+		return mt6360_meter_timeout(s, "age", "age", "guard");
+	for (i = 0; i <= 25; i++) {
+		if (i)
+			usleep_range(4000, 5000);
+		ret = mt6360_meter_deadline(s, 0, i ? "before_poll" : "guard");
 		if (ret)
 			return ret;
-		if (ktime_get_boot_ns() - start >=
-		    MT6360_ADC_TIMEOUT_MS * NSEC_PER_MSEC)
-			return -ETIMEDOUT;
-		if ((report[0] >> 4) != s->channel ||
-		    (report[0] & 0xf) != s->channel)
-			return -EPROTO;
-		*result = (report[1] << 8) | report[2];
-		return *result == 0xffff ? -ERANGE : 0;
+		mutex_lock(&pmu->mask_lock);
+		ret = mt6360_meter_deadline(s, 0, "after_lock");
+		if (!ret)
+			ret = mt6360_meter_poll(pmu, s, result, i < 25);
+		mutex_unlock(&pmu->mask_lock);
+		if (ret < 0)
+			return ret;
+		s->trace.candidate = ret > 0;
+		late = mt6360_meter_deadline(s, 0, ret ? "after_report" : "after_poll");
+		if (late)
+			return late;
+		if (ret)
+			return 0;
 	}
-	return -ETIMEDOUT;
+	return mt6360_meter_timeout(s, s->lagged ? "report" : "no_done",
+				     "polls", "poll_limit");
+}
+
+/* Check ownership before every rollback, including a retry after a lost
+ * write acknowledgement. Never stop another channel or override a new
+ * selector. Only two control bytes are writable by the meter.
+ */
+static int mt6360_meter_restore(struct mt6360_pmu *pmu,
+				 struct mt6360_meter_reading *s, bool armed)
+{
+	struct mt6360_meter_state v;
+	int ret;
+
+	ret = mt6360_meter_state(pmu, s, &v);
+	if (ret)
+		return ret;
+	if (s->confirmed && !s->stopping &&
+	    !memcmp(v.ctrl, s->idle.ctrl, sizeof(v.ctrl)))
+		return mt6360_meter_error(s, "unstable", -EBUSY);
+	if (memcmp(v.ctrl, s->idle.ctrl, sizeof(v.ctrl))) {
+		/* After a successful pause we no longer own an active
+		 * channel, even if a new owner selected the very same one.
+		 */
+		if (!armed || s->held_idle)
+			return mt6360_meter_error(s, "unstable", -EBUSY);
+		ret = mt6360_meter_active(s, &v);
+		if (ret)
+			return ret;
+		s->confirmed = true;
+		s->stopping = true;
+		ret = mt6360_block_write(pmu, MT6360_ADC_CTRL, 2, s->idle.ctrl);
+		if (ret)
+			return mt6360_meter_error(s, "io", ret);
+		ret = mt6360_meter_state(pmu, s, &v);
+		if (ret)
+			return ret;
+		if (memcmp(v.ctrl, s->idle.ctrl, sizeof(v.ctrl)))
+			return mt6360_meter_error(s, "unstable", -EIO);
+	}
+	if ((v.report & MT6360_ADC_PREF) != s->select) {
+		if (!s->selected || (v.report >> 4) != s->channel)
+			return mt6360_meter_error(s, "selector", -EBUSY);
+		ret = mt6360_meter_select(pmu, s, true);
+		if (ret)
+			return ret;
+		ret = mt6360_meter_state(pmu, s, &v);
+		if (ret)
+			return ret;
+		if (memcmp(v.ctrl, s->idle.ctrl, sizeof(v.ctrl)) ||
+		    (v.report & MT6360_ADC_PREF) != s->select)
+			return mt6360_meter_error(s, "unstable", -EIO);
+	}
+	if (!armed || !v.done)
+		return 0;
+	if (s->inherited && v.report == s->idle.report)
+		return 0;
+	return mt6360_meter_ack(pmu, s, &v, false);
 }
 
 static int mt6360_meter_channel(struct mt6360_pmu *pmu,
 				 struct mt6360_meter_reading *s, u16 *result)
 {
-	u8 active[2] = { MT6360_ADC_EN, 0 };
-	u8 verify[2];
+	struct mt6360_meter_state v;
 	int ret, cleanup;
 	bool armed = false;
+	u8 verify[2];
 
+	memset(&s->trace, 0, sizeof(s->trace));
+	s->trace.entered_ns = ktime_get_boot_ns();
+	s->armed_ns = 0;
+	s->fenced = false;
+	s->pause_stage = NULL;
 	s->stage = "idle";
+	mutex_lock(&pmu->mask_lock);
 	ret = mt6360_meter_idle(pmu, s);
 	if (ret)
-		return ret;
+		goto out;
 
 	s->stage = "select";
-	ret = mt6360_pmu_reg_update_bits(pmu, MT6360_ADC_REPORT,
-					  MT6360_ADC_PREF, s->channel << 4);
+	ret = mt6360_meter_select(pmu, s, false);
+	if (ret) {
+		if (!s->selected)
+			goto out;
+		goto restore;
+	}
+	ret = mt6360_meter_state(pmu, s, &v);
 	if (ret)
 		goto restore;
-	active[s->channel < 8] |= BIT(s->channel % 8);
+	if (memcmp(v.ctrl, s->idle.ctrl, sizeof(v.ctrl)) ||
+	    (v.report >> 4) != s->channel ||
+	    ((v.report ^ s->idle.report) & MT6360_ADC_TAG) ||
+	    (v.done != s->idle.done && !s->tail_expected)) {
+		ret = mt6360_meter_error(s, "unstable", -EBUSY);
+		goto restore;
+	}
+
+	if (v.done && s->tail_expected) {
+		/* The old conversion finished between selection and arm.
+		 * No channels are active yet. Require the same quiet guard.
+		 */
+		ret = mt6360_meter_settle(pmu, s, &v);
+		if (ret)
+			goto restore;
+		s->inherited = true;
+	}
+
+	if (ktime_get_boot_ns() - s->start_ns >=
+	    MT6360_ADC_TOTAL_MS * NSEC_PER_MSEC) {
+		ret = mt6360_meter_timeout(s, "deadline", "total", "start");
+		goto restore;
+	}
 	s->stage = "start";
 	armed = true;
-	ret = mt6360_block_write(pmu, MT6360_ADC_CTRL, sizeof(active), active);
+	ret = mt6360_block_write(pmu, MT6360_ADC_CTRL, sizeof(s->active),
+				 s->active);
 	if (ret)
 		goto restore;
+	s->armed_ns = ktime_get_boot_ns();
 	ret = mt6360_block_read(pmu, MT6360_ADC_CTRL, sizeof(verify), verify);
-	if (ret || memcmp(active, verify, sizeof(verify))) {
+	if (ret || memcmp(s->active, verify, sizeof(verify))) {
 		ret = ret ?: -EIO;
 		goto restore;
 	}
+	s->confirmed = true;
 	s->stage = "conversion";
+	mutex_unlock(&pmu->mask_lock);
 	ret = mt6360_meter_wait(pmu, s, result);
+	mutex_lock(&pmu->mask_lock);
 restore:
+	if (ret && !s->detail)
+		mt6360_meter_error(s, "io", ret);
 	cleanup = mt6360_meter_restore(pmu, s, armed);
 	if (cleanup) {
-		/* Retry only cleanup of this attempt, never a measurement. */
+		if (!ret)
+			s->trace.at = "restore";
+		/* Retry cleanup only. Preserve the first error even if a
+		 * second read establishes that restoration succeeded.
+		 */
+		s->cleanup = cleanup;
 		if (mt6360_meter_restore(pmu, s, armed))
 			pmu->meter_blocked = true;
 		s->stage = "restore";
-		return cleanup;
+		ret = ret ?: cleanup;
 	}
+out:
+	mutex_unlock(&pmu->mask_lock);
 	if (ret)
 		return ret;
 	s->stage = "source";
-	return mt6360_meter_source(pmu, s);
+	ret = mt6360_meter_source(pmu, s);
+	if (ret)
+		return mt6360_meter_error(s, "source", ret);
+	/* Retain only channel provenance. Never reuse a measured value. */
+	memcpy(pmu->meter_tail_ctrl, s->idle.ctrl, sizeof(s->idle.ctrl));
+	pmu->meter_tail_report = s->select | s->channel;
+	pmu->meter_tail_epoch = s->epoch;
+	return 0;
 }
 
 /* Image +5bd48..5be08. Preserve signed division toward zero. */
@@ -496,18 +1071,49 @@ static int mt6360_meter_sample(struct mt6360_pmu *pmu,
 	 */
 	if (!s->raw_die || mt6360_meter_temp(s->raw_die) >= 120) {
 		s->stage = "die-range";
-		return -ERANGE;
+		return mt6360_meter_error(s, s->stage, -ERANGE);
 	}
+	s->die_ms = mt6360_meter_ms(ktime_get_boot_ns(), s->trace.entered_ns);
+	if (s->pause_stage)
+		s->prev_pauses |= BIT(0);
 	s->channel = MT6360_ADC_VBUS;
 	ret = mt6360_meter_channel(pmu, s, &s->raw_vbus);
 	if (ret)
 		return ret;
 	if (s->online && !s->raw_vbus) {
 		s->stage = "vbus-range";
-		return -ERANGE;
+		return mt6360_meter_error(s, s->stage, -ERANGE);
 	}
+	s->vbus_ms = mt6360_meter_ms(ktime_get_boot_ns(), s->trace.entered_ns);
+	if (s->pause_stage)
+		s->prev_pauses |= BIT(1);
 	s->channel = MT6360_ADC_IBUS;
 	return mt6360_meter_channel(pmu, s, &s->raw_ibus);
+}
+
+/* Hold the verified DT child for this request only. A populated IIO
+ * driver owns the converter even before it asks for its interrupt.
+ */
+static int mt6360_meter_borrow(struct mt6360_pmu *pmu,
+				struct mt6360_meter_reading *s)
+{
+	struct device_node *chg = pmu->chg ? pmu->chg->dev.of_node : NULL;
+	int ret;
+
+	s->stage = "identity";
+	if (!chg || !chg->parent)
+		return -ENODEV;
+	s->adc = of_get_child_by_name(chg->parent, "adc");
+	if (!s->adc)
+		return -ENODEV;
+	if (s->adc->parent != chg->parent ||
+	    !of_device_is_compatible(s->adc, "mediatek,mt6360_pmu_adc"))
+		ret = -ENODEV;
+	else
+		ret = mt6360_meter_sample(pmu, s);
+	of_node_put(s->adc);
+	s->adc = NULL;
+	return ret;
 }
 
 static int mt6360_meter_capture(struct mt6360_pmu *pmu,
@@ -515,6 +1121,7 @@ static int mt6360_meter_capture(struct mt6360_pmu *pmu,
 				unsigned int *elapsed, bool *blocked)
 {
 	struct device *parent = &pmu->client->dev;
+	u64 finished;
 	int ret;
 
 	if (!mutex_trylock(&pmu->meter_lock))
@@ -531,25 +1138,36 @@ static int mt6360_meter_capture(struct mt6360_pmu *pmu,
 		if (ret < 0) {
 			pm_runtime_put_noidle(parent);
 		} else {
-			ret = mt6360_meter_sample(pmu, s);
+			ret = mt6360_meter_borrow(pmu, s);
+			if (ret && !s->failure_ns)
+				s->failure_ns = ktime_get_boot_ns();
+			mutex_lock(&pmu->mask_lock);
+			pmu->meter_reserved = false;
+			mutex_unlock(&pmu->mask_lock);
 			pm_runtime_put(parent);
 		}
 		pm_relax(parent);
 	}
-	*elapsed = div_u64(ktime_get_boot_ns() - s->start_ns, NSEC_PER_MSEC);
+	finished = ktime_get_boot_ns();
+	*elapsed = div_u64(finished - s->start_ns, NSEC_PER_MSEC);
 	*blocked = pmu->meter_blocked;
 	mutex_unlock(&pmu->meter_lock);
 	if (!ret && *elapsed >= MT6360_ADC_TOTAL_MS) {
 		s->stage = "deadline";
-		ret = -ETIMEDOUT;
+		ret = mt6360_meter_timeout(s, "deadline", "total", "finish");
+		s->failure_ns = finished;
 	}
+	if (ret && !s->failure_ns)
+		s->failure_ns = finished;
 	return ret;
 }
 
 static ssize_t usb_meter_show(struct device *dev,
 			      struct device_attribute *attr, char *buf)
 {
-	struct mt6360_meter_reading s = { .stage = "pm", .online = -1 };
+	struct mt6360_meter_reading s = {
+		.stage = "pm", .online = -1, .manual = true,
+	};
 	struct mt6360_pmu *pmu;
 	struct device *parent;
 	unsigned int elapsed;
@@ -565,10 +1183,28 @@ static ssize_t usb_meter_show(struct device *dev,
 	ret = mt6360_meter_capture(pmu, &s, &elapsed, &blocked);
 	if (ret == -EBUSY && !s.start_ns)
 		return ret;
-	if (ret)
+	if (ret) {
+		const struct mt6360_meter_trace *t = &s.trace;
+		const char *timeout = t->timeout ?: (ret == -ETIMEDOUT ? "external" : "none");
+
+		/* One row must fit the 512-byte Alpine reader. A timed-out
+		 * candidate cannot contribute a raw code or a measured value.
+		 */
 		return scnprintf(buf, PAGE_SIZE,
-				 "stage=%s error=%d blocked=%u channel=%u elapsed_ms=%u\n",
-				 s.stage, ret, blocked, s.channel, elapsed);
+				 "stage=%s error=%d blocked=%u channel=%u elapsed_ms=%u "
+				 "detail=%s cleanup=%d timeout=%s at=%s "
+				 "polls=%u ready=%u tagged=%u matched=%u fenced=%u candidate=%u "
+				 "prev_pauses=%u retry=%s die_ms=%u vbus_ms=%u fail_ms=%u "
+				 "phase_ms=%u armed_ms=%u guard_ms=%u first_ms=%u ack_ms=%u pause=%s\n",
+				 s.stage, ret, blocked, s.channel, elapsed,
+				 s.detail ?: s.stage, s.cleanup, timeout, t->at ?: s.stage,
+				 t->polls, t->ready, t->tagged, t->matched, s.fenced, t->candidate,
+				 s.prev_pauses, t->retry ?: "none", s.die_ms, s.vbus_ms,
+				 mt6360_meter_ms(s.failure_ns, s.start_ns),
+				 mt6360_meter_ms(s.failure_ns, t->entered_ns),
+				 mt6360_meter_ms(s.failure_ns, s.armed_ns),
+				 t->guard_ms, t->first_ms, t->ack_ms, s.pause_stage ?: "none");
+	}
 
 	return scnprintf(buf, PAGE_SIZE,
 			 "stage=ok error=0 blocked=0 die_c=%d vbus_uv=%u ibus_ua=%d raw_die=%u raw_vbus=%u raw_ibus=%u elapsed_ms=%u online=%d\n",
@@ -681,6 +1317,20 @@ static int mt6360_pmu_irq_domain_map(struct irq_domain *domain,
 
 	if (hwirq >= MT6360_PMU_IRQ_COUNT)
 		return -EINVAL;
+	if (hwirq == MT6360_ADC_DONE) {
+		/* irq_domain_associate() publishes the reverse map only
+		 * after .map succeeds. Close that gap for this one IRQ.
+		 */
+		mutex_lock(&pmu->mask_lock);
+		if (pmu->meter_reserved) {
+			mutex_unlock(&pmu->mask_lock);
+			return -EBUSY;
+		}
+		pmu->meter_irq_mapped = true;
+		pmu->meter_used = true;
+		pmu->meter_tail_report = 0;
+		mutex_unlock(&pmu->mask_lock);
+	}
 	irq_set_chip_data(virq, pmu);
 	irq_set_chip_and_handler(virq, &mt6360_pmu_irq_chip, handle_simple_irq);
 	irq_set_nested_thread(virq, true);
@@ -692,8 +1342,16 @@ static int mt6360_pmu_irq_domain_map(struct irq_domain *domain,
 static void mt6360_pmu_irq_domain_unmap(struct irq_domain *domain,
 					unsigned int virq)
 {
+	struct mt6360_pmu *pmu = domain->host_data;
+	struct irq_data *d = irq_get_irq_data(virq);
+
 	irq_set_chip_and_handler(virq, NULL, NULL);
 	irq_set_chip_data(virq, NULL);
+	if (d && irqd_to_hwirq(d) == MT6360_ADC_DONE) {
+		mutex_lock(&pmu->mask_lock);
+		pmu->meter_irq_mapped = false;
+		mutex_unlock(&pmu->mask_lock);
+	}
 }
 
 static const struct irq_domain_ops mt6360_pmu_irq_domain_ops = {

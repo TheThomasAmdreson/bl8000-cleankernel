@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* One explicit BL8000 STA session. The only child network programs
+/* One explicit BL8000 station, AP or Wi-Fi Direct session. Child programs
  * are the supplied iw, wpa_supplicant, wpa_cli and BusyBox udhcpc.
- * No shell commands, network inventory, saved profiles or PID files.
+ * No shell commands, saved profiles, peer logs or PID files.
  */
 #define _GNU_SOURCE
 #include "wlan.h"
+#include "lan/lan.h"
+#include "roles/guard.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -32,6 +34,7 @@
 #define WPA "/sbin/wpa_supplicant"
 #define CLI "/sbin/wpa_cli"
 #define DHCP "/sbin/udhcpc"
+#define WL_EVENTS WL_DIR "/events"
 #define WMT "/sys/kernel/bl8000_wifi/state"
 #define TIMEOUT_CONTROL 12000
 #define TIMEOUT_START 60000
@@ -43,11 +46,13 @@ struct profile {
 struct owner {
 	struct wl_link link;
 	struct wl_report report;
-	unsigned int recoveries, resumes;
-	int listener, control, launcher, stopping;
+	struct wlan_lan lan;
+	struct wl_direct direct;
+	unsigned int recoveries, resumes, attempt;
+	int listener, control, monitor, launcher, stopping;
 	pid_t supplicant, dhcp;
-	int64_t expires, timeout;
-	bool quit, announced, bound;
+	int64_t expires, timeout, started, joining, leasing, online;
+	bool quit, announced, bound, watching;
 };
 
 static const struct sockaddr_un endpoint = {
@@ -227,24 +232,45 @@ int wl_identify(const char *name, int index)
 
 static int check_board(struct owner *o, bool first)
 {
-	char text[1024];
+	char text[1024], step[24], nv_step[24], cal_path[8], cal_tail[8];
 	unsigned int recoveries, resumes, stage, parked;
+	unsigned int attempt, first_driver;
+	int first_error, nv_error;
 	int error, cleanup, reset, driver, end = 0;
 	int n = read_file(WMT, text, sizeof(text));
 
 	if (n < 0)
 		return n;
+	/* Only live ownership authorizes the link. The first failure is
+	 * diagnostic history and can outlive a successful reset within
+	 * this attempt. A fresh start invalidates the old session even
+	 * if the same interface index and reset counters are reused.
+	 */
 	if (sscanf(text, "state=on bound=1 driver=1 registered=1 grant=1 power=1 "
 		   "stage=%u driver_error=%d error=%d cleanup=%d reset=%d "
-		   "recoveries=%u parked=%u resumes=%u%n", &stage, &driver,
-		   &error, &cleanup, &reset, &recoveries, &parked, &resumes, &end) != 8 ||
+		   "recoveries=%u parked=%u resumes=%u attempt=%u "
+		   "first_step=%23[a-z0-9_] first_error=%d first_driver=%u "
+		   "nv_step=%23[a-z0-9_] nv_error=%d cal_mode=start cal_check=ok "
+		   "cal_detail=ok cal_path=%7[a-z] cal_tail=%7[a-z]%n", &stage, &driver,
+		   &error, &cleanup, &reset, &recoveries, &parked, &resumes,
+		   &attempt, step, &first_error, &first_driver, nv_step,
+		   &nv_error, cal_path, cal_tail, &end) != 16 ||
 	    end != n - 1 || text[end] != '\n' || driver || error || cleanup ||
-	    parked || reset == -EINPROGRESS)
+	    !(((!strcmp(cal_path, "plain") || !strcmp(cal_path, "range")) &&
+	       !strcmp(cal_tail, "none")) ||
+	      ((!strcmp(cal_path, "tail") || !strcmp(cal_path, "both")) &&
+	       (!strcmp(cal_tail, "marker") || !strcmp(cal_tail, "records")))) ||
+	    parked || reset == -EINPROGRESS || !attempt ||
+	    first_error > 0 || nv_error || strcmp(nv_step, "none") ||
+	    (!first_error && (first_driver || strcmp(step, "none"))) ||
+	    (first_error && !strcmp(step, "none")))
 		return -ENETDOWN;
 	if (first) {
 		o->recoveries = recoveries;
 		o->resumes = resumes;
-	} else if (recoveries != o->recoveries || resumes != o->resumes) {
+		o->attempt = attempt;
+	} else if (attempt != o->attempt || recoveries != o->recoveries ||
+		   resumes != o->resumes) {
 		return -ESTALE;
 	}
 	return wl_identify(o->link.name, o->link.ifindex);
@@ -306,7 +332,9 @@ static int receive_report(int fd, struct wl_report *r, int timeout)
 	if (ret)
 		return ret;
 	if (recv(fd, r, sizeof(*r), MSG_TRUNC) != (ssize_t)sizeof(*r) ||
-	    r->magic != WL_MAGIC || r->phase > WL_FAULT)
+	    r->magic != WL_MAGIC || (unsigned int)r->phase > WL_FAULT ||
+	    (unsigned int)r->mode >= WL_MODE_COUNT ||
+	    (unsigned int)r->role.kind >= WL_ROLE_COUNT)
 		return -EPROTO;
 	return 0;
 }
@@ -351,13 +379,44 @@ static int listen_local(void)
 	return fd;
 }
 
+static unsigned int duration_ms(int64_t start, int64_t end)
+{
+	if (start <= 0 || end < start)
+		return 0;
+	return end - start > UINT_MAX ? UINT_MAX : (unsigned int)(end - start);
+}
+
+/* Take a second snapshot before cleanup mutates the live link and children.
+ * Never sample after teardown for an attempt that reached WL_FAULT.
+ */
+static void snapshot(struct owner *o, struct wl_progress *p)
+{
+	int64_t now = clock_ms();
+
+	p->attempt = o->attempt;
+	p->phase = o->report.phase;
+	p->elapsed_ms = duration_ms(o->started, now);
+	p->setup_ms = duration_ms(o->started, o->joining ? o->joining : now);
+	p->join_ms = duration_ms(o->joining, o->leasing ? o->leasing : now);
+	p->dhcp_ms = duration_ms(o->leasing, o->online ? o->online : now);
+	p->raised = o->link.raised;
+	p->associated = o->report.associated;
+	p->dhcp = o->leasing > 0;
+	p->address = o->link.address;
+}
+
 static int send_report(struct owner *o, int fd)
 {
 	struct wl_report r = o->report;
 
+	if (r.phase >= WL_STARTING && r.phase <= WL_ONLINE)
+		snapshot(o, &r.progress);
 	r.magic = WL_MAGIC;
 	r.user_up = o->link.raised;
-	r.dhcp = o->dhcp > 0;
+	r.dhcp = o->dhcp > 0 || o->lan.ready;
+	r.role.server = o->lan.ready;
+	if (o->lan.ready)
+		r.role.leases = wlan_lan_leases(&o->lan);
 	r.address = o->link.address;
 	r.routes = o->link.routes;
 	r.dns = o->link.dns.owned;
@@ -492,36 +551,44 @@ out:
 	return ret;
 }
 
-static int control_open(struct owner *o)
+static int control_open(struct owner *o, bool monitor)
 {
-	struct sockaddr_un local = { .sun_family = AF_UNIX, .sun_path = WL_CLI };
+	struct sockaddr_un local = { .sun_family = AF_UNIX };
+	const char *path = monitor ? WL_EVENTS : WL_CLI;
+	int *fd = monitor ? &o->monitor : &o->control;
 	struct sockaddr_un remote = { .sun_family = AF_UNIX };
 	int on = 1, i, n;
 
+	if (strlen(path) >= sizeof(local.sun_path))
+		return -ENAMETOOLONG;
+	memcpy(local.sun_path, path, strlen(path) + 1);
 	n = snprintf(remote.sun_path, sizeof(remote.sun_path), "%s/%s",
 		     WL_CTRL, o->link.name);
 	if (n <= 0 || (size_t)n >= sizeof(remote.sun_path))
 		return -ENAMETOOLONG;
-	o->control = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-	if (o->control < 0)
+	*fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (*fd < 0)
 		return -errno;
-	if (setsockopt(o->control, SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) ||
-	    bind(o->control, (struct sockaddr *)&local, sizeof(local)))
+	if (setsockopt(*fd, SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) ||
+	    bind(*fd, (struct sockaddr *)&local, sizeof(local)))
 		return -errno;
-	o->bound = true;
+	if (monitor)
+		o->watching = true;
+	else
+		o->bound = true;
 	for (i = 0; i < 80 && !cancelled; ++i) {
 		if (child_state(&o->supplicant) != 1)
 			return -EPIPE;
-		if (!connect(o->control, (struct sockaddr *)&remote, sizeof(remote)))
+		if (!connect(*fd, (struct sockaddr *)&remote, sizeof(remote)))
 			return 0;
-		if (errno != ENOENT && errno != ECONNREFUSED)
+		if (monitor || (errno != ENOENT && errno != ECONNREFUSED))
 			return -errno;
 		poll(NULL, 0, 50);
 	}
 	return -ETIMEDOUT;
 }
 
-static int exchange(struct owner *o, const char *cmd, char *answer, size_t cap)
+static int control_receive(struct owner *o, int fd, char *answer, size_t cap)
 {
 	union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(struct ucred))]; } ctl;
 	struct iovec iov = { .iov_base = answer, .iov_len = cap };
@@ -531,19 +598,13 @@ static int exchange(struct owner *o, const char *cmd, char *answer, size_t cap)
 	};
 	struct cmsghdr *cm;
 	struct ucred cred;
-	size_t len = strlen(cmd);
-	int ret;
 	ssize_t n;
 
 	if (o->supplicant <= 1)
 		return -EPIPE;
-	n = send(o->control, cmd, len, MSG_NOSIGNAL);
-	if (n != (ssize_t)len)
-		return n < 0 ? -errno : -EIO;
-	ret = wait_in(o->control, 1600);
-	if (ret)
-		return ret;
-	n = recvmsg(o->control, &m, 0);
+	n = recvmsg(fd, &m, 0);
+	if (n < 0)
+		return -errno;
 	if (n <= 0 || (size_t)n >= cap || (m.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
 	    memchr(answer, 0, (size_t)n))
 		return -EPROTO;
@@ -556,6 +617,80 @@ static int exchange(struct owner *o, const char *cmd, char *answer, size_t cap)
 		return -EPERM;
 	answer[n] = 0;
 	return 0;
+}
+
+static int request(struct owner *o, int fd, const char *cmd, char *answer, size_t cap)
+{
+	size_t len = strlen(cmd);
+	ssize_t n;
+	int ret;
+
+	if (o->supplicant <= 1)
+		return -EPIPE;
+	n = send(fd, cmd, len, MSG_NOSIGNAL);
+	if (n != (ssize_t)len)
+		return n < 0 ? -errno : -EIO;
+	ret = wait_in(fd, 1600);
+	return ret ? ret : control_receive(o, fd, answer, cap);
+}
+
+static int exchange(struct owner *o, const char *cmd, char *answer, size_t cap)
+{
+	return request(o, o->control, cmd, answer, cap);
+}
+
+static void monitor_close(struct owner *o)
+{
+	if (o->monitor >= 0) {
+		close(o->monitor);
+		o->monitor = -1;
+	}
+	if (o->watching) {
+		unlink(WL_EVENTS);
+		o->watching = false;
+	}
+}
+
+/* ATTACH has a separate credential-checked datagram endpoint. Optional
+ * for ordinary STA/AP diagnostics, mandatory for Direct peer validation.
+ */
+static void monitor_open(struct owner *o)
+{
+	char reply[16];
+	int ret = control_open(o, true);
+
+	if (!ret)
+		ret = request(o, o->monitor, "ATTACH", reply, sizeof(reply));
+	if (!ret && strcmp(reply, "OK\n"))
+		ret = -EPROTO;
+	wl_wipe(reply, sizeof(reply));
+	if (ret)
+		monitor_close(o);
+	o->report.progress.monitor = ret ? ret : 1;
+}
+
+static void monitor_read(struct owner *o)
+{
+	char message[4096];
+	int i, ret;
+
+	if (o->monitor < 0)
+		return;
+	for (i = 0; i < 16; ++i) {
+		ret = control_receive(o, o->monitor, message, sizeof(message));
+		if (!ret)
+			wl_progress_event(&o->report.progress, message);
+		if (!ret && !o->direct.error)
+			o->direct.error = role_event(&o->direct, &o->report.role, message);
+		wl_wipe(message, sizeof(message));
+		if (ret == -EAGAIN || ret == -EINTR)
+			break;
+		if (ret) {
+			o->report.progress.monitor = ret;
+			monitor_close(o);
+			break;
+		}
+	}
 }
 
 static int expect(struct owner *o, const char *cmd, const char *expected)
@@ -590,6 +725,8 @@ static int admission(struct owner *o)
 	return check_board(o, false);
 }
 
+#include "roles/roles.inc"
+
 static int configure(struct owner *o, struct profile *p)
 {
 	char *const argv[] = { WPA, "-qqq", "-Dnl80211", "-i", o->link.name,
@@ -599,18 +736,29 @@ static int configure(struct owner *o, struct profile *p)
 	size_t i, n = strlen(cmd);
 	int ret;
 
+	o->report.progress.step = WL_STEP_SPAWN;
 	ret = spawn(&o->supplicant, argv, -1);
-	if (!ret)
-		ret = control_open(o);
-	if (!ret)
+	if (!ret) {
+		o->report.progress.step = WL_STEP_CONTROL;
+		ret = control_open(o, false);
+	}
+	if (!ret) {
+		o->report.progress.step = WL_STEP_CLI;
 		ret = tool(o, true);
+	}
 	/* A credential must go only to our own live process. Authenticate
 	 * the connected datagram endpoint before sending the profile.
 	 */
-	if (!ret)
+	if (!ret) {
+		o->report.progress.step = WL_STEP_PING;
 		ret = expect(o, "PING", "PONG\n");
-	if (!ret)
+	}
+	if (!ret) {
+		o->report.progress.step = WL_STEP_PROFILE;
 		ret = expect(o, "STA_AUTOCONNECT 0", "OK\n");
+	}
+	if (!ret && role_direct(o->report.role.kind))
+		return role_pair(o);
 	if (!ret)
 		ret = expect(o, "ADD_NETWORK", "0\n");
 	for (i = 0; p->ssid[i]; i++) {
@@ -623,18 +771,26 @@ static int configure(struct owner *o, struct profile *p)
 	if (!ret)
 		ret = expect(o, cmd, "OK\n");
 	if (!ret)
-		ret = expect(o, "SET_NETWORK 0 scan_ssid 1", "OK\n");
+		ret = o->report.role.kind == WL_AP ? role_ap_profile(o) :
+		      expect(o, "SET_NETWORK 0 scan_ssid 1", "OK\n");
 	if (!ret)
 		ret = expect(o, "SET_NETWORK 0 proto RSN", "OK\n");
 	if (!ret)
 		ret = expect(o, "SET_NETWORK 0 pairwise CCMP", "OK\n");
+	/* The operator selects a single group suite. No mixed list or
+	 * implicit retry: ordinary WPA2 and SAE always require CCMP.
+	 */
 	if (!ret)
-		ret = expect(o, "SET_NETWORK 0 group CCMP", "OK\n");
+		ret = expect(o, o->report.mode == WL_MODE_WPA2_GROUP_TKIP ?
+			     "SET_NETWORK 0 group TKIP" : "SET_NETWORK 0 group CCMP", "OK\n");
 	if (!ret)
-		ret = expect(o, o->report.wpa3 ? "SET_NETWORK 0 key_mgmt SAE" :
+		ret = expect(o, o->report.mode == WL_MODE_WPA3 ? "SET_NETWORK 0 key_mgmt SAE" :
 			     "SET_NETWORK 0 key_mgmt WPA-PSK", "OK\n");
-	if (!ret)
-		ret = expect(o, o->report.wpa3 ? "SET_NETWORK 0 ieee80211w 2" :
+	/* A station can receive IGTK. AP transmission of BIP requires a
+	 * separate default-management-key path. Keep 2.11's WPA2 AP default.
+	 */
+	if (!ret && o->report.role.kind == WL_STATION)
+		ret = expect(o, o->report.mode == WL_MODE_WPA3 ? "SET_NETWORK 0 ieee80211w 2" :
 			     "SET_NETWORK 0 ieee80211w 1", "OK\n");
 	/* The shared 8..63-byte passphrase form is supported by PSK and
 	 * SAE. This is one private datagram, not a shell/config file.
@@ -649,10 +805,21 @@ static int configure(struct owner *o, struct profile *p)
 	}
 	wl_wipe(cmd, sizeof(cmd));
 	wl_wipe(p, sizeof(*p));
-	if (!ret)
+	if (!ret && o->report.role.kind == WL_AP) {
 		ret = admission(o);
-	if (!ret)
+		if (!ret)
+			ret = wlan_lan_prepare(&o->lan, &o->link, o->report.internet);
+	}
+	if (!ret) {
+		monitor_open(o);
+		o->report.progress.step = WL_STEP_BOARD;
+		ret = admission(o);
+	}
+	if (!ret) {
+		o->report.progress.step = WL_STEP_SELECT;
 		ret = expect(o, "SELECT_NETWORK 0", "OK\n");
+		o->report.progress.selected = !ret;
+	}
 	return cancelled ? -ECANCELED : ret;
 }
 
@@ -661,31 +828,31 @@ static int configure(struct owner *o, struct profile *p)
  */
 static int associated(struct owner *o)
 {
-	char reply[8192], carrier[8], *line, *next = NULL;
-	bool complete = false, id = false, protocol = false, state = false;
-	int ret = exchange(o, "STATUS", reply, sizeof(reply));
+	struct wl_progress *p = &o->report.progress;
+	char reply[8192], carrier[8];
+	int ret;
 
-	if (ret)
-		goto out;
-	for (line = strtok_r(reply, "\n", &next); line; line = strtok_r(NULL, "\n", &next)) {
-		if (!strncmp(line, "wpa_state=", 10)) {
-			state = true;
-			complete = !strcmp(line + 10, "COMPLETED");
-		} else if (!strcmp(line, "id=0")) {
-			id = true;
-		} else if (!strncmp(line, "key_mgmt=", 9)) {
-			protocol = o->report.wpa3 ? !strcmp(line + 9, "SAE") :
-				!strcmp(line + 9, "WPA2-PSK");
-		}
-	}
-	if (!state || (complete && (!id || !protocol)))
-		ret = -EPROTO;
-	else if (complete && netfile(o->link.name, "carrier", carrier, sizeof(carrier)) == 2 &&
-		 !strcmp(carrier, "1\n"))
-		ret = 1;
-out:
+	p->step = WL_STEP_STATUS;
+	ret = exchange(o, "STATUS", reply, sizeof(reply));
+	if (!ret)
+		ret = o->report.role.kind == WL_STATION ?
+		      wl_progress_status(p, reply, o->report.mode) :
+		      role_checked(o, reply, sizeof(reply));
 	wl_wipe(reply, sizeof(reply));
-	return ret;
+	if (ret != 1)
+		return ret;
+	p->step = WL_STEP_CARRIER;
+	ret = netfile(o->link.name, "carrier", carrier, sizeof(carrier));
+	if (ret < 0)
+		return ret;
+	if (ret != 2 || (strcmp(carrier, "1\n") && strcmp(carrier, "0\n")))
+		return -EPROTO;
+	if (carrier[0] != '1')
+		return 0;
+	if (o->report.role.kind == WL_DIRECT_CLIENT || o->report.role.kind == WL_DIRECT_JOIN)
+		o->report.role.authorized = true;
+	p->carrier = true;
+	return 1;
 }
 
 static int start_dhcp(struct owner *o)
@@ -697,10 +864,18 @@ static int start_dhcp(struct owner *o)
 	char *const args[] = { DHCP, "-f", "-n", "-t", "4", "-T", "3",
 			       "-i", o->link.name, "-s", WL_HOOK, NULL };
 
+	int ret;
+
+	o->report.progress.step = WL_STEP_DHCP_START;
 	o->report.phase = WL_DHCP;
 	o->report.associated = true;
-	o->timeout = clock_ms() + 18000;
-	return spawn(&o->dhcp, args, -1);
+	ret = spawn(&o->dhcp, args, -1);
+	if (!ret) {
+		o->leasing = clock_ms();
+		o->timeout = o->leasing + 18000;
+		o->report.progress.step = WL_STEP_LEASE;
+	}
+	return ret;
 }
 
 static bool lease_peer(const struct owner *o, pid_t pid, const struct wl_request *q)
@@ -730,22 +905,29 @@ static int lease_event(struct owner *o, const struct wl_request *q)
 {
 	int ret;
 
+	o->report.progress.step = WL_STEP_LEASE;
+	o->report.progress.lease = q->op;
 	if (q->op == WL_DECONFIG && !o->link.address && o->report.phase == WL_DHCP)
 		return 0;
 	if (q->op != WL_BOUND && q->op != WL_RENEW)
 		return q->op == WL_INVALID ? -EINVAL : -EADDRNOTAVAIL;
 	if (o->report.phase != WL_DHCP && o->report.phase != WL_ONLINE)
 		return -ENOLINK;
+	o->report.progress.step = WL_STEP_BOARD;
 	ret = check_board(o, false);
 	if (!ret) {
 		ret = associated(o);
 		if (ret != 1)
 			return ret < 0 ? ret : -ENOLINK;
+		o->report.progress.step = WL_STEP_APPLY;
 		ret = wl_apply(&o->link, &q->offer);
 	}
 	if (!ret) {
+		if (!o->online)
+			o->online = clock_ms();
 		o->expires = clock_ms() + (int64_t)q->offer.seconds * 1000;
 		o->report.phase = WL_ONLINE;
+		o->report.progress.step = WL_STEP_ONLINE;
 	}
 	return ret;
 }
@@ -784,53 +966,88 @@ out:
 
 static int run_session(struct owner *o)
 {
+	bool server = role_server(o->report.role.kind);
+	bool direct = role_direct(o->report.role.kind);
 	int64_t next = 0;
 	int ret;
 
 	o->report.phase = WL_JOINING;
-	o->timeout = clock_ms() + 30000;
+	o->joining = clock_ms();
+	o->timeout = o->joining + (direct ? 60000 : 30000);
 	while (!cancelled && !o->quit) {
 		struct pollfd fds[] = {
 			{ .fd = o->listener, .events = POLLIN },
 			{ .fd = o->launcher, .events = POLLIN },
+			{ .fd = o->monitor, .events = POLLIN },
+			{ .fd = wlan_lan_fd(&o->lan), .events = POLLIN },
 		};
 		int64_t now = clock_ms();
+
+		if (o->report.phase == WL_ONLINE)
+			o->report.progress.step = WL_STEP_ONLINE;
+		else if (o->report.phase == WL_DHCP)
+			o->report.progress.step = WL_STEP_LEASE;
+		else if (o->report.progress.last == WL_WPA_COMPLETED)
+			o->report.progress.step = WL_STEP_CARRIER;
+		else
+			o->report.progress.step = WL_STEP_JOIN;
 
 		if (now < 0)
 			return -EIO;
 		if (child_state(&o->supplicant) != 1 ||
-		    (o->dhcp && child_state(&o->dhcp) != 1))
+		    (o->dhcp && child_state(&o->dhcp) != 1)) {
+			o->report.progress.step = WL_STEP_CHILD;
 			return -ECHILD;
-		if ((o->report.phase == WL_ONLINE && now >= o->expires) ||
+		}
+		if (direct && (o->monitor < 0 || o->direct.error))
+			return o->direct.error ? o->direct.error : -EPIPE;
+		if ((!server && o->report.phase == WL_ONLINE && now >= o->expires) ||
 		    (o->report.phase != WL_ONLINE && now >= o->timeout))
 			return -ETIMEDOUT;
 		if (now >= next) {
+			o->report.progress.step = WL_STEP_BOARD;
 			ret = check_board(o, false);
 			if (ret)
 				return ret;
 			ret = associated(o);
 			if (ret < 0)
 				return ret;
-			if (!ret && o->report.associated)
+			if (!ret && (o->report.associated || o->lan.ready))
 				return -ENOLINK;
-			if (ret && !o->dhcp) {
+			if (ret && !o->dhcp && !o->lan.ready) {
+				o->report.progress.step = WL_STEP_BOARD;
 				ret = admission(o);
 				if (!ret)
-					ret = start_dhcp(o);
+					ret = server ? role_serve(o) : start_dhcp(o);
 				if (ret)
 					return ret;
 			}
 			if (o->report.phase == WL_ONLINE) {
+				o->report.progress.step = WL_STEP_VERIFY;
 				ret = wl_verify(&o->link);
 				if (ret)
 					return ret;
+				o->report.progress.step = WL_STEP_ONLINE;
+			} else if (o->report.phase == WL_DHCP) {
+				o->report.progress.step = WL_STEP_LEASE;
+			} else if (o->report.progress.last != WL_WPA_COMPLETED) {
+				o->report.progress.step = WL_STEP_JOIN;
 			}
 			next = now + (o->report.phase == WL_ONLINE ? 2000 : 400);
+		}
+		if (o->lan.ready) {
+			ret = wlan_lan_service(&o->lan);
+			if (ret)
+				return ret;
 		}
 		if (o->report.phase == WL_ONLINE && !o->announced) {
 			ret = admission(o);
 			if (ret)
 				return ret;
+			monitor_read(o);
+			if (direct && (o->monitor < 0 || o->direct.error))
+				return o->direct.error ? o->direct.error : -EPIPE;
+			o->report.progress.step = WL_STEP_ONLINE;
 			ret = send_report(o, o->launcher);
 			close(o->launcher);
 			o->launcher = -1;
@@ -839,14 +1056,20 @@ static int run_session(struct owner *o)
 			o->announced = true;
 			continue;
 		}
-		ret = poll(fds, 2, 200);
+		ret = poll(fds, 4, 200);
 		if (ret < 0 && errno == EINTR)
 			continue;
 		if (ret < 0)
 			return -errno;
 		if (fds[1].revents)
 			return -ECANCELED;
-		if (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL))
+		if (fds[2].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+			o->report.progress.monitor = -EPIPE;
+			monitor_close(o);
+		} else if (fds[2].revents & POLLIN) {
+			monitor_read(o);
+		}
+		if ((fds[0].revents | fds[3].revents) & (POLLHUP | POLLERR | POLLNVAL))
 			return -EPIPE;
 		if (fds[0].revents & POLLIN) {
 			ret = serve_one(o);
@@ -862,6 +1085,15 @@ static int cleanup(struct owner *o)
 	int ret, stop;
 
 	o->report.phase = WL_DRAIN;
+	monitor_close(o);
+	/* Try to stop delivery first, even if the link must be torn down
+	 * after a fault. wlan_lan_stop repeats quiesce and verifies undo.
+	 */
+	ret = wlan_lan_quiesce(&o->lan);
+	if (ret && !o->report.error)
+		o->report.error = ret;
+	if (o->report.role.kind != WL_STATION)
+		role_release(o);
 	ret = terminate(&o->dhcp);
 	if (o->control >= 0) {
 		close(o->control);
@@ -887,7 +1119,12 @@ static int cleanup(struct owner *o)
 		    S_ISSOCK(st.st_mode) && !st.st_uid)
 			unlink(path);
 	}
+	/* Even after a forced supplicant exit, keep the LAN filter until
+	 * the original interface is confirmed down or has disappeared.
+	 */
 	ret = wl_clear(&o->link, true);
+	if (!ret)
+		ret = wlan_lan_stop(&o->lan);
 	if (!ret && rmdir(WL_CTRL) && errno != ENOENT)
 		ret = -errno;
 	return ret;
@@ -924,6 +1161,7 @@ static void owner_main(struct owner *o, struct profile *p, int ownerfd)
 	signal(SIGTERM, stop_signal);
 	signal(SIGINT, stop_signal);
 	signal(SIGHUP, stop_signal);
+	o->started = clock_ms();
 	o->report.phase = WL_STARTING;
 	if (mkdir(WL_CTRL, 0700)) {
 		o->report.error = -errno;
@@ -938,22 +1176,35 @@ static void owner_main(struct owner *o, struct profile *p, int ownerfd)
 		_exit(1);
 	}
 	ret = send_report(o, o->launcher);
-	if (!ret)
+	if (!ret) {
+		o->report.progress.step = WL_STEP_BOARD;
 		ret = check_board(o, false);
-	if (!ret)
+	}
+	if (!ret) {
+		o->report.progress.step = WL_STEP_IW;
 		ret = tool(o, false);
-	if (!ret)
+	}
+	if (!ret) {
+		o->report.progress.step = WL_STEP_BOARD;
 		ret = admission(o);
-	if (!ret)
+	}
+	if (!ret) {
+		o->report.progress.step = WL_STEP_UP;
 		ret = wl_up(&o->link);
+	}
 	if (!ret)
 		ret = configure(o, p);
 	wl_wipe(p, sizeof(*p));
-	if (!ret)
+	if (!ret && o->report.role.kind != WL_DIRECT_FIND)
 		ret = run_session(o);
+	monitor_read(o);
 	o->report.error = ret;
+	snapshot(o, &o->report.progress);
 	for (;;) {
+		int64_t before = clock_ms();
+
 		o->report.cleanup = cleanup(o);
+		o->report.progress.cleanup_ms = duration_ms(before, clock_ms());
 		o->report.phase = o->report.cleanup ? WL_FAULT : WL_OFF;
 		if (o->launcher >= 0) {
 			send_report(o, o->launcher);
@@ -965,13 +1216,14 @@ static void owner_main(struct owner *o, struct profile *p, int ownerfd)
 			close(o->stopping);
 			o->stopping = -1;
 		}
-		if (!o->report.cleanup || cancelled)
+		if (!o->report.cleanup)
 			break;
 		/* Preserve the original receipts on disputed ownership.
-		 * Retrying cleanup is an explicit disconnect, never a start.
+		 * A signal may have interrupted the initial cleanup. Keep
+		 * answering SHOW and STOP until an explicit disconnect succeeds.
 		 */
 		o->quit = false;
-		while (!o->quit && !cancelled) {
+		while (!o->quit) {
 			ret = wait_in(o->listener, 1000);
 			if (!ret)
 				serve_one(o);
@@ -1082,13 +1334,16 @@ static void show(const struct wl_report *r)
 	printf("wlan=%s profile=%s internet=%u up=%u associated=%u dhcp=%u "
 	       "address=%u subnet=%u default=%u dns=%s error=%d cleanup=%d\n",
 	       phase[r->phase], r->phase == WL_OFF ? "none" :
-	       r->wpa3 ? "wpa3" : "wpa2", (unsigned int)r->internet,
+	       wl_mode_name(r->mode), (unsigned int)r->internet,
 	       (unsigned int)r->user_up, (unsigned int)r->associated,
 	       (unsigned int)r->dhcp, (unsigned int)r->address,
 	       (unsigned int)!!(r->routes & WL_LOCAL),
 	       (unsigned int)!!(r->routes & WL_DEFAULT),
 	       r->dns ? "owned" : r->existing ? "existing" : "none",
 	       r->error, r->cleanup);
+	role_show(&r->role);
+	if (r->role.kind != WL_DIRECT_FIND)
+		wl_show_progress(&r->progress, r->mode);
 }
 
 static int owner_absent(void)
@@ -1149,12 +1404,12 @@ int wlan_disconnect(void)
 	return 0;
 }
 
-static int connect_station(bool wpa3, bool internet)
+static int connect_session(enum wl_role role, enum wl_mode mode, bool internet)
 {
 	struct owner owner = {
-		.listener = -1, .control = -1, .launcher = -1, .stopping = -1,
-		.report = { .internet = internet, .wpa3 = wpa3 },
-		.link = { .internet = internet },
+		.listener = -1, .control = -1, .monitor = -1, .launcher = -1, .stopping = -1,
+		.report = { .internet = internet, .mode = mode, .role = { .kind = role } },
+		.link = { .internet = role == WL_STATION && internet },
 	};
 	struct wl_report report = {};
 	struct profile p = {};
@@ -1165,6 +1420,13 @@ static int connect_station(bool wpa3, bool internet)
 	ret = owner_absent();
 	if (!ret)
 		ret = discover(&owner);
+	if (!ret && role != WL_STATION) {
+		if (strcmp(owner.link.name, "wlan0") || mode != WL_MODE_WPA2 ||
+		    (internet && role != WL_AP))
+			ret = -EINVAL;
+		else
+			ret = role_terminal();
+	}
 	if (!ret) {
 		char path[96];
 		struct stat st;
@@ -1176,7 +1438,7 @@ static int connect_station(bool wpa3, bool internet)
 		else if (!lstat(path, &st) || errno != ENOENT)
 			ret = -EBUSY;
 	}
-	if (!ret)
+	if (!ret && !role_direct(role))
 		ret = read_profile(&p);
 	if (ret)
 		goto out;
@@ -1223,11 +1485,14 @@ static int connect_station(bool wpa3, bool internet)
 		ret = report.error;
 	if (!ret && report.phase != WL_STARTING)
 		ret = -EPROTO;
+	if (!ret && role_direct(role))
+		ret = role_prompt(pair[0], role);
 	if (!ret)
-		ret = receive_report(pair[0], &report, TIMEOUT_START);
+		ret = receive_report(pair[0], &report, role_direct(role) ? 90000 : TIMEOUT_START);
 	if (!ret) {
 		show(&report);
-		if (report.cleanup || report.error || report.phase != WL_ONLINE)
+		if (report.cleanup || report.error || report.role.kind != role ||
+		    report.phase != (role == WL_DIRECT_FIND ? WL_OFF : WL_ONLINE))
 			ret = report.cleanup ? report.cleanup :
 			      report.error ? report.error : -ENETDOWN;
 	}
@@ -1265,10 +1530,37 @@ int wlan_command(int argc, char **argv)
 		if (!ret)
 			show(&report);
 	} else if ((argc == 4 || argc == 5) && !strcmp(argv[2], "connect") &&
-		   (!strcmp(argv[3], "wpa2") || !strcmp(argv[3], "wpa3")) &&
 		   (argc == 4 || !strcmp(argv[4], "internet"))) {
-		ret = connect_station(!strcmp(argv[3], "wpa3"), argc == 5);
+		enum wl_mode mode;
+
+		for (mode = WL_MODE_WPA2; mode < WL_MODE_COUNT; mode++)
+			if (!strcmp(argv[3], wl_mode_name(mode)))
+				break;
+		if (mode == WL_MODE_COUNT)
+			return 2;
+		if (mode == WL_MODE_WPA2_GROUP_TKIP)
+			fputs("WPA2 compatibility: CCMP unicast, legacy TKIP group only.\n", stderr);
+		ret = connect_session(WL_STATION, mode, argc == 5);
+	} else if ((argc == 4 || argc == 5) && !strcmp(argv[2], "ap") &&
+		   !strcmp(argv[3], "start") && (argc == 4 || !strcmp(argv[4], "internet"))) {
+		ret = connect_session(WL_AP, WL_MODE_WPA2, argc == 5);
+	} else if (argc == 4 && !strcmp(argv[2], "direct")) {
+		enum wl_role role;
+
+		if (!strcmp(argv[3], "find"))
+			role = WL_DIRECT_FIND;
+		else if (!strcmp(argv[3], "go"))
+			role = WL_DIRECT_GO;
+		else if (!strcmp(argv[3], "client"))
+			role = WL_DIRECT_CLIENT;
+		else if (!strcmp(argv[3], "join"))
+			role = WL_DIRECT_JOIN;
+		else
+			return 2;
+		ret = connect_session(role, WL_MODE_WPA2, false);
 	} else {
+		if (argc >= 3 && !strcmp(argv[2], "connect"))
+			fputs("usage: phone wifi connect wpa2|wpa3|wpa2-group-tkip [internet]\n", stderr);
 		return 2;
 	}
 	if (ret)

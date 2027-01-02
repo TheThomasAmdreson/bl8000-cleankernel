@@ -149,11 +149,18 @@ int main(void)
     test[2] = "bars";
     assert(!display_cmd(3, test) && last_action == KMS_BARS && !painter_lock);
     assert(!display_cmd(2, test) && last_action == KMS_INFO && !painter_lock);
+    const char *names[] = {"path", "irq", "probe", "mali"};
+    enum kms_action actions[] = {KMS_PATH, KMS_IRQ, KMS_PROBE, KMS_MALI};
+    for (unsigned i=0; i<4; ++i) {
+        test[2] = (char *)names[i];
+        assert(!display_cmd(3, test) && last_action == actions[i] && !painter_lock);
+        assert(display_cmd(4, test) == 2 && !painter_lock);
+    }
     test[2] = "flip";
     kms_error = -ETIMEDOUT;
     assert(display_cmd(3, test) == 1 && last_action == KMS_FLIP && !painter_lock);
     assert(!display_lock && !preview_open && !fb_open);
-    puts("Timed pattern CLI and KMS info/bars/flip lock and dispatch checks passed.");
+    puts("Timed pattern CLI and KMS info/bars/flip/path/irq/probe/mali lock and dispatch checks passed.");
     return 0;
 }
 '''

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Continuous BL8000 scanout is a memory client even when fbcon is idle. */
+#include <linux/atomic.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/init.h>
@@ -27,6 +28,8 @@ struct bl8000_votes {
 };
 
 static struct bl8000_votes display = { .vopp = -1, .clock_error = -ENODEV };
+static atomic_t dvfsrc_read_eagain_logged = ATOMIC_INIT(0);
+static atomic_t dvfsrc_admission_logged = ATOMIC_INIT(0);
 
 /*
  * Image +75c858..+75c8e8 (video), +721108..+7213ec (linear overlay),
@@ -165,7 +168,7 @@ int bl8000_rate_bandwidth(const struct bl8000_panel_mode *mode)
 	struct bl8000_votes *q = &display;
 	struct mt6877_display_status hw;
 	const char *source;
-	u32 srt, hrt;
+	u32 srt, hrt, need_srt, need_hrt, reject = 0;
 	int ret;
 
 	if (q->error || q->clock_error || !q->mm || q->vopp < 1 ||
@@ -185,16 +188,41 @@ int bl8000_rate_bandwidth(const struct bl8000_panel_mode *mode)
 	    DIV_ROUND_UP(hrt, 30) > DIV_ROUND_UP(q->hrt_mbs, 30))
 		return -ERANGE;
 	ret = mt6877_dvfsrc_display_status(&hw);
-	if (ret)
+	need_srt = srt / 100;
+	need_hrt = DIV_ROUND_UP(hrt, 30);
+	if (ret) {
+		if (ret == -EAGAIN &&
+		    atomic_cmpxchg(&dvfsrc_read_eagain_logged, 0, 1) == 0)
+			pr_err("BL8000 DVFSRC admission reject=status-read rc=%d need_srt=%u need_hrt=%u vote_srt=%u vote_hrt=%u vopp=%d\n",
+					   ret, need_srt, need_hrt, q->srt_mbs,
+					   q->hrt_mbs, q->vopp);
 		return ret;
-	if (hw.target || hw.forced ||
-	    hw.vcore_opp < 0 || hw.vcore_opp > q->vopp ||
-	    hw.ddr_opp < 0 || hw.hrt_opp < 0 || hw.ddr_opp > hw.hrt_opp ||
-	    ((hw.request >> 4) & 7) > 4 ||
-	    ((hw.request >> 4) & 7) < 4U - q->vopp ||
-	    hw.srt_units < srt / 100 || hw.srt_units == 0xff ||
-	    hw.hrt_units < DIV_ROUND_UP(hrt, 30) || hw.hrt_units == 0x3ff)
+	}
+	if (hw.target)
+		reject |= BIT(0);
+	if (hw.forced)
+		reject |= BIT(1);
+	if (hw.vcore_opp < 0 || hw.vcore_opp > q->vopp)
+		reject |= BIT(2);
+	if (hw.ddr_opp < 0 || hw.hrt_opp < 0 || hw.ddr_opp > hw.hrt_opp)
+		reject |= BIT(3);
+	if (((hw.request >> 4) & 7) > 4)
+		reject |= BIT(4);
+	if (((hw.request >> 4) & 7) < 4U - q->vopp)
+		reject |= BIT(5);
+	if (hw.srt_units < need_srt || hw.srt_units == 0xff)
+		reject |= BIT(6);
+	if (hw.hrt_units < need_hrt || hw.hrt_units == 0x3ff)
+		reject |= BIT(7);
+	if (reject) {
+		if (atomic_cmpxchg(&dvfsrc_admission_logged, 0, 1) == 0)
+			pr_err("BL8000 DVFSRC admission reject=0x%x target=%u forced=%u vcore=%d/%d request=0x%x req_level=%u ddr=%d hrt=%d srt=%u/%u hrt_units=%u/%u vote_srt=%u vote_hrt=%u\n",
+				   reject, hw.target, hw.forced, hw.vcore_opp,
+				   q->vopp, hw.request, (hw.request >> 4) & 7,
+				   hw.ddr_opp, hw.hrt_opp, hw.srt_units, need_srt,
+				   hw.hrt_units, need_hrt, q->srt_mbs, q->hrt_mbs);
 		return -EAGAIN;
+	}
 	return 0;
 #else
 	return -EOPNOTSUPP;

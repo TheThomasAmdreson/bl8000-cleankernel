@@ -320,23 +320,38 @@ static int touch(const char *op)
 static int usb_meter(void)
 {
 	char buf[512];
-	long error, blocked, temp, uv, ua, online;
+	long blocked, temp, uv, ua, online, elapsed, die, vbus, ibus;
+	int end = 0;
 	int ret = snapshot(METER, buf, sizeof(buf));
 
 	if (ret) {
 		fprintf(stderr, "MT6360 meter unavailable (%d)\n", ret);
 		return 1;
 	}
-	fputs(buf, stdout);
-	if (strncmp(buf, "stage=ok ", 9) || !value(buf, "error=", &error) || error ||
-	    !value(buf, "blocked=", &blocked) || blocked ||
-	    !value(buf, "die_c=", &temp) || !value(buf, "vbus_uv=", &uv) || uv < 0 ||
-	    !value(buf, "ibus_ua=", &ua) || ua < 0 ||
-	    !value(buf, "online=", &online) || (online != 0 && online != 1)) {
-		fputs("No verified measurement. Preserve the stage and error. Do not retry if blocked.\n",
-		      stderr);
+	if (strncmp(buf, "stage=ok ", 9)) {
+		fputs(buf, stdout);
+		if (value(buf, "blocked=", &blocked) && blocked)
+			fputs("ADC restoration unconfirmed. Stop active measurements.\n", stderr);
+		else
+			fputs("No verified measurement. Keep stage, detail, error and cleanup.\n", stderr);
 		return 1;
 	}
+	/* One complete reply from one conversion sequence. Recheck the
+	 * integer scaling locally without rereading the PMU or its limit.
+	 */
+	if (sscanf(buf, "stage=ok error=0 blocked=0 die_c=%ld vbus_uv=%ld "
+		   "ibus_ua=%ld raw_die=%ld raw_vbus=%ld raw_ibus=%ld "
+		   "elapsed_ms=%ld online=%ld%n", &temp, &uv, &ua, &die,
+		   &vbus, &ibus, &elapsed, &online, &end) != 8 ||
+	    strcmp(buf + end, "\n") || strchr(buf, '\n') != buf + end ||
+	    (online != 0 && online != 1) || elapsed < 225 || elapsed >= 1200 ||
+	    die < 1 || die >= 65535 || temp != (die * 105 - 8000) / 100 || temp >= 120 ||
+	    vbus < online || vbus >= 65535 || uv != vbus * 6250 ||
+	    ibus < 0 || ibus >= 65535 || (ua != ibus * 1900 && ua != ibus * 2500)) {
+		fputs("Incomplete or inconsistent MT6360 response. No reading.\n", stderr);
+		return 1;
+	}
+	fputs(buf, stdout);
 	printf("MT6360 die %ld C. Connector temperature unknown.\n", temp);
 	printf("Controller input %.3f V %.1f mA", uv / 1000000.0, ua / 1000.0);
 	if (online)

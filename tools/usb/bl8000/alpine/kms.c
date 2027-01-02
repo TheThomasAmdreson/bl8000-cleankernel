@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Optional local tests for the fixed, CPU-backed BL8000 KMS path. */
+/* Separate tests for the fixed LK copy path and native DSI0 scanout. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <inttypes.h>
+#include "gpu-prime.h"
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -115,7 +118,7 @@ static bool known_mode(const struct drm_mode_modeinfo *m)
 	return wide ? (m->clock == 339927 || m->clock == nominal) : m->clock == 341644;
 }
 
-static int get_output(int fd, uint32_t *connector, struct drm_mode_crtc *crtc)
+static int get_output(int fd, uint32_t *connector, struct drm_mode_crtc *crtc, bool *native)
 {
 	char name[32] = {0};
 	struct drm_version version = { .name_len = sizeof(name) - 1, .name = name };
@@ -129,7 +132,8 @@ static int get_output(int fd, uint32_t *connector, struct drm_mode_crtc *crtc)
 
 	if (ioctl(fd, DRM_IOCTL_VERSION, &version))
 		return -errno;
-	if (version.name_len != strlen("bl8000-lk") || strcmp(name, "bl8000-lk"))
+	*native = version.name_len == strlen("bl8000-mt6877") && !strcmp(name, "bl8000-mt6877");
+	if (!*native && (version.name_len != strlen("bl8000-lk") || strcmp(name, "bl8000-lk")))
 		return -ENODEV;
 	if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res))
 		return -errno;
@@ -152,9 +156,13 @@ static int get_output(int fd, uint32_t *connector, struct drm_mode_crtc *crtc)
 	if (con.connection != 1 || con.count_modes != 1 || con.connector_id != *connector ||
 	    con.connector_type != DRM_MODE_CONNECTOR_DSI || !known_mode(&mode))
 		return -ENOLINK;
-	printf("bl8000-lk DSI %ux%u, table clock %u kHz, CRTC %u, active %u\n",
-	       (unsigned int)mode.hdisplay, (unsigned int)mode.vdisplay,
+	printf("%s DSI %ux%u, table clock %u kHz, CRTC %u, active %u\n",
+	       name, (unsigned int)mode.hdisplay, (unsigned int)mode.vdisplay,
 	       mode.clock, crtc->crtc_id, crtc->mode_valid);
+	if (*native)
+		printf("native_mode=1 hz=%u vfp=%u clock_khz=%u\n",
+		       (unsigned int)mode.vrefresh,
+		       (unsigned int)(mode.vsync_start - BL_H), mode.clock);
 	if (crtc->mode_valid || crtc->fb_id)
 		return -EBUSY;
 	crtc->mode = mode;
@@ -276,7 +284,8 @@ static int stamp(int64_t *us)
  * event during a hold, a duplicate, an unexpected owner or a malformed
  * record is a test failure. Signals never reset the absolute deadline.
  */
-static int wait_flip(int fd, uint32_t crtc_id, uint64_t cookie, int64_t *now)
+static int wait_event(int fd, uint32_t crtc_id, uint64_t cookie, int64_t *now,
+		      uint32_t type, uint32_t *sequence)
 {
 	const int64_t begin = *now;
 	const int64_t deadline = begin + (cookie ? ACK_US : HOLD_US_KMS);
@@ -315,7 +324,7 @@ static int wait_flip(int fd, uint32_t crtc_id, uint64_t cookie, int64_t *now)
 		if (n != (ssize_t)sizeof(event))
 			return -EPROTO;
 		memcpy(&event, data, sizeof(event));
-		if (event.base.type != DRM_EVENT_FLIP_COMPLETE ||
+		if (event.base.type != type ||
 		    event.base.length != sizeof(event) || event.user_data != cookie ||
 		    event.crtc_id != crtc_id || event.tv_usec >= 1000000U)
 			return -EPROTO;
@@ -325,9 +334,21 @@ static int wait_flip(int fd, uint32_t crtc_id, uint64_t cookie, int64_t *now)
 		if (*now >= deadline)
 			return -ETIMEDOUT;
 		when = (int64_t)event.tv_sec * 1000000 + event.tv_usec;
-		return when >= begin && when <= *now ? 0 : -EPROTO;
+		if (when < begin || when > *now)
+			return -EPROTO;
+		if (sequence) {
+			if (!event.sequence || (*sequence && (int32_t)(event.sequence - *sequence) <= 0))
+				return -ESTALE;
+			*sequence = event.sequence;
+		}
+		return 0;
 	}
 	return -EAGAIN;
+}
+
+static int wait_flip(int fd, uint32_t crtc_id, uint64_t cookie, int64_t *now)
+{
+	return wait_event(fd, crtc_id, cookie, now, DRM_EVENT_FLIP_COMPLETE, NULL);
 }
 
 static int alternate(int fd, uint32_t crtc_id, const struct kms_frame *f,
@@ -426,21 +447,26 @@ release:
 	return ret;
 }
 
+#include "kms-native.inc"
+
 int kms_cmd(enum kms_action action)
 {
 	struct drm_mode_crtc crtc = {0};
 	struct stat before, opened;
 	uint32_t connector = 0;
 	unsigned int done = 0;
+	bool native = false;
 	int fd, ret;
 
 	if (geteuid())
 		return -EPERM;
-	if (action != KMS_INFO && action != KMS_BARS && action != KMS_FLIP)
+	if ((unsigned int)action > KMS_MALI)
 		return -EINVAL;
 	ret = check_card(&before);
 	if (ret)
 		return ret;
+	if (action == KMS_PATH || action == KMS_IRQ || action == KMS_PROBE)
+		return native_probe(action);
 	if (action == KMS_FLIP) {
 		uint32_t ignored;
 
@@ -457,15 +483,19 @@ int kms_cmd(enum kms_action action)
 		 opened.st_ino != before.st_ino || !S_ISCHR(opened.st_mode))
 		ret = -ENODEV;
 	else {
-		ret = get_output(fd, &connector, &crtc);
-		if (!ret && action != KMS_INFO)
+		ret = get_output(fd, &connector, &crtc, &native);
+		if (!ret && action != KMS_INFO && native)
+			ret = native_test(fd, connector, &crtc, action);
+		else if (!ret && action == KMS_MALI)
+			ret = -EOPNOTSUPP;
+		else if (!ret && action != KMS_INFO)
 			ret = run_test(fd, connector, &crtc, action == KMS_FLIP, &done);
 		else if (action == KMS_INFO && ret == -EBUSY)
 			ret = 0;
 	}
 	if (close(fd) && !ret)
 		ret = -errno;
-	if (action == KMS_FLIP)
+	if (!native && action == KMS_FLIP)
 		printf("KMS flip %u/%u confirmed (software events, not physical vblank).\n",
 		       done, FRAME_COUNT);
 	if (!ret && action != KMS_INFO)

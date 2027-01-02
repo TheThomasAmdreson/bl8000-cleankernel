@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Synthetic RAM only. No kernel, device, firmware or calibration I/O. */
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint32_t u32;
+typedef uint64_t dma_addr_t;
+typedef uint8_t u_int8_t;
+typedef uint32_t u_int32_t;
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define BUILD_BUG_ON(x) _Static_assert(!(x), #x)
+#define DMA_BIT_MASK(n) ((1ULL << (n)) - 1)
+#define GFP_KERNEL 0
+#define scnprintf snprintf
+#define mutex_lock(p) do { assert(!*(p)); *(p) = 1; } while (0)
+#define mutex_unlock(p) do { assert(*(p)); *(p) = 0; } while (0)
+
+struct HIF_PREALLOC_MEM {
+	dma_addr_t pucRsvMemBase;
+	void *pucRsvMemVirBase;
+	uint64_t u4RsvMemSize;
+	u32 u4Offset;
+};
+struct device { void *dma_mem; };
+struct reserved_mem { void *priv; dma_addr_t base; };
+static struct platform_device { struct device dev; } board, *g_prPlatDev = &board;
+
+/* TYPES */
+
+static unsigned char arena[BL_POOL_SIZE];
+static unsigned char own, other;
+static struct reserved_mem mem = { &own, 0x72000000 };
+static int axi_bind_lock;
+static unsigned int attaches, releases, allocs, frees, binds, checks;
+static unsigned int fail_at, split_at;
+static size_t total;
+static bool bad_dt, bad_mask, attach_failure, no_assignment;
+static bool no_layout, bind_failure, verify_failure;
+static enum bl8000_wlan_stage first;
+
+static const struct reserved_mem *mt6877_emi_wlan_reservation(struct device *dev)
+{
+	assert(dev == &board.dev);
+	return bad_dt ? NULL : &mem;
+}
+
+static int of_reserved_mem_device_init(struct device *dev)
+{
+	assert(dev == &board.dev && !dev->dma_mem);
+	attaches++;
+	if (attach_failure)
+		return -ENOMEM;
+	if (!no_assignment)
+		dev->dma_mem = mem.priv;
+	return 0;
+}
+
+static void of_reserved_mem_device_release(struct device *dev)
+{
+	assert(dev == &board.dev && attaches == releases + 1);
+	assert(!total && (!dev->dma_mem || dev->dma_mem == &own));
+	dev->dma_mem = NULL;
+	releases++;
+}
+
+static int dma_set_mask_and_coherent(struct device *dev, uint64_t mask)
+{
+	assert(dev->dma_mem == &own && mask == 0xffffffffU);
+	return bad_mask ? -EINVAL : 0;
+}
+
+static void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma, int mode)
+{
+	static const u32 wanted[] = { 0x800000, 0x400000, 0x200000, 0x100000, 0x20000 };
+	unsigned int index = allocs - frees;
+	size_t start = total;
+
+	assert(!mode && dev->dma_mem == &own && index < 5 && size == wanted[index]);
+	if (index + 1 == fail_at)
+		return NULL;
+	assert(total + size <= sizeof(arena));
+	*dma = mem.base + start + (index + 1 == split_at ? 4096 : 0);
+	total += size;
+	allocs++;
+	memset(arena + start, 0x51, size);
+	return arena + start;
+}
+
+static void memzero_explicit(void *cpu, size_t size) { memset(cpu, 0, size); }
+
+static void dma_free_coherent(struct device *dev, size_t size, void *cpu, dma_addr_t dma)
+{
+	assert(dev->dma_mem == &own && total >= size && allocs > frees);
+	total -= size;
+	assert(cpu == arena + total && dma == mem.base + total +
+		(allocs - frees == split_at ? 4096 : 0));
+	assert(!arena[total] && !arena[total + size - 1]);
+	frees++;
+}
+
+static int mt6877_emi_bind_wlan(struct device *dev, dma_addr_t dma, size_t bytes)
+{
+	assert(dev->dma_mem == &own && dma == mem.base && bytes == 0xf20000);
+	assert(total == bytes && allocs - frees == 5 && !grMem.u4Offset);
+	binds++;
+	return bind_failure ? -EACCES : 0;
+}
+
+static int bl_pool_layout(void)
+{
+	assert(binds && total == BL_POOL_SIZE);
+	grMem.u4Offset = 0x18000;
+	return no_layout ? -ENOSPC : 0;
+}
+
+static int mt6877_emi_verify_wlan(struct device *dev, dma_addr_t dma, size_t bytes)
+{
+	assert(dev->dma_mem == &own && dma == mem.base && bytes == 0xf20000);
+	assert(grMem.u4Offset && binds && total == bytes);
+	checks++;
+	return verify_failure ? -ESTALE : 0;
+}
+
+static int mt6877_emi_wlan_status(char *buf, size_t size)
+{
+	assert(axi_bind_lock);
+	return snprintf(buf, size, "wlan_emi=mock\n");
+}
+
+static void bl8000_wlan_stage(enum bl8000_wlan_stage n) { assert(n); }
+static int bl8000_wlan_fail(enum bl8000_wlan_stage n, int rc)
+{
+	assert(rc < 0);
+	if (!first)
+		first = n;
+	return rc;
+}
+
+/* LIFETIME */
+
+static void fresh(bool platform)
+{
+	assert(!axi_bind_lock && !pool_attached && !total && allocs == frees);
+	board.dev.dma_mem = platform ? &own : NULL;
+	attaches = releases = allocs = frees = binds = checks = 0;
+	fail_at = split_at = 0;
+	bad_dt = bad_mask = attach_failure = no_assignment = false;
+	no_layout = bind_failure = verify_failure = false;
+	first = BL_WLAN_IDLE;
+}
+
+static void verify_lifetime(bool platform)
+{
+	struct device *dev = &board.dev;
+	char status[256];
+
+	fresh(platform);
+	for (unsigned int cycle = 1; cycle <= 2; cycle++) {
+		assert(!bl_pool_alloc(dev));
+		assert(pool_attached == (platform ? BL_POOL_PLATFORM : BL_POOL_DRIVER));
+		assert(attaches == (platform ? 0 : cycle));
+		assert(bl8000_wlan_memory_status(status, sizeof(status)) > 0);
+		assert(strstr(status, platform ? " pool=platform chunks=5\n" :
+				     " pool=driver chunks=5\n"));
+		assert(bl_pool_attach(dev, &mem) == -EBUSY);
+		assert(!bl_pool_verify() && !bl_pool_verify());
+		chunks[4].dma++;
+		assert(bl_pool_verify() == -ESTALE);
+		chunks[4].dma--;
+		verify_failure = true;
+		assert(bl_pool_verify() == -ESTALE);
+		verify_failure = false;
+		assert(binds == cycle && checks == 3 * cycle);
+		bl_pool_free(dev);
+		bl_pool_free(dev);
+		assert(dev->dma_mem == (platform ? &own : NULL));
+		assert(!total && allocs == frees && allocs == cycle * 5);
+		assert(attaches == releases && bl_pool_verify() == -ESTALE);
+		assert(bl8000_wlan_memory_status(status, sizeof(status)) > 0);
+		assert(strstr(status, " pool=none chunks=0\n"));
+	}
+	for (unsigned int i = 1; i <= 5; i++) {
+		fresh(platform);
+		fail_at = i;
+		assert(bl_pool_alloc(dev) == -ENOMEM && first == BL_WLAN_POOL_ALLOC);
+		assert(allocs == i - 1 && frees == allocs && !binds && attaches == releases);
+		assert(dev->dma_mem == (platform ? &own : NULL));
+		fresh(platform);
+		split_at = i;
+		assert(bl_pool_alloc(dev) == -ERANGE && first == BL_WLAN_POOL_ALLOC);
+		assert(allocs == i && frees == allocs && !binds && attaches == releases);
+	}
+	fresh(platform);
+	bad_dt = true;
+	assert(bl_pool_alloc(dev) == -EINVAL && first == BL_WLAN_POOL_RESERVE);
+	assert(!attaches && !allocs);
+	fresh(platform);
+	bad_mask = true;
+	assert(bl_pool_alloc(dev) == -EINVAL && first == BL_WLAN_POOL_ALLOC);
+	assert(!allocs && !binds && attaches == releases);
+	fresh(platform);
+	bind_failure = true;
+	assert(bl_pool_alloc(dev) == -EACCES && first == BL_WLAN_POOL_BIND);
+	assert(frees == 5 && attaches == releases);
+	fresh(platform);
+	no_layout = true;
+	assert(bl_pool_alloc(dev) == -ENOSPC && first == BL_WLAN_POOL_LAYOUT);
+	assert(frees == 5 && attaches == releases);
+}
+
+static void rejected(void)
+{
+	fresh(false);
+	board.dev.dma_mem = &other;
+	assert(bl_pool_alloc(&board.dev) == -EBUSY && first == BL_WLAN_POOL_ATTACH);
+	assert(!allocs && !attaches && !releases && board.dev.dma_mem == &other);
+	fresh(true);
+	mem.priv = NULL;
+	assert(bl_pool_alloc(&board.dev) == -EBUSY && !attaches && !releases);
+	mem.priv = &own;
+	fresh(false);
+	attach_failure = true;
+	assert(bl_pool_alloc(&board.dev) == -ENOMEM && !releases && !allocs);
+	fresh(false);
+	no_assignment = true;
+	assert(bl_pool_alloc(&board.dev) == -ENODEV && releases == 1 && !allocs);
+}
+
+/* REGISTERS */
+
+#define BIT(n) (1U << (n))
+#define BITS(lo,hi) (BIT((hi)+1)-BIT(lo))
+static void trace_log(const char *format, ...) { assert(format); }
+#define DBGLOG(module, level, ...) trace_log(__VA_ARGS__)
+struct BUS_INFO { u32 u4DmaMask; };
+struct test_chip { struct BUS_INFO *bus_info; };
+struct ADAPTER { struct test_chip *chip_info; };
+struct GLUE_INFO { struct ADAPTER *prAdapter; };
+static struct BUS_INFO bus = { 32 };
+static struct test_chip chip = { &bus };
+static struct ADAPTER adapter = { &chip };
+static struct GLUE_INFO glue = { &adapter };
+static struct trace_row { u32 offset, word; } writes[32];
+static unsigned int written;
+
+static void record_write(struct ADAPTER *ad, u32 addr, u32 word)
+{
+	assert(ad == &adapter && addr >= 0x7c024000 && addr < 0x7c025000);
+	assert(written < ARRAY_SIZE(writes));
+	writes[written++] = (struct trace_row){ addr - 0x7c024000, word };
+}
+
+static u32 record_read(struct ADAPTER *ad, u32 addr)
+{
+	assert(ad == &adapter && addr >= 0x7c024000 && addr < 0x7c025000);
+	switch (addr - 0x7c024000) {
+	case 0x204: return 0;
+	case 0x208: return BIT(15);
+	case 0x260: return 0x2345abcd;
+	case 0x298: return 0;
+	default: assert(false); return 0;
+	}
+}
+
+#define HAL_MCR_RD(ad,addr,dst) (*(dst) = record_read(ad, addr))
+#define HAL_MCR_WR(ad,addr,v) record_write(ad, addr, v)
+static void asicConnac2xWfdmaControl(struct GLUE_INFO *g, unsigned dma, unsigned on)
+{
+	assert(g == &glue && !dma && on <= 1);
+}
+static u32 asicConnac2xWfdmaCfgAddrGet(struct GLUE_INFO *g, unsigned dma)
+{
+	assert(g == &glue && !dma);
+	return 0x7c024208;
+}
+
+/* DMA */
+
+static void check_write(unsigned int index, u32 offset, u32 word)
+{
+	assert(index < written && writes[index].offset == offset && writes[index].word == word);
+}
+
+static void check_dma(void)
+{
+	/* Ordered V10/EEA writes from wlan_drv_gen4m.ko .text+163bdc..163d20. */
+	static const u32 order[] = {
+		0x680, 0x688, 0x68c, 0x690, 0x694, 0x684, 0x698, 0x69c, 0x6a0, 0x6a4,
+		0x600, 0x604, 0x608, 0x640, 0x644, 0x620, 0x624, 0x628, 0x648, 0x64c
+	};
+
+	written = 0;
+	soc5_0asicConnac2xWfdmaManualPrefetch(&glue);
+	assert(written == 24);
+	check_write(0, 0x208, 0);
+	for (unsigned int i = 0; i < ARRAY_SIZE(order); i++)
+		check_write(i + 1, order[i], (i << 22) | 4U);
+	check_write(21, 0x298, 0x3c2);
+	check_write(22, 0x20c, UINT32_MAX);
+	check_write(23, 0x280, UINT32_MAX);
+	written = 0;
+	soc5_0asicConnac2xWpdmaConfig(&glue, 0, true);
+	assert(written == 2);
+	check_write(0, 0x22c, 0x2cc0007d);
+	check_write(1, 0x2e8, 0xf14);
+	written = 0;
+	soc5_0asicConnac2xWpdmaConfig(&glue, 1, true);
+	assert(written == 4);
+	check_write(0, 0x228, 0x2cc0007d);
+	check_write(1, 0x208, BIT(15) | 5U);
+	check_write(2, 0x260, 0x03450004);
+	check_write(3, 0x2e8, 0xf14);
+}
+
+int main(void)
+{
+	verify_lifetime(true);
+	verify_lifetime(false);
+	rejected();
+	check_dma();
+	puts("BL8000 AXI pool ownership, unwind and WFDMA write sequence OK");
+	return 0;
+}

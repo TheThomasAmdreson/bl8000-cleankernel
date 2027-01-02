@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Optional offline check for the bench host. No sockets or radio access. */
+#include <assert.h>
+#include "guard.h"
+
+#define PEER "02:00:00:00:00:01"
+#define IFACE "02:00:00:00:00:02"
+#define LOCAL "02:00:00:00:00:03"
+#define NEG "<3>P2P-GO-NEG-SUCCESS role="
+#define CHANNEL " freq=2437 ht40=0 peer_dev=" PEER " peer_iface=" IFACE
+#define PAIR CHANNEL " wps_method=PBC"
+#define GROUP "<3>P2P-GROUP-STARTED wlan0 "
+#define META " ssid=\"DIRECT-XY\" freq=2437 passphrase=\"PRIVATE_TOKEN\" go_dev_addr="
+#define STATUS "freq=2437\nssid=PRIVATE_TOKEN\nid=0\nmode="
+#define PSK "\npairwise_cipher=CCMP\ngroup_cipher=CCMP\nkey_mgmt=WPA2-PSK\nwpa_state=COMPLETED\n"
+#define DRIVER "ifindex=27\nifname=wlan0\nbrname=\n"
+#define BEACON "device_ap_sme=1\nbeacon_set=1\n"
+
+static void access_point(void)
+{
+	struct wl_role_report r = { .kind = WL_AP };
+	struct wl_progress p = {};
+	char ap[] = STATUS "AP" PSK;
+	char station[] = STATUS "station" PSK;
+	char second[] = STATUS "AP" PSK "mode=AP\n";
+	char tkip[] = STATUS "AP\npairwise_cipher=CCMP\ngroup_cipher=TKIP\n"
+		"key_mgmt=WPA2-PSK\nwpa_state=COMPLETED\n";
+	char open[] = STATUS "AP\nkey_mgmt=NONE\nwpa_state=COMPLETED\n";
+	char other[] = "freq=2462\nid=0\nmode=AP" PSK;
+
+	assert(role_status(&r, &p, ap) == 1 && p.verified);
+	assert(role_status(&r, &p, station) < 0);
+	assert(role_status(&r, &p, second) < 0);
+	assert(role_status(&r, &p, tkip) < 0);
+	assert(role_status(&r, &p, open) < 0);
+	assert(role_status(&r, &p, other) < 0);
+	assert(role_driver(DRIVER BEACON, WL_AP, 27));
+	assert(!role_driver(DRIVER BEACON, WL_AP, 26));
+	assert(!role_driver(DRIVER "beacon_set=1\n", WL_AP, 27));
+	assert(!role_driver(DRIVER BEACON "brname=br0\n", WL_AP, 27));
+	assert(!role_driver(DRIVER BEACON "ifname=wlan1\n", WL_AP, 27));
+}
+
+static void group_owner(void)
+{
+	struct wl_role_report r = { .kind = WL_DIRECT_GO };
+	struct wl_direct d = { .peer = PEER };
+	struct wl_progress p = {};
+	char state[] = STATUS "P2P GO" PSK;
+
+	assert(role_event(&d, &r, NEG "client" PAIR) < 0);
+	assert(role_event(&d, &r, NEG "GO" CHANNEL " wps_method=Display") < 0);
+	assert(role_event(&d, &r, GROUP "GO" META LOCAL) < 0);
+	assert(!role_event(&d, &r, NEG "GO" PAIR));
+	assert(r.negotiated && !r.group);
+	assert(role_event(&d, &r, GROUP "client" META PEER) < 0);
+	assert(!role_event(&d, &r, GROUP "GO" META LOCAL));
+	assert(r.group && !r.authorized);
+	assert(role_status(&r, &p, state) == 0 && !p.verified);
+	assert(role_event(&d, &r, "<3>AP-STA-CONNECTED " LOCAL) < 0);
+	assert(role_event(&d, &r, "<3>AP-STA-CONNECTED " IFACE " p2p_dev_addr=" LOCAL) < 0);
+	assert(!role_event(&d, &r, "<3>AP-STA-CONNECTED " IFACE " p2p_dev_addr=" PEER));
+	assert(role_status(&r, &p, state) == 1 && r.authorized && p.verified);
+	assert(role_driver(DRIVER BEACON, r.kind, 27));
+	assert(role_authorized(&d, IFACE "\nflags=[AUTH][ASSOC][AUTHORIZED][HT]\n"));
+	assert(!role_authorized(&d, IFACE "\nflags=[AUTH][ASSOC]\nname=[AUTHORIZED]\n"));
+	assert(!role_authorized(&d, LOCAL "\nflags=[AUTH][ASSOC][AUTHORIZED]\n"));
+	assert(role_event(&d, &r, "<3>AP-STA-DISCONNECTED " IFACE) < 0);
+}
+
+static void direct_client(void)
+{
+	struct wl_role_report r = { .kind = WL_DIRECT_CLIENT };
+	struct wl_direct d = { .peer = PEER };
+	struct wl_progress p = {};
+	char client[] = STATUS "station" PSK;
+	char other[] = STATUS "AP" PSK;
+
+	assert(!role_event(&d, &r, "<3>P2P-DEVICE-FOUND " PEER " name='P2P-GROUP-STARTED wlan0 client'"));
+	assert(!r.group && !r.negotiated);
+	assert(!role_event(&d, &r, NEG "client" PAIR));
+	assert(role_status(&r, &p, client) == 0);
+	assert(role_event(&d, &r, "<3>P2P-GROUP-STARTED p2p-wlan0-0 client" META PEER) < 0);
+	assert(role_event(&d, &r, GROUP "client" META PEER " go_dev_addr=" LOCAL) < 0);
+	assert(!role_event(&d, &r, GROUP "client" META PEER));
+	assert(role_status(&r, &p, client) == 1 && p.verified);
+	assert(role_status(&r, &p, other) < 0);
+	assert(role_driver(DRIVER "associated=1\n", r.kind, 27));
+	assert(!role_driver(DRIVER "associated=0\n", r.kind, 27));
+	assert(role_bssid(&d, DRIVER "bssid=" IFACE "\n"));
+	assert(!role_bssid(&d, DRIVER "bssid=" LOCAL "\n"));
+	assert(role_event(&d, &r, "<3>P2P-GROUP-REMOVED wlan0 client") < 0);
+	r = (struct wl_role_report){ .kind = WL_DIRECT_JOIN };
+	d = (struct wl_direct){ .peer = PEER };
+	assert(role_event(&d, &r, NEG "client" PAIR) < 0);
+	assert(!role_event(&d, &r, GROUP "client" META PEER));
+	assert(r.group && !r.negotiated);
+	assert(role_bssid(&d, DRIVER "bssid=" IFACE "\n"));
+	assert(!role_bssid(&d, DRIVER "bssid=" LOCAL "\n"));
+	assert(role_event(&d, &r, "<3>WPS-OVERLAP-DETECTED ") < 0);
+}
+
+int main(void)
+{
+	assert(role_address(PEER));
+	assert(!role_address("00:00:00:00:00:00"));
+	assert(!role_address("01:00:00:00:00:01"));
+	assert(!role_address("02:00:00:00:00"));
+	assert(!role_address("02:00:00:00:00:0z"));
+	assert(!role_address(PEER "x"));
+	access_point();
+	group_owner();
+	direct_client();
+	puts("BL8000 AP and Direct role parser checks passed");
+	return 0;
+}

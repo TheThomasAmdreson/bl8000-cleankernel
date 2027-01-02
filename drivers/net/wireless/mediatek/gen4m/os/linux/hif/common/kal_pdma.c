@@ -76,6 +76,7 @@
 
 #include "precomp.h"
 #include "bl8000_wlan.h"
+#include <linux/soc/mediatek/mt6877-emi.h>
 
 #include <linux/mm.h>
 #include <asm/memory.h>
@@ -327,7 +328,17 @@ u_int8_t kalDevPortRead(IN struct GLUE_INFO *prGlueInfo,
 	IN uint16_t u2Port, IN uint32_t u4Len,
 	OUT uint8_t *pucBuf, IN uint32_t u4ValidOutBufSize)
 {
-	struct ADAPTER *prAdapter = NULL;
+	return bl8000_wlan_read_port(prGlueInfo, u2Port, u4Len, pucBuf,
+				     u4ValidOutBufSize, NULL);
+}
+
+/* The descriptor holds the number of bytes delivered by DMA. It is
+ * replaced by the ring capacity on return. Preserve the former for
+ * synchronous responses without observing or consuming a second entry.
+ */
+u8 bl8000_wlan_read_port(struct GLUE_INFO *prGlueInfo, u16 u2Port, u32 u4Len,
+			 u8 *pucBuf, u32 u4ValidOutBufSize, u32 *received)
+{
 	struct GL_HIF_INFO *prHifInfo = NULL;
 	struct HIF_MEM_OPS *prMemOps;
 	struct RTMP_RX_RING *prRxRing;
@@ -336,14 +347,19 @@ u_int8_t kalDevPortRead(IN struct GLUE_INFO *prGlueInfo,
 	struct RTMP_DMABUF *prDmaBuf;
 	u_int8_t fgRet = TRUE;
 	uint32_t u4CpuIdx = 0;
+	u32 copied = 0;
 
-	ASSERT(prGlueInfo);
-	ASSERT(pucBuf);
-	ASSERT(u4Len <= u4ValidOutBufSize);
+	if (received)
+		*received = 0;
+	if (mt6877_emi_wlan_faulted() ||
+	    !prGlueInfo || !prGlueInfo->prAdapter || !pucBuf || !u4Len ||
+	    u4Len > u4ValidOutBufSize)
+		return FALSE;
 
-	prAdapter = prGlueInfo->prAdapter;
 	prHifInfo = &prGlueInfo->rHifInfo;
 	prMemOps = &prHifInfo->rMemOps;
+	if (!prMemOps->copyEvent || u2Port >= ARRAY_SIZE(prHifInfo->RxRing))
+		return FALSE;
 	prRxRing = &prHifInfo->RxRing[u2Port];
 
 	if (!kalDevRegRead(prGlueInfo, prRxRing->hw_cidx_addr,
@@ -367,6 +383,7 @@ u_int8_t kalDevPortRead(IN struct GLUE_INFO *prGlueInfo,
 		return FALSE;
 	}
 
+	dma_rmb();
 	if (pRxD->LastSec0 == 0 || prRxRing->fgRxSegPkt) {
 		/* Rx segmented packet */
 		DBGLOG(HAL, WARN,
@@ -384,7 +401,8 @@ u_int8_t kalDevPortRead(IN struct GLUE_INFO *prGlueInfo,
 		goto skip;
 	}
 
-	if (!pRxD->SDLen0 || pRxD->SDLen0 > u4Len) {
+	copied = pRxD->SDLen0;
+	if (!copied || copied > u4Len) {
 		fgRet = FALSE;
 		DBGLOG(HAL, WARN,
 			"Skip Rx packet, SDL0[%u] > SwRfb max len[%u]\n",
@@ -393,9 +411,8 @@ u_int8_t kalDevPortRead(IN struct GLUE_INFO *prGlueInfo,
 	}
 
 	prDmaBuf = &pRxCell->DmaBuf;
-	if (prMemOps->copyEvent &&
-	    !prMemOps->copyEvent(prHifInfo, pRxCell, pRxD,
-				 prDmaBuf, pucBuf, u4Len)) {
+	if (!prMemOps->copyEvent(prHifInfo, pRxCell, pRxD,
+				 prDmaBuf, pucBuf, u4Len) || pRxD->SDLen0 != copied) {
 		ASSERT(0);
 		return FALSE;
 	}
@@ -412,11 +429,14 @@ skip:
 	pRxD->DMADONE = 0;
 
 	prRxRing->RxCpuIdx = u4CpuIdx;
-	kalDevRegWrite(prGlueInfo, prRxRing->hw_cidx_addr, prRxRing->RxCpuIdx);
+	if (!kalDevRegWrite(prGlueInfo, prRxRing->hw_cidx_addr, prRxRing->RxCpuIdx))
+		return FALSE;
 	prRxRing->fgIsDumpLog = false;
 
 	GLUE_INC_REF_CNT(prGlueInfo->prAdapter->rHifStats.u4EventRxCount);
 
+	if (received && fgRet)
+		*received = copied;
 	return fgRet;
 }
 
@@ -450,6 +470,9 @@ kalDevPortWrite(IN struct GLUE_INFO *prGlueInfo,
 	ASSERT(pucBuf);
 	ASSERT(u4Len <= u4ValidInBufSize);
 
+	if (mt6877_emi_wlan_faulted() || !prGlueInfo || !pucBuf || !u4Len ||
+	    u4Len > u4ValidInBufSize || u2Port >= NUM_OF_TX_RING)
+		return FALSE;
 	prHifInfo = &prGlueInfo->rHifInfo;
 	prMemOps = &prHifInfo->rMemOps;
 	prTxRing = &prHifInfo->TxRing[u2Port];
@@ -501,7 +524,8 @@ kalDevPortWrite(IN struct GLUE_INFO *prGlueInfo,
 	prTxRing->u4UsedCnt++;
 
 	dma_wmb();
-	if (!kalDevRegWrite(prGlueInfo, prTxRing->hw_cidx_addr, prTxRing->TxCpuIdx))
+	if (mt6877_emi_wlan_faulted() ||
+	    !kalDevRegWrite(prGlueInfo, prTxRing->hw_cidx_addr, prTxRing->TxCpuIdx))
 		return FALSE;
 
 	GLUE_INC_REF_CNT(prGlueInfo->prAdapter->rHifStats.u4CmdTxCount);

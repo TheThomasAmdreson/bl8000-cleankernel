@@ -3169,6 +3169,18 @@ void rlmProcessBcn(struct ADAPTER *prAdapter, struct SW_RFB *prSwRfb,
 							u2IELength);
 				}
 			}
+			else if (prAdapter->fgIsP2PRegistered &&
+				 (prBssInfo->eCurrentOPMode ==
+					  OP_MODE_ACCESS_POINT ||
+				  prBssInfo->eCurrentOPMode ==
+					  OP_MODE_P2P_DEVICE)) {
+				/* AP scan to check if 20/40M bandwidth is
+				 * permitted
+				 */
+				rlmRecBcnFromNeighborForClient(
+					prAdapter, prBssInfo, prSwRfb, pucIE,
+					u2IELength);
+			}
 			else if (prBssInfo->eCurrentOPMode == OP_MODE_IBSS) {
 				/* To do: Nothing */
 				/* To do: Ad-hoc */
@@ -3653,6 +3665,229 @@ void rlmSyncOperationParams(struct ADAPTER *prAdapter,
 
 /*----------------------------------------------------------------------------*/
 /*!
+ * \brief This function should be invoked after judging successful association.
+ *
+ * \param[in]
+ *
+ * \return none
+ */
+/*----------------------------------------------------------------------------*/
+void rlmProcessAssocReq(struct ADAPTER *prAdapter, struct SW_RFB *prSwRfb,
+			uint8_t *pucIE, uint16_t u2IELength)
+{
+	struct BSS_INFO *prBssInfo;
+	struct STA_RECORD *prStaRec;
+	uint16_t u2Offset;
+	struct IE_HT_CAP *prHtCap;
+	struct IE_VHT_CAP *prVhtCap = NULL;
+	struct IE_OP_MODE_NOTIFICATION
+		*prOPModeNotification; /* Operation Mode Notification */
+	u_int8_t fgHasOPModeIE = FALSE;
+
+	ASSERT(prAdapter);
+	ASSERT(prSwRfb);
+	ASSERT(pucIE);
+
+	prStaRec = cnmGetStaRecByIndex(prAdapter, prSwRfb->ucStaRecIdx);
+	if (!prStaRec)
+		return;
+	ASSERT(prStaRec->ucBssIndex <= prAdapter->ucHwBssIdNum);
+
+	prBssInfo = prAdapter->aprBssInfo[prStaRec->ucBssIndex];
+
+	IE_FOR_EACH(pucIE, u2IELength, u2Offset)
+	{
+		switch (IE_ID(pucIE)) {
+		case ELEM_ID_HT_CAP:
+			if (!RLM_NET_IS_11N(prBssInfo) ||
+			    IE_LEN(pucIE) != (sizeof(struct IE_HT_CAP) - 2))
+				break;
+			prHtCap = (struct IE_HT_CAP *)pucIE;
+			prStaRec->ucMcsSet =
+				prHtCap->rSupMcsSet.aucRxMcsBitmask[0];
+			prStaRec->fgSupMcs32 =
+				(prHtCap->rSupMcsSet.aucRxMcsBitmask[32 / 8] &
+				 BIT(0))
+					? TRUE
+					: FALSE;
+
+			kalMemCopy(
+				prStaRec->aucRxMcsBitmask,
+				prHtCap->rSupMcsSet.aucRxMcsBitmask,
+				/*SUP_MCS_RX_BITMASK_OCTET_NUM */
+				sizeof(prStaRec->aucRxMcsBitmask));
+
+			prStaRec->u2HtCapInfo = prHtCap->u2HtCapInfo;
+
+			/* Set Short LDPC Tx capability */
+			if (IS_FEATURE_FORCE_ENABLED(
+				    prAdapter->rWifiVar.ucTxLdpc))
+				prStaRec->u2HtCapInfo |= HT_CAP_INFO_LDPC_CAP;
+			else if (IS_FEATURE_DISABLED(
+					 prAdapter->rWifiVar.ucTxLdpc))
+				prStaRec->u2HtCapInfo &= ~HT_CAP_INFO_LDPC_CAP;
+
+			/* Set STBC Tx capability */
+			if (IS_FEATURE_FORCE_ENABLED(
+				    prAdapter->rWifiVar.ucTxStbc))
+				prStaRec->u2HtCapInfo |= HT_CAP_INFO_TX_STBC;
+			else if (IS_FEATURE_DISABLED(
+					 prAdapter->rWifiVar.ucTxStbc))
+				prStaRec->u2HtCapInfo &= ~HT_CAP_INFO_TX_STBC;
+			/* Set Short GI Tx capability */
+			if (IS_FEATURE_FORCE_ENABLED(
+				    prAdapter->rWifiVar.ucTxShortGI)) {
+				prStaRec->u2HtCapInfo |=
+					HT_CAP_INFO_SHORT_GI_20M;
+				prStaRec->u2HtCapInfo |=
+					HT_CAP_INFO_SHORT_GI_40M;
+			} else if (IS_FEATURE_DISABLED(
+					   prAdapter->rWifiVar.ucTxShortGI)) {
+				prStaRec->u2HtCapInfo &=
+					~HT_CAP_INFO_SHORT_GI_20M;
+				prStaRec->u2HtCapInfo &=
+					~HT_CAP_INFO_SHORT_GI_40M;
+			}
+
+			/* Set HT Greenfield Tx capability */
+			if (IS_FEATURE_FORCE_ENABLED(
+				    prAdapter->rWifiVar.ucTxGf))
+				prStaRec->u2HtCapInfo |= HT_CAP_INFO_HT_GF;
+			else if (IS_FEATURE_DISABLED(
+					 prAdapter->rWifiVar.ucTxGf))
+				prStaRec->u2HtCapInfo &= ~HT_CAP_INFO_HT_GF;
+
+			prStaRec->ucAmpduParam = prHtCap->ucAmpduParam;
+			prStaRec->u2HtExtendedCap = prHtCap->u2HtExtendedCap;
+			prStaRec->u4TxBeamformingCap =
+				prHtCap->u4TxBeamformingCap;
+			prStaRec->ucAselCap = prHtCap->ucAselCap;
+			break;
+
+		case ELEM_ID_RESERVED:
+			if (IE_ID_EXT(pucIE) == ELEM_EXT_ID_HE_CAP)
+				heRlmRecHeCapInfo(prAdapter, prStaRec, pucIE);
+			break;
+
+		case ELEM_ID_VHT_CAP:
+			if (!RLM_NET_IS_11AC(prBssInfo) ||
+			    IE_LEN(pucIE) != (sizeof(struct IE_VHT_CAP) - 2))
+				break;
+
+			prVhtCap = (struct IE_VHT_CAP *)pucIE;
+
+			prStaRec->u4VhtCapInfo = prVhtCap->u4VhtCapInfo;
+
+			/* Set Tx LDPC capability */
+			if (IS_FEATURE_FORCE_ENABLED(
+				    prAdapter->rWifiVar.ucTxLdpc))
+				prStaRec->u4VhtCapInfo |= VHT_CAP_INFO_RX_LDPC;
+			else if (IS_FEATURE_DISABLED(
+					 prAdapter->rWifiVar.ucTxLdpc))
+				prStaRec->u4VhtCapInfo &= ~VHT_CAP_INFO_RX_LDPC;
+
+			/* Set Tx STBC capability */
+			if (IS_FEATURE_FORCE_ENABLED(
+				    prAdapter->rWifiVar.ucTxStbc))
+				prStaRec->u4VhtCapInfo |= VHT_CAP_INFO_TX_STBC;
+			else if (IS_FEATURE_DISABLED(
+					 prAdapter->rWifiVar.ucTxStbc))
+				prStaRec->u4VhtCapInfo &= ~VHT_CAP_INFO_TX_STBC;
+
+			/* Set Tx TXOP PS capability */
+			if (IS_FEATURE_FORCE_ENABLED(
+				    prAdapter->rWifiVar.ucTxopPsTx))
+				prStaRec->u4VhtCapInfo |=
+					VHT_CAP_INFO_VHT_TXOP_PS;
+			else if (IS_FEATURE_DISABLED(
+					 prAdapter->rWifiVar.ucTxopPsTx))
+				prStaRec->u4VhtCapInfo &=
+					~VHT_CAP_INFO_VHT_TXOP_PS;
+
+			/* Set Tx Short GI capability */
+			if (IS_FEATURE_FORCE_ENABLED(
+				    prAdapter->rWifiVar.ucTxShortGI)) {
+				prStaRec->u4VhtCapInfo |=
+					VHT_CAP_INFO_SHORT_GI_80;
+				prStaRec->u4VhtCapInfo |=
+					VHT_CAP_INFO_SHORT_GI_160_80P80;
+			} else if (IS_FEATURE_DISABLED(
+					   prAdapter->rWifiVar.ucTxShortGI)) {
+				prStaRec->u4VhtCapInfo &=
+					~VHT_CAP_INFO_SHORT_GI_80;
+				prStaRec->u4VhtCapInfo &=
+					~VHT_CAP_INFO_SHORT_GI_160_80P80;
+			}
+
+			prStaRec->u2VhtRxMcsMap =
+				prVhtCap->rVhtSupportedMcsSet.u2RxMcsMap;
+
+			prStaRec->u2VhtRxMcsMapAssoc =
+				prStaRec->u2VhtRxMcsMap;
+
+			prStaRec->u2VhtRxHighestSupportedDataRate =
+				prVhtCap->rVhtSupportedMcsSet
+					.u2RxHighestSupportedDataRate;
+			prStaRec->u2VhtTxMcsMap =
+				prVhtCap->rVhtSupportedMcsSet.u2TxMcsMap;
+			prStaRec->u2VhtTxHighestSupportedDataRate =
+				prVhtCap->rVhtSupportedMcsSet
+					.u2TxHighestSupportedDataRate;
+
+			/* Set initial value of VHT OP mode */
+			prStaRec->ucVhtOpMode = 0;
+			prStaRec->ucVhtOpMode |=
+				rlmGetOpModeBwByVhtAndHtOpInfo(prBssInfo);
+			prStaRec->ucVhtOpMode |=
+				((rlmGetSupportRxNssInVhtCap(prVhtCap) - 1)
+				 << VHT_OP_MODE_RX_NSS_OFFSET) &
+				VHT_OP_MODE_RX_NSS;
+
+			break;
+		case ELEM_ID_OP_MODE:
+			if (!RLM_NET_IS_11AC(prBssInfo) ||
+			    IE_LEN(pucIE) !=
+				    (sizeof(struct IE_OP_MODE_NOTIFICATION) -
+				     2))
+				break;
+			prOPModeNotification =
+				(struct IE_OP_MODE_NOTIFICATION *)pucIE;
+
+			if ((prOPModeNotification->ucOpMode &
+			     VHT_OP_MODE_RX_NSS_TYPE) !=
+			    VHT_OP_MODE_RX_NSS_TYPE) {
+				fgHasOPModeIE = TRUE;
+
+				/* Check BIT(2) is BW80P80_160.
+				 * Refactor ucOpMode with ucVhtOpMode format.
+				 */
+				if (prOPModeNotification->ucOpMode &
+					VHT_OP_MODE_CHANNEL_WIDTH_80P80_160) {
+					prOPModeNotification->ucOpMode &=
+					~(VHT_OP_MODE_CHANNEL_WIDTH |
+					VHT_OP_MODE_CHANNEL_WIDTH_80P80_160);
+
+					prOPModeNotification->ucOpMode |=
+					(VHT_OP_MODE_CHANNEL_WIDTH_160_80P80 &
+					VHT_OP_MODE_CHANNEL_WIDTH);
+				}
+			}
+
+			break;
+
+		default:
+			break;
+		} /* end of switch */
+	}	 /* end of IE_FOR_EACH */
+	/*Fill by OP Mode IE after completing parsing all IE to make sure it
+	 * won't be overwrite
+	 */
+	if (fgHasOPModeIE == TRUE)
+		prStaRec->ucVhtOpMode = prOPModeNotification->ucOpMode;
+}
+
+/*----------------------------------------------------------------------------*/
+/*!
  * \brief It is for both STA and AP modes
  *
  * \param[in]
@@ -3666,6 +3901,9 @@ void rlmBssInitForAPandIbss(struct ADAPTER *prAdapter,
 	ASSERT(prAdapter);
 	ASSERT(prBssInfo);
 
+	if (prAdapter->fgIsP2PRegistered &&
+	    prBssInfo->eCurrentOPMode == OP_MODE_ACCESS_POINT)
+		rlmBssInitForAP(prAdapter, prBssInfo);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -5362,8 +5600,8 @@ rlmChangeOperationMode(
 		}
 
 		if (RLM_NET_IS_11AC(prBssInfo)
-			|| RLM_NET_IS_11AX(prBssInfo)
-			&& (fgIsChangeBw || fgIsChangeRxNss)) {
+			|| (RLM_NET_IS_11AX(prBssInfo)
+			    && (fgIsChangeBw || fgIsChangeRxNss))) {
 			if (prBssInfo->pfOpChangeHandler)
 				prBssInfo->aucOpModeChangeState
 					[OP_NOTIFY_TYPE_VHT_NSS_BW] =

@@ -26,6 +26,27 @@
 
 #include "bl8000-scanout.h"
 
+#ifdef CONFIG_DRM_BL8000_NATIVE
+#include <linux/interrupt.h>
+#include <linux/irq.h>
+#include <linux/irqdomain.h>
+#include <linux/jiffies.h>
+#include <linux/of_irq.h>
+#include <linux/soc/mediatek/bl8000-dsi-irq.h>
+#include <linux/soc/mediatek/bl8000-gce.h>
+#include <linux/soc/mediatek/bl8000-native.h>
+#include <linux/spinlock.h>
+#include <linux/wait.h>
+static bool bl_irq_owns_link(void);
+static void bl_irq_conflict(bool blank);
+#endif
+
+#ifdef BL8000_PANEL_DCS
+static bool bl_panel_manual(void);
+static int bl_panel_screen(bool on);
+static void __init bl_panel_register(struct kobject *dir);
+#endif
+
 #define BL_DSI_BASE		0x14013000
 #define BL_RDMA_BASE		0x14007000
 #define DSI_START		0x000
@@ -189,7 +210,8 @@ static void capture_timing(struct bl8000_link *link)
  * Image +75ec9c..+75ed60, LK +120c2..+12184, +12808..+12980.
  * The Linux preconfiguration sets CON[1]. LK can leave the video path
  * running without it. In that case require the additional LK packet
- * signature, then verify both counters. Never enable DCS on this path.
+ * signature, then verify both counters. This never enables generic DCS.
+ * bl8000-panel-sleep.inc has separate, explicit admission and transport.
  */
 static const struct bl8000_panel_mode *
 vertical_mode(const struct bl8000_link *link)
@@ -333,6 +355,12 @@ static int bl8000_send_vm(void *ctx, bool dcs, const u8 *data, size_t len)
 	int ret;
 
 	lockdep_assert_held(&link_lock);
+#ifdef CONFIG_DRM_BL8000_NATIVE
+	if (bl_irq_owns_link()) {
+		bl_irq_conflict(false);
+		return -EBUSY;
+	}
+#endif
 	if (!dcs || len != 1 || !data || (*data != 0x28 && *data != 0x29))
 		return -EOPNOTSUPP;
 	ret = check_stream(link);
@@ -381,11 +409,23 @@ int bl8000_dsi_screen(bool on)
 	struct bl8000_link *link = &lcd;
 	int ret = 0;
 
+#ifdef BL8000_PANEL_DCS
+	if (bl_panel_manual())
+		return bl_panel_screen(on);
+#endif
 	mutex_lock(&link_lock);
 	if (link->state == LINK_UNKNOWN) {
 		ret = -EIO;
 		goto out;
 	}
+#ifdef CONFIG_DRM_BL8000_NATIVE
+	/* Leave the video stream and VM completion alone during the
+	 * native session. The caller already owns the PWM transition. */
+	if (bl_irq_owns_link()) {
+		bl_irq_conflict(true);
+		goto out;
+	}
+#endif
 	if (link->state == LINK_UNAVAILABLE || link->read_only ||
 	    !IS_ENABLED(CONFIG_BL8000_DSI_BLANK))
 		goto out;
@@ -426,7 +466,13 @@ static ssize_t panel_show(struct kobject *kobj, struct kobj_attribute *attr,
 	ret = scnprintf(buf, PAGE_SIZE,
 			 "state=%s path=%s stage=%s err=%d vfp=%u table_hz=%u done=%u\n",
 			 states[l->state],
+#ifdef BL8000_PANEL_DCS
+			 bl_panel_manual() && !bl_irq_owns_link() ? "dcs-sleep" :
+#endif
 			 IS_ENABLED(CONFIG_BL8000_DSI_BLANK) &&
+#ifdef CONFIG_DRM_BL8000_NATIVE
+			 !bl_irq_owns_link() &&
+#endif
 			 l->state != LINK_UNAVAILABLE && !l->read_only ?
 			 "dsi" : "pwm-only",
 			 l->step, l->error, l->last.vfp,
@@ -561,6 +607,10 @@ finish:
 	else
 		l->state = l->read_only ? LINK_VIDEO_ONLY : LINK_ON;
 	l->error = ret;
+#ifdef BL8000_PANEL_DCS
+	if (!ret)
+		bl_panel_register(dir);
+#endif
 	if (sysfs_create_file(dir, &panel_attr.attr))
 		pr_warn("BL8000: panel diagnostics unavailable\n");
 	if (sysfs_create_file(dir, &stream_attr.attr))
@@ -604,8 +654,8 @@ int bl8000_display_mode(struct drm_display_mode *mode)
  * ILI7807S LS / DJ, one active video pipe. The mode tables in the Image
  * differ only in the vertical front porch. +758d10..+758dac selects bit
  * zero, +762ca0..+762d90 waits for DSI0 SOF then writes DSI_VFP. The LK
- * handoff has no GCE client in this kernel. An explicit root request uses
- * a fresh, checked early active row instead. It never enters command mode.
+ * fallback uses the earlier guarded CPU write. The native profile must
+ * use DSI_CFG0, even for rollback. Neither enters DSI command mode.
  */
 struct bl8000_refresh {
 	const char *stage;
@@ -613,7 +663,7 @@ struct bl8000_refresh {
 	int error, recovery;
 	int vram_match;
 	unsigned int requested, changes;
-	bool allowed, submitted, write_ok, switched, blocked;
+	bool allowed, submitted, write_ok, switched, blocked, held;
 	u32 measured_mhz, failed_mhz;
 	u64 at_ns;
 };
@@ -809,6 +859,10 @@ static int rate_measure(struct bl8000_link *l,
 	return observe_rate(l, m, row, &rate);
 }
 
+#ifdef CONFIG_DRM_BL8000_NATIVE
+#include "bl8000-vfp.inc"
+#endif
+
 /* Only DSI_VFP is writable. The masked section has no polls or sleeps. */
 static int rate_write(struct bl8000_link *l, u32 row,
 		      const struct bl8000_panel_mode *old,
@@ -819,6 +873,10 @@ static int rate_write(struct bl8000_link *l, u32 row,
 	u32 y, vfp;
 	int ret;
 
+#ifdef CONFIG_DRM_BL8000_NATIVE
+	if (bl8000_native_requested())
+		return rate_gce_write(l, old, next, undo);
+#endif
 	/* The first bandwidth sample predates the four frame crossings.
 	 * Recheck the target before each actual store, including rollback.
 	 * The controller lock is sleepable. A slow read expires this row.
@@ -969,12 +1027,12 @@ static int rate_change(struct bl8000_link *l,
 		ret = rate_confirm(l, next, restore);
 	}
 	if (ret) {
-		if (!rate.submitted)
+		if (!rate.submitted && !rate.held)
 			return ret;
 		rate.failed_mhz = rate.measured_mhz;
 		rate.measured_mhz = 0;
 		rate.at_ns = 0;
-		rate.recovery = rate_undo(l, old, next);
+		rate.recovery = rate.held ? -EBUSY : rate_undo(l, old, next);
 		if (rate.recovery) {
 			rate.blocked = true;
 			rate.rollback = "failed";
@@ -1006,6 +1064,9 @@ static int rate_execute(unsigned int hz, bool restore)
 	struct bl8000_link *l = &lcd;
 	const struct bl8000_panel_mode *next;
 	int ret = 0;
+#ifdef CONFIG_DRM_BL8000_LK
+	int publish;
+#endif
 
 	rate.stage = "kms";
 #ifdef CONFIG_DRM_BL8000_LK
@@ -1026,6 +1087,14 @@ static int rate_execute(unsigned int hz, bool restore)
 	if (ret)
 		goto light;
 	mutex_lock(&link_lock);
+#ifdef CONFIG_DRM_BL8000_NATIVE
+	if (bl_irq_owns_link()) {
+		bl_irq_conflict(false);
+		rate.stage = "native-irq";
+		ret = -EBUSY;
+		goto unlock;
+	}
+#endif
 	rate.stage = "handoff";
 	ret = -ENOLINK;
 	if (!l->mode)
@@ -1046,7 +1115,12 @@ light:
 #endif
 kms:
 #ifdef CONFIG_DRM_BL8000_LK
-	bl8000_kms_rate_end(rate.switched, rate.blocked);
+	publish = bl8000_kms_rate_end(rate.switched, rate.blocked);
+	if (publish && !ret) {
+		rate.stage = "kms-publish";
+		rate.blocked = true;
+		ret = publish;
+	}
 #endif
 	return ret;
 }
@@ -1122,6 +1196,10 @@ static ssize_t refresh_show(struct kobject *kobj, struct kobj_attribute *attr,
 		observed = vertical_mode(&snapshot);
 		eligible = observed && observed == l->mode && !rate.blocked &&
 			   rate_signature(l, &t) && !rate_fault(&t);
+#ifdef CONFIG_DRM_BL8000_NATIVE
+		if (bl_irq_owns_link())
+			eligible = false;
+#endif
 	}
 	n = scnprintf(buf, PAGE_SIZE,
 		      "available=%u hz=%u boot_hz=%u vfp=%u measured_mhz=%u stage=%s error=%d blocked=%u changes=%u requested=%u submitted=%u write_ok=%u switched=%u rollback=%s recovery=%d failed_mhz=%u at_ms=%llu live=%u read_err=%d eligible=%u applied_hz=%u vram_match=%d allowed=%u ",
@@ -1135,6 +1213,10 @@ static ssize_t refresh_show(struct kobject *kobj, struct kobj_attribute *attr,
 		      !ret, ret, eligible, l->mode ? l->mode->hz : 0,
 		      ret || !observed || observed != l->mode ?
 		      -1 : rate.vram_match, rate.allowed);
+#ifdef CONFIG_DRM_BL8000_NATIVE
+	if (bl8000_native_requested())
+		n += scnprintf(buf + n, PAGE_SIZE - n, "backend=gce6 held=%u ", rate.held);
+#endif
 	if (!ret)
 		n += scnprintf(buf + n, PAGE_SIZE - n,
 			       "rdma_uf=%u rdma_abnormal=%u dsi_uf=%u dsi_relay=%u fifo_min=%u\n",
@@ -1152,11 +1234,19 @@ busy:
 			 -EBUSY);
 }
 
+#ifdef CONFIG_DRM_BL8000_NATIVE
+#include "bl8000-dsi-irq.inc"
+#endif
+
 static struct kobj_attribute refresh_attr =
 	__ATTR(refresh, 0600, refresh_show, refresh_store);
 
 void __init bl8000_refresh_register(struct kobject *dir)
 {
+#ifdef CONFIG_DRM_BL8000_NATIVE
+	if (sysfs_create_file(dir, &dsi_irq_attr.attr))
+		pr_warn("BL8000: DSI frame diagnostics unavailable\n");
+#endif
 	if (sysfs_create_file(dir, &refresh_attr.attr))
 		pr_warn("BL8000: manual display rate unavailable\n");
 }
@@ -1242,6 +1332,13 @@ int bl8000_dsi_retention(struct bl8000_pm_video *sample,
 	if (!mutex_trylock(&refresh_lock))
 		return -EBUSY;
 	mutex_lock(&link_lock);
+#ifdef CONFIG_DRM_BL8000_NATIVE
+	if (bl_irq_owns_link()) {
+		bl_irq_conflict(false);
+		ret = -EBUSY;
+		goto out;
+	}
+#endif
 	if (!l->mode || rate.blocked ||
 	    bl8000_panel_get_mode(l->panel, l->mode->hz) != l->mode ||
 	    (l->panel != BL8000_PANEL_DJ && l->panel != BL8000_PANEL_LS))
@@ -1268,3 +1365,70 @@ out:
 	return ret;
 }
 #endif
+
+#ifdef CONFIG_DRM_BL8000_NATIVE
+/* scan_lock prevents a concurrent refresh transaction. link_lock also
+ * covers panel commands that only take the narrower DSI lock. */
+unsigned int bl8000_native_rate_hz(void)
+{
+	unsigned int hz;
+
+	mutex_lock(&link_lock);
+	hz = lcd.mode && !rate.blocked && !bl8000_native_panel_dark() ?
+	     lcd.mode->hz : 0;
+	mutex_unlock(&link_lock);
+	return hz;
+}
+
+int bl8000_native_link(unsigned int hz)
+{
+	struct bl8000_link *l = &lcd;
+	struct bl8000_timing t;
+	int ret = -ESTALE;
+
+	mutex_lock(&link_lock);
+	if (bl8000_native_panel_dark()) {
+		ret = -EHOSTDOWN;
+		goto out;
+	}
+	if (!l->mode || rate.blocked || !hz || l->mode->hz != hz ||
+	    bl8000_panel_get_mode(l->panel, hz) != l->mode)
+		goto out;
+	ret = rate_read(l, &t);
+	if (!ret)
+		ret = check_rails(l);
+	if (!ret && (!rate_signature(l, &t) || t.vfp != l->mode->vfp))
+		ret = -ESTALE;
+	if (!ret && rate_fault(&t))
+		ret = -EIO;
+	if (!ret && (readl(l->dsi + DSI_START) & DSI_VM_START))
+		ret = -EBUSY;
+out:
+	mutex_unlock(&link_lock);
+	return ret;
+}
+#endif
+
+#ifdef BL8000_PANEL_DCS
+#include <linux/soc/mediatek/bl8000-gce.h>
+#include "bl8000-panel-sleep.inc"
+#endif
+
+/* A failed preflight before any panel packet leaves the panel awake, so
+ * the backlight may be restored. Once a packet was submitted, the panel
+ * state is ambiguous and the caller must keep PWM dark.
+ */
+bool bl8000_dsi_screen_off_safe(void)
+{
+	bool safe = false;
+
+#ifdef BL8000_PANEL_DCS
+	if (bl_panel_manual()) {
+		mutex_lock(&link_lock);
+		safe = !panel_pm.blocked && !panel_pm.asleep &&
+		       !panel_pm.cleanup;
+		mutex_unlock(&link_lock);
+	}
+#endif
+	return safe;
+}

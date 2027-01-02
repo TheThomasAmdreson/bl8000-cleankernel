@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Copyright (C) 2016 MediaTek Inc.
- * BL8000 station implementation of the Gen4m single-SKU protocol.
+ * BL8000 station implementation of the Gen4m subband and Single SKU protocols.
  * MediaTek rlm_domain.c, Motorola Mobility e98a79d085446a96344450da24282c2881fcef63.
  * Factory wlan_drv_gen4m.ko .text+103e30, 103f6c, 105164, 10d428, 10d8e4.
  * cfg80211 owns regulatory decisions. The driver only narrows the set.
@@ -9,11 +9,15 @@
 #include "precomp.h"
 #include "gl_cfg80211.h"
 #include "bl8000_wlan.h"
+#include "bl8000_n9.h"
 #include <asm/unaligned.h>
 
 static struct mtk_regd_control domain;
 static DEFINE_SPINLOCK(domain_lock);
 static bool submitted;
+/* Separate from domain.en, which only the real Single SKU handler sets. */
+static bool n9_domain;
+static u16 n9_country;
 
 static struct ieee80211_channel *bl_channel(struct wiphy *w,
 					    enum ENUM_BAND band, u8 number)
@@ -142,10 +146,11 @@ void rlmDomainGetChnlList(struct ADAPTER *ad, enum ENUM_BAND requested,
 
 			if (ch->hw_value > U8_MAX || !rlmIsValidChnl(ad, ch->hw_value, band))
 				continue;
-			/* Before SingleSKU is known the OS can use this only to
+			/* Before the protocol is known the OS can use this only to
 			 * restrict the unregistered band. It is not radio admission.
 			 */
-			if (regd_is_single_sku_en() && !bl_flags(band, ch->hw_value, &flags))
+			if (bl8000_wlan_domain_bound(ad) &&
+			    !bl_flags(band, ch->hw_value, &flags))
 				continue;
 			if (no_dfs && (flags & IEEE80211_CHAN_RADAR))
 				continue;
@@ -264,6 +269,8 @@ void rlmDomainResetCtrlInfo(u_int8_t force)
 	spin_lock_irqsave(&domain_lock, irq);
 	if (force || domain.state == REGD_STATE_UNDEFINED) {
 		memset(&domain, 0, sizeof(domain));
+		n9_domain = false;
+		n9_country = 0;
 		domain.state = REGD_STATE_INIT;
 		domain.alpha2 = COUNTRY_CODE_WW;
 		domain.flag = REGD_CTRL_FLAG_SUPPORT_LOCAL_REGD_DB;
@@ -365,6 +372,43 @@ struct GLUE_INFO *rlmDomainGetGlueInfo(void)
 	return READ_ONCE(domain.pGlueInfo);
 }
 
+bool bl8000_wlan_domain_bound(struct ADAPTER *ad)
+{
+	return ad && ad->prGlueInfo && ad->prGlueInfo == rlmDomainGetGlueInfo() &&
+	       (!!regd_is_single_sku_en() != READ_ONCE(n9_domain));
+}
+
+/* +69b24..+69b6c and +1c0a4..+1c0b8: BL8000 selects by the original
+ * two bytes, with no custom subbands and no table index from userspace.
+ * Only called after complete validation of the pinned N9 event shape. */
+int bl8000_wlan_select_n9(struct ADAPTER *ad)
+{
+	struct REG_INFO *reg;
+	u16 hi, lo;
+
+	if (!ad || !ad->prGlueInfo || !ad->prGlueInfo->fgNvramAvailable ||
+	    wlanNvramGetState() != NVRAM_STATE_READY || rlmDomainGetGlueInfo() ||
+	    regd_is_single_sku_en() || rlmDomainIsEfuseUsed() ||
+	    READ_ONCE(n9_domain) || rlmDomainGetCtrlState() != REGD_STATE_INIT)
+		return -ENODATA;
+	reg = &ad->prGlueInfo->rRegInfo;
+	hi = reg->au2CountryCode[0];
+	lo = reg->au2CountryCode[1];
+	if ((const void *)reg->prNvramSettings != g_aucNvram ||
+	    reg->eRegChannelListMap != REG_CH_MAP_COUNTRY_CODE ||
+	    reg->ucRegChannelListIndex || hi != reg->prNvramSettings->aucCountryCode[0] ||
+	    lo != reg->prNvramSettings->aucCountryCode[1])
+		return -EINVAL;
+	if (!((hi == 0 && lo == 0) || (hi == '0' && lo == '0') ||
+	      (hi == '9' && lo == '9') ||
+	      (hi >= 'A' && hi <= 'Z' && lo >= 'A' && lo <= 'Z')))
+		return -EINVAL;
+	WRITE_ONCE(n9_country, (hi << 8) | lo);
+	WRITE_ONCE(domain.pGlueInfo, ad->prGlueInfo);
+	WRITE_ONCE(n9_domain, true);
+	return 0;
+}
+
 uint32_t rlmDomainExtractSingleSkuInfoFromFirmware(struct ADAPTER *ad, u8 *payload)
 {
 	const struct SINGLE_SKU_INFO *sku = (const void *)payload;
@@ -374,7 +418,7 @@ uint32_t rlmDomainExtractSingleSkuInfoFromFirmware(struct ADAPTER *ad, u8 *paylo
 	 * also apply cfg80211's legacy driver-provided override.
 	 */
 	BUILD_BUG_ON(CFG_SUPPORT_SINGLE_SKU_LOCAL_DB != 0);
-	if (!ad || !ad->prGlueInfo || !sku)
+	if (!ad || !ad->prGlueInfo || !sku || READ_ONCE(n9_domain))
 		return WLAN_STATUS_FAILURE;
 	/* Factory .text+10d950..10d968 copies all four bytes of the
 	 * firmware's fixed region. This discriminates US01 from US.
@@ -411,8 +455,8 @@ void rlmDomainParsingChannel(struct wiphy *w)
 	u8 count[2] = {};
 	unsigned int n = 0, i, j;
 
-	if (!glue || !glue->prAdapter || !w || w != wlanGetWiphy() ||
-	    !regd_is_single_sku_en() || !bl8000_sta_regd_ready(w))
+	if (!glue || !bl8000_wlan_domain_bound(glue->prAdapter) ||
+	    !w || w != wlanGetWiphy() || !bl8000_sta_regd_ready(w))
 		goto invalid;
 	for (i = 0; i < 2; ++i) {
 		enum ENUM_BAND band = i ? BAND_5G : BAND_2G4;
@@ -429,8 +473,12 @@ void rlmDomainParsingChannel(struct wiphy *w)
 			 */
 			ch->flags |= bl8000_reg_flags(rlmDomainGetCountryCode(),
 						      ch->center_freq);
-			if (ch->hw_value > U8_MAX ||
-			    !rlmIsValidChnl(glue->prAdapter, ch->hw_value, band))
+			if (ch->hw_value > U8_MAX)
+				goto invalid;
+			if (READ_ONCE(n9_domain))
+				ch->flags |= bl_n9_flags(READ_ONCE(n9_country), band,
+							 ch->hw_value);
+			if (!rlmIsValidChnl(glue->prAdapter, ch->hw_value, band))
 				continue;
 			if (n == ARRAY_SIZE(channels))
 				goto invalid;
@@ -455,13 +503,12 @@ invalid:
 	domain.n_channel_active_2g = 0;
 	domain.n_channel_active_5g = 0;
 	spin_unlock_irqrestore(&domain_lock, irq);
-	bl8000_wlan_fail(BL_WLAN_PROBE, -ENODATA);
+	bl8000_wlan_fail(BL_WLAN_STA_REGD, -ENODATA);
 }
 
-/* The factory array g_au1TxPwrDefaultSetting at .data+7b80 has six
- * entries without numeric limits. This board's chip_info+128/+130 is
- * NULL/zero. No external table or generic all-maximum 0x49 command is
- * valid here. The per-device record and the firmware remain authoritative.
+/* The optional overrides at .data+7b80 and chip_info+128/+130 are
+ * empty. The separate non-SKU tables at .data+6f08 and +7690 are
+ * applied in bl8000_n9.c. Never synthesize an all-maximum command.
  */
 static int bl_power_profile(struct ADAPTER *ad)
 {
@@ -485,7 +532,7 @@ void txPwrCtrlLoadConfig(struct ADAPTER *ad)
 	int ret = bl_power_profile(ad);
 
 	if (ret)
-		bl8000_wlan_fail(BL_WLAN_PROBE, ret);
+		bl8000_wlan_fail(BL_WLAN_STA_REGD, ret);
 }
 
 void txPwrCtrlUninit(struct ADAPTER *ad)
@@ -517,7 +564,7 @@ int rlmDomainSendCmd(struct ADAPTER *ad)
 	ret = bl_power_profile(ad);
 	if (ret)
 		goto failed;
-	if (!regd_is_single_sku_en() || ad->prGlueInfo != rlmDomainGetGlueInfo()) {
+	if (!bl8000_wlan_domain_bound(ad)) {
 		ret = -ENODATA;
 		goto failed;
 	}
@@ -539,17 +586,24 @@ int rlmDomainSendCmd(struct ADAPTER *ad)
 		ret = -ENODATA;
 		goto failed;
 	}
-	cmd->u4CountryCode = rlmDomainGetCountryCode();
-	cmd->uc2G4Bandwidth = ad->rWifiVar.uc2G4BandwidthMode;
-	cmd->uc5GBandwidth = ad->rWifiVar.uc5GBandwidthMode;
-	size = sizeof(*cmd) + n * sizeof(domain.channels[0]);
-	status = wlanSendSetQueryCmd(ad, CMD_ID_SET_DOMAIN_INFO, TRUE, FALSE, FALSE,
-				     NULL, NULL, size, (u8 *)cmd, NULL, 0);
-	kfree(cmd);
-	if (status != WLAN_STATUS_PENDING && status != WLAN_STATUS_SUCCESS) {
-		ret = -EIO;
-		goto failed;
+	if (READ_ONCE(n9_domain)) {
+		ret = bl_n9_submit(ad, w, READ_ONCE(n9_country), active);
+	} else {
+		cmd->u4CountryCode = rlmDomainGetCountryCode();
+		cmd->uc2G4Bandwidth = ad->rWifiVar.uc2G4BandwidthMode;
+		cmd->uc5GBandwidth = ad->rWifiVar.uc5GBandwidthMode;
+		size = sizeof(*cmd) + n * sizeof(domain.channels[0]);
+		status = wlanSendSetQueryCmd(ad, CMD_ID_SET_DOMAIN_INFO, TRUE,
+					     FALSE, FALSE, NULL, NULL, size,
+					     (u8 *)cmd, NULL, 0);
+		ret = status == WLAN_STATUS_PENDING || status == WLAN_STATUS_SUCCESS ?
+			0 : -EIO;
+		bl8000_wlan_note_domain(ret ? "error" : "queued", !ret,
+					active->u1ActiveChNum2g, active->u1ActiveChNum5g);
 	}
+	kfree(cmd);
+	if (ret)
+		goto failed;
 	spin_lock_irqsave(&domain_lock, irq);
 	submitted = true;
 	spin_unlock_irqrestore(&domain_lock, irq);
@@ -558,19 +612,18 @@ failed:
 	spin_lock_irqsave(&domain_lock, irq);
 	submitted = false;
 	spin_unlock_irqrestore(&domain_lock, irq);
-	return bl8000_wlan_fail(BL_WLAN_PROBE, ret);
+	return bl8000_wlan_fail(BL_WLAN_STA_REGD, ret);
 }
 
 void rlmDomainSendInfoToFirmware(struct ADAPTER *ad)
 {
 	struct wiphy *w = wlanGetWiphy();
 
-	if (!ad || !w || !regd_is_single_sku_en() ||
-	    !bl8000_sta_regd_ready(w) || ad->prGlueInfo != rlmDomainGetGlueInfo()) {
-		bl8000_wlan_fail(BL_WLAN_PROBE, -ENODATA);
+	if (!bl8000_wlan_domain_bound(ad) || !w || !bl8000_sta_regd_ready(w)) {
+		bl8000_wlan_fail(BL_WLAN_STA_REGD, -ENODATA);
 		return;
 	}
 	mtk_reg_notify(w, NULL);
 	if (!READ_ONCE(submitted))
-		bl8000_wlan_fail(BL_WLAN_PROBE, -EIO);
+		bl8000_wlan_fail(BL_WLAN_STA_REGD, -EIO);
 }

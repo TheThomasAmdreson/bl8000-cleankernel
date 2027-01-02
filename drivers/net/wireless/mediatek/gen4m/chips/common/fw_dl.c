@@ -364,12 +364,11 @@ uint32_t wlanDownloadEMISection(struct ADAPTER *ad, u32 dest,
 	int ret;
 
 	if (!ad || !data || !bl8000_wlan_owns_power() ||
-	    !((dest == 0xf04ad400 && len == 0x92d40) ||
-	      (dest == 0xf05bd400 && len == 0x3a6b0)))
+	    !bl8000_wlan_fw_region(dest, len, true))
 		return WLAN_STATUS_FAILURE;
 	ret = conninfra_emi_write_fw(dest & WIFI_EMI_ADDR_MASK, data, len);
 	if (ret) {
-		bl8000_wlan_fail(BL_WLAN_N9, ret);
+		bl8000_wlan_fail(BL_WLAN_N9_SECTION, ret);
 		return WLAN_STATUS_FAILURE;
 	}
 	return WLAN_STATUS_SUCCESS;
@@ -473,7 +472,7 @@ uint32_t wlanImageSectionDownloadStage(
 					pvFwImageMapFile + u4Offset, eDlIdx);
 
 			/* escape from loop if any pending error occurs */
-			if (u4Status == WLAN_STATUS_FAILURE)
+			if (u4Status != WLAN_STATUS_SUCCESS)
 				break;
 		}
 	}
@@ -688,7 +687,7 @@ uint32_t wlanConfigWifiFuncStatus(IN struct ADAPTER
 	uint32_t u4EventSize;
 	struct INIT_WIFI_EVENT *prInitEvent;
 	struct INIT_EVENT_CMD_RESULT *prEventCmdResult;
-	uint32_t u4RxPktLength;
+	uint32_t u4RxPktLength = 0;
 	uint32_t u4Status;
 	uint8_t ucPortIdx = IMG_DL_STATUS_PORT_IDX;
 
@@ -712,6 +711,9 @@ uint32_t wlanConfigWifiFuncStatus(IN struct ADAPTER
 					     aucBuffer, u4EventSize,
 					     &u4RxPktLength) !=
 			   WLAN_STATUS_SUCCESS) {
+			u4Status = WLAN_STATUS_FAILURE;
+		} else if (u4RxPktLength != u4EventSize) {
+			bl8000_wlan_fail(BL_WLAN_N9_FINISH, -EMSGSIZE);
 			u4Status = WLAN_STATUS_FAILURE;
 		} else {
 			prInitEvent = (struct INIT_WIFI_EVENT *)
@@ -843,6 +845,7 @@ uint32_t wlanConfigWifiFunc(IN struct ADAPTER *prAdapter,
 	u4Status = wlanConfigWifiFuncStatus(prAdapter, ucCmdSeqNum);
 
 	if (u4Status != WLAN_STATUS_SUCCESS) {
+		bl8000_wlan_fail(BL_WLAN_N9_FINISH, -EIO);
 		DBGLOG(INIT, INFO, "FW_START EVT failed\n");
 		glSetRstReason(RST_FW_DL_FAIL);
 		GL_RESET_TRIGGER(prAdapter, RST_FLAG_WF_RESET);
@@ -862,8 +865,8 @@ uint32_t wlanRamCodeDynMemMapSendComplete(IN struct ADAPTER *prAdapter,
 			IN uint8_t ucPDA)
 {
 	struct CMD_INFO *prCmdInfo;
-	struct INIT_CMD_WIFI_START *prInitCmdWifiStart;
-	uint8_t ucTC, ucCmdSeqNum;
+	struct INIT_CMD_WIFI_START *prInitCmdWifiStart = NULL;
+	uint8_t ucTC, ucCmdSeqNum = 0;
 	uint32_t u4Status = WLAN_STATUS_SUCCESS;
 	struct mt66xx_chip_info *prChipInfo;
 
@@ -908,6 +911,10 @@ uint32_t wlanRamCodeDynMemMapSendComplete(IN struct ADAPTER *prAdapter,
 		(void **)&prInitCmdWifiStart,
 		TRUE, 0, S2D_INDEX_CMD_H2N);
 
+	if (!prInitCmdWifiStart) {
+		u4Status = WLAN_STATUS_FAILURE;
+		goto exit;
+	}
 	prInitCmdWifiStart->u4Override = 0;
 	if (fgEnable)
 		prInitCmdWifiStart->u4Override |=
@@ -965,6 +972,7 @@ uint32_t wlanRamCodeDynMemMapSendComplete(IN struct ADAPTER *prAdapter,
 	u4Status = wlanConfigWifiFuncStatus(prAdapter, ucCmdSeqNum);
 
 	if (u4Status != WLAN_STATUS_SUCCESS) {
+		bl8000_wlan_fail(BL_WLAN_N9_FINISH, -EIO);
 		DBGLOG(INIT, INFO, "FW_START EVT failed\n");
 		glSetRstReason(RST_FW_DL_FAIL);
 		GL_RESET_TRIGGER(prAdapter, RST_FLAG_WF_RESET);
@@ -1097,6 +1105,7 @@ uint32_t wlanConnacFormatDownload(IN struct ADAPTER
 				&u4FwSize, eDlIdx);
 	if (prFwBuffer == NULL) {
 		DBGLOG(INIT, WARN, "FW[%u] load error!\n", eDlIdx);
+		bl8000_wlan_fail(BL_WLAN_N9_MAP, -ENODATA);
 		return WLAN_STATUS_FAILURE;
 	}
 
@@ -1104,6 +1113,7 @@ uint32_t wlanConnacFormatDownload(IN struct ADAPTER
 					prFwBuffer, u4FwSize,
 					eDlIdx) != WLAN_STATUS_SUCCESS) {
 		DBGLOG(INIT, WARN, "Get tailer info error!\n");
+		bl8000_wlan_fail(BL_WLAN_N9_MAP, -EBADMSG);
 		rDlStatus = WLAN_STATUS_FAILURE;
 		goto exit;
 	}
@@ -1112,6 +1122,7 @@ uint32_t wlanConnacFormatDownload(IN struct ADAPTER
 		if (prAdapter->chip_info->checkbushang((void *) prAdapter,
 				TRUE) != 0) {
 			DBGLOG(INIT, WARN, "Check bus hang failed.\n");
+			bl8000_wlan_fail(BL_WLAN_N9_MAP, -EIO);
 			rDlStatus = WLAN_STATUS_FAILURE;
 			goto exit;
 		}
@@ -1125,6 +1136,7 @@ uint32_t wlanConnacFormatDownload(IN struct ADAPTER
 			&fgIsDynamicMemMap);
 
 	if (rDlStatus != WLAN_STATUS_SUCCESS || !fgIsDynamicMemMap) {
+		bl8000_wlan_fail(BL_WLAN_N9_SECTION, -EIO);
 		rDlStatus = WLAN_STATUS_FAILURE;
 		goto exit;
 	}
@@ -1139,6 +1151,8 @@ uint32_t wlanConnacFormatDownload(IN struct ADAPTER
 		rCfgStatus = wlanConfigWifiFunc(prAdapter,
 					(ram_entry == 0) ? FALSE : TRUE,
 					ram_entry, ucPDA);
+	if (rCfgStatus != WLAN_STATUS_SUCCESS)
+		bl8000_wlan_fail(BL_WLAN_N9_FINISH, -EIO);
 /* To support dynamic memory map for WiFi RAM code download::End */
 
 exit:
@@ -1160,20 +1174,26 @@ uint32_t wlanDownloadFW(struct ADAPTER *ad)
 	uint32_t status = WLAN_STATUS_FAILURE;
 	u_int8_t ready = FALSE;
 
-	if (!ad || !ad->chip_info || !bl8000_wlan_owns_power())
+	if (!ad || !ad->chip_info || !bl8000_wlan_owns_power()) {
+		bl8000_wlan_fail(BL_WLAN_FW_ENTRY, -ENODEV);
 		return WLAN_STATUS_FAILURE;
+	}
 	chip = ad->chip_info;
 	ops = chip->fw_dl_ops;
 	if (!ops || !ops->phyAction || !ops->downloadFirmware ||
 	    !chip->coexpccifon || chip->is_support_cr4 || chip->is_support_wacpu ||
-	    bl8000_wlan_cmd_error())
+	    bl8000_wlan_cmd_error()) {
+		bl8000_wlan_fail(BL_WLAN_FW_ENTRY, -ENODATA);
 		goto out;
+	}
 	HAL_WIFI_FUNC_READY_CHECK(ad, chip->sw_ready_bits, &ready);
 	/* This profile supports cold starts only. A running peer must first
 	 * be torn down through the normal WMT OFF path.
 	 */
-	if (ready || fgIsBusAccessFailed)
+	if (ready || fgIsBusAccessFailed) {
+		bl8000_wlan_fail(BL_WLAN_FW_ENTRY, fgIsBusAccessFailed ? -EIO : -EBUSY);
 		goto out;
+	}
 	HAL_ENABLE_FWDL(ad, TRUE);
 	if (chip->chip_capability & BIT(CHIP_CAPA_FW_LOG_TIME_SYNC)) {
 		ktime_get_real_ts64(&now);

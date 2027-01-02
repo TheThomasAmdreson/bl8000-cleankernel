@@ -152,6 +152,37 @@ enum ENUM_MSG_ID {
 	/* SAA notify AIS for indicating join complete */
 	MID_SAA_AIS_JOIN_COMPLETE,
 
+	/*--------------------------------------------------*/
+	/* P2P Module Mailbox Messages                      */
+	/*--------------------------------------------------*/
+	/* P2P notify SAA for Starting authentication/association fsm */
+	MID_P2P_SAA_FSM_START,
+	/* P2P notify SAA for Aborting authentication/association fsm */
+	MID_P2P_SAA_FSM_ABORT,
+	/* SAA notify P2P for indicating join complete */
+	MID_SAA_P2P_JOIN_COMPLETE,
+
+	MID_MNY_P2P_FUN_SWITCH,	/* Enable P2P FSM. */
+	/* Start device discovery. */
+	MID_MNY_P2P_DEVICE_DISCOVERY,
+	/* Connection request. */
+	MID_MNY_P2P_CONNECTION_REQ,
+	/* Abort connection request, P2P FSM return to IDLE. */
+	MID_MNY_P2P_CONNECTION_ABORT,
+	MID_MNY_P2P_BEACON_UPDATE,
+	MID_MNY_P2P_STOP_AP,
+	MID_MNY_P2P_CHNL_REQ,
+	MID_MNY_P2P_CHNL_ABORT,
+	MID_MNY_P2P_MGMT_TX,
+	MID_MNY_P2P_MGMT_TX_CANCEL_WAIT,
+	MID_MNY_P2P_GROUP_DISSOLVE,
+	MID_MNY_P2P_MGMT_FRAME_REGISTER,
+	MID_MNY_P2P_NET_DEV_REGISTER,
+	MID_MNY_P2P_START_AP,
+	MID_MNY_P2P_DEL_IFACE,
+	MID_MNY_P2P_MGMT_FRAME_UPDATE,
+	MID_MNY_P2P_ACTIVE_BSS,
+
 	/* SAA notify AIS for indicating deauthentication/disassociation */
 	MID_SAA_AIS_FSM_ABORT,
 

@@ -194,6 +194,25 @@ static int devm_request_threaded_irq(struct device *d,int irq,void *top,int (*th
     return bad_irq?-EBUSY:0;
 }
 /* DRIVER */
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+static int pending_reports;
+static bool broken_lines;
+static int ili_retained_lines(struct ili_panel *p)
+{
+    assert(p==ili_main && p->irq==114 && p->irq_gpio==314);
+    return broken_lines?-ENOLINK:0;
+}
+static void disable_irq(int n){assert(n==114&&!muted);muted=true;}
+static void enable_irq(int n){assert(n==114&&muted);muted=false;}
+static int gpio_get_value_cansleep(int n)
+{
+    assert(n==314&&muted);
+    if(pending_reports){pending_reports--;return 0;}
+    return 1;
+}
+static void usleep_range(int a,int b){assert(a==1000&&b==1500&&muted);}
+/* PM_CALLS */
+#endif
 
 static void clean(void)
 {
@@ -209,14 +228,86 @@ static void simulate_transition(void)
     if(interrupt_race==1)bl8000_touch_screen(true);
     if(interrupt_race==2)assert(issue("start")==5);
     if(interrupt_race==3){bl8000_touch_screen(false);bl8000_touch_screen(true);}
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+    if(interrupt_race==4){
+        bool active=false;
+        assert(!bl8000_touch_suspend(&active)&&active&&muted);
+    }
+#endif
     interrupt_race=0;
 }
 static void report(int v){frame_mask=v;assert(ili_interrupt(114,ili_main)==IRQ_HANDLED);}
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+static void pm_test(void)
+{
+    /* Fake valid AP43 transport, independent of test firmware availability.
+     * No probe, IRQ request, reset or power control is used in this model. */
+    u8 tx[ILI_LEN]={0x83},rx[ILI_LEN]={0};
+    struct ili_panel p={.spi=&dev,.input=&input,.tx=tx,.rx=rx,.irq=114,.irq_gpio=314};
+    bool active=false;
+    ili_main=&p;
+    registered=true;
+    bl8000_touch_screen(true);
+    report(3);assert(input.mask==3);
+    bl8000_touch_screen(false);
+    assert(!input.mask&&p.wait_lift);
+    bl8000_touch_screen(true);
+    report(3);assert(!input.mask&&p.wait_lift);
+    report(1);assert(!input.mask&&p.wait_lift);
+    bad_crc=1;report(0);assert(p.wait_lift&&!input.mask);bad_crc=0;
+    report(0);assert(!p.wait_lift&&!input.mask);
+    report(1);assert(input.mask==1);report(0);
+    bl8000_touch_screen(false);
+    report(1);assert(!input.mask&&p.wait_lift);
+    report(0);assert(!p.wait_lift);
+    bl8000_touch_screen(true);
+    report(32);assert(input.mask==32);report(0);
+    interrupt_race=3;report(16);assert(!input.mask&&p.wait_lift);
+    report(16);assert(!input.mask);report(0);assert(!p.wait_lift);
+    bl8000_touch_screen(false);
+    interrupt_race=1;report(1);assert(!input.mask&&p.wait_lift);
+    report(0);
+    report(256);assert(input.mask==256);
+    assert(!bl8000_touch_suspend(&active)&&active&&muted&&!input.mask&&p.wait_lift);
+    assert(!bl8000_touch_resume(true)&&!muted&&p.await_report);
+    report(256);assert(!p.await_report&&p.wait_lift&&!input.mask);
+    report(0);report(2);assert(input.mask==2);report(0);
+    interrupt_race=4;report(16);
+    assert(muted&&!input.mask&&p.wait_lift&&p.drained==1);
+    assert(!bl8000_touch_resume(true));
+    report(16);assert(!input.mask);
+    report(0);
+    bad_crc=1;interrupt_race=4;report(2);bad_crc=0;
+    assert(muted&&!input.mask&&p.wait_lift&&p.drained==1);
+    pending_reports=2;frame_mask=0;
+    assert(!bl8000_touch_resume(true)&&!p.wait_lift&&p.drained==3);
+    report(1);assert(input.mask==1);
+    assert(!bl8000_touch_suspend(&active)&&active);
+    pending_reports=1;frame_mask=32;
+    assert(!bl8000_touch_resume(true)&&p.wait_lift&&p.drained==4);
+    report(32);assert(!input.mask);
+    report(0);report(2);assert(input.mask==2);report(0);
+    broken_lines=true;
+    assert(bl8000_touch_suspend(&active)==-ENOLINK&&!active&&!muted);
+    broken_lines=false;
+    assert(!bl8000_touch_suspend(&active)&&active);
+    pending_reports=5;
+    assert(bl8000_touch_resume(true)==-EBUSY&&p.blocked&&muted);
+    assert(!gpio_changed&&!resets&&!writes&&!reads&&!input.mask);
+    pending_reports=0;
+    registered=muted=false;
+    ili_main=NULL;
+    puts("Ilitek PM: held contacts across Power, IRQ races, invalid reports and bounded wake drain passed.");
+}
+#endif
 int main(void)
 {
     char text[4096];
     size_t n=fread(payload,1,sizeof(payload),stdin);
     assert(!n||n==sizeof(payload));
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+    pm_test();
+#endif
     bl8000_touch_screen(true);
     wrong_node=true;assert(ili_probe(&dev)==-ENODEV&&!gpio_claims&&!allocations);clean();
     missing=true;assert(ili_probe(&dev)==-ENOENT&&!gpio_claims);clean();
@@ -236,7 +327,12 @@ int main(void)
     report(512);assert(input.mask==512);
     bl8000_touch_screen(false);assert(!input.mask);
     report(4);assert(!input.mask);
-    bl8000_touch_screen(true);report(3);assert(input.mask==3);
+    bl8000_touch_screen(true);
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+    report(3);assert(!input.mask&&ili_main->wait_lift);
+    report(0);assert(!input.mask&&!ili_main->wait_lift);
+#endif
+    report(3);assert(input.mask==3);
     assert(issue("stop")==4&&!input.mask);
     report(2);assert(!input.mask);
     assert(issue("start")==5);
@@ -245,10 +341,18 @@ int main(void)
     bad_crc=0;report(2);assert(input.mask==2);
     state_show(NULL,NULL,text);
     assert(strstr(text,"running=1 step=running error=0 lit=1 ")&&strstr(text,"verified=90624"));
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+    assert(strstr(text,"suppressed=4")&&strstr(text,"rejected=1"));
+#else
     assert(strstr(text,"suppressed=2")&&strstr(text,"rejected=1"));
+#endif
     bl8000_touch_screen(false);interrupt_race=1;report(1);assert(!input.mask);
     assert(issue("stop")==4);interrupt_race=2;report(2);assert(!input.mask);
     interrupt_race=3;report(8);assert(!input.mask);
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+    report(1);assert(!input.mask&&ili_main->wait_lift);
+    report(0);assert(!input.mask&&!ili_main->wait_lift);
+#endif
     report(1);assert(input.mask==1);
     assert(resets==2&&writes==354);
     ack_fail=1;

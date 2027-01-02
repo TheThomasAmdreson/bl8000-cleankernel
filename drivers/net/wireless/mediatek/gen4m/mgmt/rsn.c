@@ -884,6 +884,18 @@ u_int8_t rsnPerformPolicySelection(
 	eEncStatus =
 	    aisGetEncStatus(prAdapter, ucBssIndex);
 
+	fgIsWpsActive = aisGetConnSettings(prAdapter,
+		ucBssIndex)->fgWpsActive;
+
+	/* CR1640, disable the AP select privacy check */
+	if (fgIsWpsActive &&
+	    (eAuthMode <
+	     AUTH_MODE_WPA) &&
+	    (eOPMode == NET_TYPE_INFRA)) {
+		DBGLOG(RSN, INFO, "-- Skip the Protected BSS check\n");
+		return TRUE;
+	}
+
 	/* Protection is not required in this BSS. */
 	if ((prBss->u2CapInfo & CAP_INFO_PRIVACY) == 0) {
 
@@ -1109,6 +1121,18 @@ u_int8_t rsnPerformPolicySelection(
 		       "Failed to select pairwise/group cipher (0x%08x/0x%08x)\n",
 		       u4PairwiseCipher, u4GroupCipher);
 		return FALSE;
+	}
+	if ((prAdapter->fgIsP2PRegistered) &&
+	    (GET_BSS_INFO_BY_INDEX(prAdapter,
+		ucBssIndex)->eNetworkType == NETWORK_TYPE_P2P)) {
+		if (u4PairwiseCipher != RSN_CIPHER_SUITE_CCMP ||
+		    u4GroupCipher != RSN_CIPHER_SUITE_CCMP
+		    || u4AkmSuite != RSN_AKM_SUITE_PSK) {
+			DBGLOG(RSN, INFO,
+			       "Failed to select pairwise/group cipher for P2P network (0x%08x/0x%08x)\n",
+			       u4PairwiseCipher, u4GroupCipher);
+			return FALSE;
+		}
 	}
 
 	/* Verify if selected pairwisse cipher is supported */
@@ -1392,6 +1416,7 @@ void rsnGenerateWPAIE(IN struct ADAPTER *prAdapter,
 	uint8_t *pucBuffer;
 	uint8_t ucBssIndex;
 	struct BSS_INFO *prBssInfo;
+	struct P2P_SPECIFIC_BSS_INFO *prP2pSpecificBssInfo = NULL;
 	enum ENUM_PARAM_AUTH_MODE eAuthMode;
 
 	DEBUGFUNC("rsnGenerateWPAIE");
@@ -1403,13 +1428,32 @@ void rsnGenerateWPAIE(IN struct ADAPTER *prAdapter,
 	eAuthMode =
 	    aisGetAuthMode(prAdapter, ucBssIndex);
 	prBssInfo = prAdapter->aprBssInfo[ucBssIndex];
+	if (!prBssInfo)
+		return;
+	if (IS_BSS_P2P(prBssInfo) && prBssInfo->u4PrivateData < KAL_P2P_NUM)
+		prP2pSpecificBssInfo = prAdapter->rWifiVar.prP2pSpecificBssInfo[
+			prBssInfo->u4PrivateData];
 
-	if (GET_BSS_INFO_BY_INDEX(prAdapter, ucBssIndex)->
+	if ((prAdapter->fgIsP2PRegistered &&
+	     GET_BSS_INFO_BY_INDEX(prAdapter, ucBssIndex)->
+			eNetworkType == NETWORK_TYPE_P2P &&
+	     kalP2PGetTkipCipher(prAdapter->prGlueInfo,
+				 (uint8_t) prBssInfo->u4PrivateData)) ||
+	    (GET_BSS_INFO_BY_INDEX(prAdapter, ucBssIndex)->
 			eNetworkType == NETWORK_TYPE_AIS &&
-	    (eAuthMode ==
+	     (eAuthMode ==
 			AUTH_MODE_WPA ||
-	     eAuthMode ==
-			AUTH_MODE_WPA_PSK)) {
+	      eAuthMode ==
+			AUTH_MODE_WPA_PSK))) {
+		if (prAdapter->fgIsP2PRegistered && prP2pSpecificBssInfo
+		    && (prP2pSpecificBssInfo->u2WpaIeLen != 0)) {
+			kalMemCopy(pucBuffer,
+				prP2pSpecificBssInfo->aucWpaIeBuffer,
+				prP2pSpecificBssInfo->u2WpaIeLen);
+			prMsduInfo->u2FrameLength +=
+			    prP2pSpecificBssInfo->u2WpaIeLen;
+			return;
+		}
 		/* Construct a WPA IE for association request frame. */
 		WPA_IE(pucBuffer)->ucElemId = ELEM_ID_WPA;
 		WPA_IE(pucBuffer)->ucLength = ELEM_ID_WPA_LEN_FIXED;
@@ -1419,6 +1463,13 @@ void rsnGenerateWPAIE(IN struct ADAPTER *prAdapter,
 		WPA_IE(pucBuffer)->ucOuiType = VENDOR_OUI_TYPE_WPA;
 		WLAN_SET_FIELD_16(&WPA_IE(pucBuffer)->u2Version, 1);
 
+		if (prAdapter->fgIsP2PRegistered
+		    && GET_BSS_INFO_BY_INDEX(prAdapter,
+			     ucBssIndex)->eNetworkType == NETWORK_TYPE_P2P) {
+			WLAN_SET_FIELD_32(
+				&WPA_IE(pucBuffer)->u4GroupKeyCipherSuite,
+				WPA_CIPHER_SUITE_TKIP);
+		} else
 			WLAN_SET_FIELD_32(
 				&WPA_IE(pucBuffer)->u4GroupKeyCipherSuite,
 				prBssInfo->
@@ -1429,6 +1480,11 @@ void rsnGenerateWPAIE(IN struct ADAPTER *prAdapter,
 
 		WLAN_SET_FIELD_16(&WPA_IE(pucBuffer)->
 			u2PairwiseKeyCipherSuiteCount, 1);
+		if (prAdapter->fgIsP2PRegistered
+			&& GET_BSS_INFO_BY_INDEX(prAdapter, ucBssIndex)->
+			eNetworkType == NETWORK_TYPE_P2P) {
+			WLAN_SET_FIELD_32(cp, WPA_CIPHER_SUITE_TKIP);
+		} else
 			WLAN_SET_FIELD_32(cp, prBssInfo
 						->u4RsnSelectedPairwiseCipher);
 
@@ -1436,6 +1492,11 @@ void rsnGenerateWPAIE(IN struct ADAPTER *prAdapter,
 
 		WLAN_SET_FIELD_16(cp, 1);
 		cp += 2;
+		if (prAdapter->fgIsP2PRegistered
+		    && GET_BSS_INFO_BY_INDEX(prAdapter, ucBssIndex)->
+			eNetworkType == NETWORK_TYPE_P2P) {
+			WLAN_SET_FIELD_32(cp, WPA_AKM_SUITE_PSK);
+		} else
 			WLAN_SET_FIELD_32(cp, prBssInfo
 						->u4RsnSelectedAKMSuite);
 		cp += 4;
@@ -1472,6 +1533,7 @@ void rsnGenerateRSNIE(IN struct ADAPTER *prAdapter,
 	struct STA_RECORD *prStaRec;
 	enum ENUM_PARAM_AUTH_MODE eAuthMode;
 	struct AIS_SPECIFIC_BSS_INFO *prAisSpecBssInfo;
+	struct BSS_INFO *prBssInfo;
 
 	DEBUGFUNC("rsnGenerateRSNIE");
 
@@ -1483,13 +1545,22 @@ void rsnGenerateRSNIE(IN struct ADAPTER *prAdapter,
 	prAisSpecBssInfo = aisGetAisSpecBssInfo(prAdapter, ucBssIndex);
 	eAuthMode = aisGetAuthMode(prAdapter, ucBssIndex);
 
-	/* For FT, we reuse the RSN Element composed in userspace */
-	if (authAddRSNIE_impl(prAdapter, prMsduInfo)) {
+	prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter, ucBssIndex);
+	if (!prBssInfo || (IS_BSS_P2P(prBssInfo) &&
+			    prBssInfo->u4PrivateData >= KAL_P2P_NUM))
+		return;
+	/* Only AIS may use the station's FT association element. */
+	if (IS_BSS_AIS(prBssInfo) && authAddRSNIE_impl(prAdapter, prMsduInfo)) {
 		DBGLOG(RSN, TRACE, "RSN IE: authAddRSNIE return\n");
 		return;
 	}
 
 	if (
+		((prAdapter->fgIsP2PRegistered) &&
+		 (GET_BSS_INFO_BY_INDEX(prAdapter,
+			ucBssIndex)->eNetworkType == NETWORK_TYPE_P2P)
+		 && (kalP2PGetCcmpCipher(prAdapter->prGlueInfo,
+			(uint8_t) prBssInfo->u4PrivateData))) ||
 		   (GET_BSS_INFO_BY_INDEX(prAdapter,
 					  ucBssIndex)->eNetworkType ==
 		    NETWORK_TYPE_AIS /* prCurrentBss->fgIERSN */  &&
@@ -1609,6 +1680,59 @@ void rsnGenerateRSNIE(IN struct ADAPTER *prAdapter,
 
 }				/* rsnGenerateRSNIE */
 
+/* BL8000 Gen4m V10 and EEA, .text+0x11311c and +0x1131d4.
+ * Only AP/GO owns these elements. p2pFuncParseBeaconContent caches
+ * complete IEs, including the two-byte header. The append tables reserve
+ * the corresponding maximum length (44 or 40 bytes) before composition.
+ */
+static void rsnAppendRoleIE(struct ADAPTER *ad, struct MSDU_INFO *msdu,
+			    u8 element)
+{
+	struct P2P_SPECIFIC_BSS_INFO *spec;
+	struct BSS_INFO *bss;
+	const u8 *ie;
+	u16 len;
+
+	if (!ad || !msdu || !msdu->prPacket ||
+	    msdu->ucBssIndex >= ARRAY_SIZE(ad->aprBssInfo))
+		return;
+	bss = GET_BSS_INFO_BY_INDEX(ad, msdu->ucBssIndex);
+	if (!bss || !IS_BSS_APGO(bss) ||
+	    bss->u4PrivateData >= ARRAY_SIZE(ad->rWifiVar.prP2pSpecificBssInfo))
+		return;
+	spec = ad->rWifiVar.prP2pSpecificBssInfo[bss->u4PrivateData];
+	if (!spec)
+		return;
+
+	if (element == ELEM_ID_RSNX) {
+		ie = spec->aucRsnxIeBuffer;
+		len = spec->u2RsnxIeLen;
+		if (len > sizeof(spec->aucRsnxIeBuffer))
+			return;
+	} else {
+		ie = spec->aucOweIeBuffer;
+		len = spec->u2OweIeLen;
+		if (len > sizeof(spec->aucOweIeBuffer))
+			return;
+	}
+	if (len < ELEM_HDR_LEN || ie[0] != element ||
+	    len != ELEM_HDR_LEN + ie[1] || len > U16_MAX - msdu->u2FrameLength)
+		return;
+
+	kalMemCopy((u8 *)msdu->prPacket + msdu->u2FrameLength, ie, len);
+	msdu->u2FrameLength += len;
+}
+
+void rsnGenerateRSNXIE(struct ADAPTER *ad, struct MSDU_INFO *msdu)
+{
+	rsnAppendRoleIE(ad, msdu, ELEM_ID_RSNX);
+}
+
+void rsnGenerateOWEIE(struct ADAPTER *ad, struct MSDU_INFO *msdu)
+{
+	rsnAppendRoleIE(ad, msdu, ELEM_ID_VENDOR);
+}
+
 /*----------------------------------------------------------------------------*/
 /*!
  * \brief Parse the given IE buffer and check if it is WFA IE and return Type
@@ -1650,6 +1774,160 @@ rsnParseCheckForWFAInfoElem(IN struct ADAPTER *prAdapter,
 	return FALSE;
 
 }				/* end of rsnParseCheckForWFAInfoElem() */
+
+/*----------------------------------------------------------------------------*/
+/*!
+ * \brief Parse the given IE buffer and check if it is RSN IE with CCMP PSK
+ *
+ * \param[in] prAdapter             Pointer to Adapter
+ * \param[in] prSwRfb               Pointer to the rx buffer
+ * \param[in] pIE                   Pointer rthe buffer of Information Element.
+ * \param[out] prStatusCode     Pointer to the return status code.
+
+ * \retval none
+ */
+/*----------------------------------------------------------------------------*/
+void rsnParserCheckForRSNCCMPPSK(struct ADAPTER *prAdapter,
+				 struct RSN_INFO_ELEM *prIe,
+				 struct STA_RECORD *prStaRec,
+				 uint16_t *pu2StatusCode)
+{
+
+	struct RSN_INFO rRsnIe;
+	struct BSS_INFO *prBssInfo;
+	uint8_t i;
+	uint16_t statusCode;
+
+	prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter,
+					  prStaRec->ucBssIndex);
+	*pu2StatusCode = STATUS_CODE_INVALID_INFO_ELEMENT;
+
+	if (rsnParseRsnIE(prAdapter, prIe, &rRsnIe)) {
+		if ((rRsnIe.u4PairwiseKeyCipherSuiteCount != 1)
+		    || (rRsnIe.au4PairwiseKeyCipherSuite[0] !=
+			RSN_CIPHER_SUITE_CCMP)) {
+			*pu2StatusCode = STATUS_CODE_INVALID_PAIRWISE_CIPHER;
+			return;
+		}
+		/* When softap's conf support both TKIP&CCMP,
+		 * the Group Cipher Suite would be TKIP
+		 * If we check the Group Cipher Suite == CCMP
+		 * about peer's Asso Req
+		 * The connection would be fail
+		 * due to STATUS_CODE_INVALID_GROUP_CIPHER
+		 */
+		if (rRsnIe.u4GroupKeyCipherSuite != RSN_CIPHER_SUITE_CCMP &&
+			!prAdapter->rWifiVar.fgReuseRSNIE) {
+			*pu2StatusCode = STATUS_CODE_INVALID_GROUP_CIPHER;
+			return;
+		}
+
+		if ((rRsnIe.u4AuthKeyMgtSuiteCount != 1)
+			|| ((rRsnIe.au4AuthKeyMgtSuite[0] != RSN_AKM_SUITE_PSK)
+			&& (rRsnIe.au4AuthKeyMgtSuite[0] != RSN_AKM_SUITE_OWE)
+			)) {
+			DBGLOG(RSN, WARN, "RSN with invalid AKMP\n");
+			*pu2StatusCode = STATUS_CODE_INVALID_AKMP;
+			return;
+		}
+
+		if (prAdapter->rWifiVar.fgSapCheckPmkidInDriver
+			&& prBssInfo->u4RsnSelectedAKMSuite
+				== RSN_AKM_SUITE_SAE
+			&& rRsnIe.u2PmkidCount > 0) {
+			struct PMKID_ENTRY *entry =
+				rsnSearchPmkidEntry(prAdapter,
+				prStaRec->aucMacAddr,
+				prStaRec->ucBssIndex);
+
+			DBGLOG(RSN, LOUD,
+				"Parse PMKID " PMKSTR " from " MACSTR "\n",
+				rRsnIe.aucPmkid[0], rRsnIe.aucPmkid[1],
+				rRsnIe.aucPmkid[2], rRsnIe.aucPmkid[3],
+				rRsnIe.aucPmkid[4], rRsnIe.aucPmkid[5],
+				rRsnIe.aucPmkid[6], rRsnIe.aucPmkid[7],
+				rRsnIe.aucPmkid[8], rRsnIe.aucPmkid[9],
+				rRsnIe.aucPmkid[10], rRsnIe.aucPmkid[11],
+				rRsnIe.aucPmkid[12] + rRsnIe.aucPmkid[13],
+				rRsnIe.aucPmkid[14], rRsnIe.aucPmkid[15],
+				MAC2STR(prStaRec->aucMacAddr));
+
+			if (!entry) {
+				DBGLOG(RSN, WARN, "RSN with no PMKID\n");
+				*pu2StatusCode = STATUS_INVALID_PMKID;
+				return;
+			} else if (kalMemCmp(
+				rRsnIe.aucPmkid,
+				entry->rBssidInfo.arPMKID,
+				IW_PMKID_LEN) != 0) {
+				DBGLOG(RSN, WARN, "RSN with invalid PMKID\n");
+				*pu2StatusCode = STATUS_INVALID_PMKID;
+				return;
+			}
+
+		}
+
+		DBGLOG(RSN, TRACE, "RSN with CCMP-PSK\n");
+		*pu2StatusCode = WLAN_STATUS_SUCCESS;
+
+		/* AP PMF */
+		/* 1st check: if already PMF connection, reject assoc req:
+		 * error 30 ASSOC_REJECTED_TEMPORARILY
+		 */
+
+		if (prBssInfo->u4RsnSelectedAKMSuite ==
+			RSN_AKM_SUITE_OWE)
+			DBGLOG(RSN, INFO, "[OWE] Ignore PMF check\n");
+		else if (rsnCheckBipKeyInstalled(prAdapter, prStaRec)) {
+			DBGLOG(AAA, INFO,
+				"Drop RxAssoc\n");
+			*pu2StatusCode = STATUS_CODE_ASSOC_REJECTED_TEMPORARILY;
+			return;
+		}
+
+		/* if RSN capability not exist, just return */
+		if (!rRsnIe.fgRsnCapPresent) {
+			*pu2StatusCode = WLAN_STATUS_SUCCESS;
+			return;
+		}
+
+		prStaRec->rPmfCfg.fgMfpc = (rRsnIe.u2RsnCap &
+					    ELEM_WPA_CAP_MFPC) ? 1 : 0;
+		prStaRec->rPmfCfg.fgMfpr = (rRsnIe.u2RsnCap &
+					    ELEM_WPA_CAP_MFPR) ? 1 : 0;
+
+		prStaRec->rPmfCfg.fgSaeRequireMfp = FALSE;
+
+		for (i = 0; i < rRsnIe.u4AuthKeyMgtSuiteCount; i++) {
+			if ((rRsnIe.au4AuthKeyMgtSuite[i] ==
+			     RSN_AKM_SUITE_802_1X_SHA256) ||
+			    (rRsnIe.au4AuthKeyMgtSuite[i] ==
+			     RSN_AKM_SUITE_PSK_SHA256)) {
+				DBGLOG(RSN, INFO, "STA SHA256 support\n");
+				prStaRec->rPmfCfg.fgSha256 = TRUE;
+				break;
+			} else if (rRsnIe.au4AuthKeyMgtSuite[i] ==
+				RSN_AKM_SUITE_SAE) {
+				DBGLOG(RSN, INFO, "STA SAE support\n");
+				prStaRec->rPmfCfg.fgSaeRequireMfp = TRUE;
+				break;
+			}
+		}
+
+		DBGLOG(RSN, INFO,
+		       "STA Assoc req mfpc:%d, mfpr:%d, sha256:%d, bssIndex:%d, applyPmf:%d\n",
+		       prStaRec->rPmfCfg.fgMfpc, prStaRec->rPmfCfg.fgMfpr,
+		       prStaRec->rPmfCfg.fgSha256, prStaRec->ucBssIndex,
+		       prStaRec->rPmfCfg.fgApplyPmf);
+
+		/* if PMF validation fail, return success as legacy association
+		 */
+		statusCode = rsnPmfCapableValidation(prAdapter, prBssInfo,
+						     prStaRec);
+		*pu2StatusCode = statusCode;
+	}
+
+}
 
 /*----------------------------------------------------------------------------*/
 /*!
@@ -2528,6 +2806,42 @@ u_int8_t rsnCheckSecurityModeChanged(
 	return FALSE;
 }
 
+#define WPS_DEV_OUI_WFA                 0x0050f204
+#define ATTR_RESPONSE_TYPE              0x103b
+
+#define ATTR_VERSION                    0x104a
+#define ATTR_VENDOR_EXT                 0x1049
+#define WPS_VENDOR_ID_WFA               14122
+
+void rsnGenerateWSCIEForAssocRsp(struct ADAPTER *prAdapter,
+				 struct MSDU_INFO *prMsduInfo)
+{
+	struct WIFI_VAR *prWifiVar = NULL;
+	struct BSS_INFO *prP2pBssInfo = (struct BSS_INFO *)NULL;
+	uint16_t u2IELen = 0;
+	uint8_t ucType = 3;
+
+	prWifiVar = &(prAdapter->rWifiVar);
+
+	DBGLOG(RSN, TRACE, "WPS: Building WPS IE for (Re)Association Response");
+	prP2pBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter, prMsduInfo->ucBssIndex);
+
+	if (prP2pBssInfo->eNetworkType != NETWORK_TYPE_P2P)
+		return;
+
+	u2IELen = kalP2PCalWSC_IELen(prAdapter->prGlueInfo, ucType,
+				     (uint8_t) prP2pBssInfo->u4PrivateData);
+
+	kalP2PGenWSC_IE(prAdapter->prGlueInfo,
+			ucType,
+			(uint8_t *) ((unsigned long) prMsduInfo->prPacket +
+				  (unsigned long) prMsduInfo->u2FrameLength),
+			(uint8_t) prP2pBssInfo->u4PrivateData);
+	prMsduInfo->u2FrameLength += (uint16_t) kalP2PCalWSC_IELen(
+					prAdapter->prGlueInfo, ucType,
+					(uint8_t) prP2pBssInfo->u4PrivateData);
+}
+
 /* AP PMF */
 /*----------------------------------------------------------------------------*/
 /*!
@@ -2865,4 +3179,320 @@ u_int8_t rsnIsFtOverTheAir(IN struct ADAPTER *prAdapter, IN uint8_t ucBssIdx,
 		return TRUE;
 
 	return FALSE;
+}
+
+uint8_t rsnApCheckSaQueryTimeout(IN struct ADAPTER
+				 *prAdapter, IN struct STA_RECORD *prStaRec)
+{
+	struct BSS_INFO *prBssInfo;
+	uint32_t now;
+
+	GET_CURRENT_SYSTIME(&now);
+
+	if (CHECK_FOR_TIMEOUT(now, prStaRec->rPmfCfg.u4SAQueryStart,
+			      TU_TO_MSEC(1000))) {
+		DBGLOG(RSN, INFO, "association SA Query timed out\n");
+
+		/* XXX PMF TODO how to report STA REC disconnect?? */
+		/* when SAQ retry count timeout, clear this STA */
+		prStaRec->rPmfCfg.ucSAQueryTimedOut = 1;
+		prStaRec->rPmfCfg.u2TransactionID = 0;
+		prStaRec->rPmfCfg.u4SAQueryCount = 0;
+		cnmTimerStopTimer(prAdapter, &prStaRec->rPmfCfg.rSAQueryTimer);
+
+		prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter,
+						  prStaRec->ucBssIndex);
+
+		/* refer to p2pRoleFsmRunEventRxDeauthentication */
+		if (prBssInfo->eCurrentOPMode == OP_MODE_ACCESS_POINT) {
+			if (bssRemoveClient(prAdapter, prBssInfo, prStaRec)) {
+				/* Indicate disconnect to Host. */
+				p2pFuncDisconnect(prAdapter, prBssInfo,
+					prStaRec, FALSE, 0);
+				/* Deactive BSS if PWR is IDLE and no peer */
+				if (IS_NET_PWR_STATE_IDLE(prAdapter,
+					prBssInfo->ucBssIndex)
+				    &&
+				    (bssGetClientCount(prAdapter, prBssInfo)
+					== 0)) {
+					/* All Peer disconnected !!
+					 * Stop BSS now!!
+					 */
+					p2pFuncStopComplete(prAdapter,
+						prBssInfo);
+				}
+			}
+		}
+
+		return 1;
+	}
+
+	return 0;
+}
+
+void rsnApStartSaQueryTimer(IN struct ADAPTER *prAdapter,
+			    IN unsigned long ulParamPtr)
+{
+	struct STA_RECORD *prStaRec = (struct STA_RECORD *) ulParamPtr;
+	struct BSS_INFO *prBssInfo;
+	struct MSDU_INFO *prMsduInfo;
+	struct ACTION_SA_QUERY_FRAME *prTxFrame;
+	uint16_t u2PayloadLen;
+
+	DBGLOG(RSN, INFO, "MFP: AP Start Sa Query timer\n");
+
+	if (!prStaRec)
+		return;
+
+	prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter, prStaRec->ucBssIndex);
+
+	if (prStaRec->rPmfCfg.u4SAQueryCount > 0
+	    && rsnApCheckSaQueryTimeout(prAdapter, prStaRec)) {
+		DBGLOG(RSN, INFO,
+		       "MFP: retry max timeout, u4SaQueryCount count =%d\n",
+		       prStaRec->rPmfCfg.u4SAQueryCount);
+		return;
+	}
+
+	prMsduInfo = (struct MSDU_INFO *)cnmMgtPktAlloc(prAdapter,
+							MAC_TX_RESERVED_FIELD +
+							PUBLIC_ACTION_MAX_LEN);
+
+	if (!prMsduInfo)
+		return;
+
+	prTxFrame = (struct ACTION_SA_QUERY_FRAME *)
+	    ((unsigned long)(prMsduInfo->prPacket) + MAC_TX_RESERVED_FIELD);
+
+	prTxFrame->u2FrameCtrl = MAC_FRAME_ACTION;
+	if (rsnCheckBipKeyInstalled(prAdapter, prStaRec))
+		prTxFrame->u2FrameCtrl |= MASK_FC_PROTECTED_FRAME;
+	COPY_MAC_ADDR(prTxFrame->aucDestAddr, prStaRec->aucMacAddr);
+	COPY_MAC_ADDR(prTxFrame->aucSrcAddr, prBssInfo->aucBSSID);
+	COPY_MAC_ADDR(prTxFrame->aucBSSID, prBssInfo->aucBSSID);
+
+	prTxFrame->ucCategory = CATEGORY_SA_QUERY_ACTION;
+	prTxFrame->ucAction = ACTION_SA_QUERY_REQUEST;
+
+	if (prStaRec->rPmfCfg.u4SAQueryCount == 0)
+		GET_CURRENT_SYSTIME(&prStaRec->rPmfCfg.u4SAQueryStart);
+
+	/* if retry, transcation id ++ */
+	if (prStaRec->rPmfCfg.u4SAQueryCount) {
+		prStaRec->rPmfCfg.u2TransactionID++;
+	} else {
+		/* if first SAQ request, random pick transaction id */
+		prStaRec->rPmfCfg.u2TransactionID =
+		    (uint16_t) (kalRandomNumber() & 0xFFFF);
+	}
+
+	DBGLOG(RSN, INFO, "SAQ transaction id:%d\n",
+	       prStaRec->rPmfCfg.u2TransactionID);
+
+	/* trnsform U16 to U8 array */
+	prTxFrame->ucTransId[0] = ((prStaRec->rPmfCfg.u2TransactionID
+				& 0xff00) >> 8);
+	prTxFrame->ucTransId[1] = ((prStaRec->rPmfCfg.u2TransactionID
+				& 0x00ff) >> 0);
+
+	prStaRec->rPmfCfg.u4SAQueryCount++;
+
+	u2PayloadLen = 2 + ACTION_SA_QUERY_TR_ID_LEN;
+
+	/* 4 <3> Update information of MSDU_INFO_T */
+	TX_SET_MMPDU(prAdapter,
+		     prMsduInfo,
+		     prStaRec->ucBssIndex,
+		     prStaRec->ucIndex,
+		     WLAN_MAC_MGMT_HEADER_LEN,
+		     WLAN_MAC_MGMT_HEADER_LEN + u2PayloadLen, NULL,
+		     MSDU_RATE_MODE_AUTO);
+
+	/* 4 Enqueue the frame to send this action frame. */
+	nicTxEnqueueMsdu(prAdapter, prMsduInfo);
+
+	DBGLOG(RSN, INFO, "AP Set SA Query timer %d (%d Tu)\n",
+	       prStaRec->rPmfCfg.u4SAQueryCount, 201);
+
+	cnmTimerStartTimer(prAdapter,
+			   &prStaRec->rPmfCfg.rSAQueryTimer, TU_TO_MSEC(201));
+
+}
+
+void rsnApStartSaQuery(IN struct ADAPTER *prAdapter,
+		       IN struct STA_RECORD *prStaRec)
+{
+	DBGLOG(RSN, INFO, "rsnApStartSaQuery\n");
+
+	if (prStaRec) {
+		cnmTimerStopTimer(prAdapter,
+				  &prStaRec->rPmfCfg.rSAQueryTimer);
+		cnmTimerInitTimer(prAdapter,
+			  &prStaRec->rPmfCfg.rSAQueryTimer,
+			  (PFN_MGMT_TIMEOUT_FUNC)rsnApStartSaQueryTimer,
+			  (unsigned long) prStaRec);
+
+		if (prStaRec->rPmfCfg.u4SAQueryCount == 0)
+			rsnApStartSaQueryTimer(prAdapter,
+						(unsigned long)prStaRec);
+	}
+}
+
+void rsnApStopSaQuery(IN struct ADAPTER *prAdapter,
+		      IN struct STA_RECORD *prStaRec)
+{
+	cnmTimerStopTimer(prAdapter, &prStaRec->rPmfCfg.rSAQueryTimer);
+	prStaRec->rPmfCfg.u2TransactionID = 0;
+	prStaRec->rPmfCfg.u4SAQueryCount = 0;
+	prStaRec->rPmfCfg.ucSAQueryTimedOut = 0;
+}
+
+void rsnApSaQueryRequest(IN struct ADAPTER *prAdapter,
+			 IN struct SW_RFB *prSwRfb)
+{
+	struct BSS_INFO *prBssInfo;
+	struct MSDU_INFO *prMsduInfo;
+	struct ACTION_SA_QUERY_FRAME *prRxFrame = NULL;
+	uint16_t u2PayloadLen;
+	struct STA_RECORD *prStaRec;
+	struct ACTION_SA_QUERY_FRAME *prTxFrame;
+
+	if (!prSwRfb)
+		return;
+
+	prStaRec = cnmGetStaRecByIndex(prAdapter, prSwRfb->ucStaRecIdx);
+	if (!prStaRec)		/* Todo:: for not AIS check */
+		return;
+
+	prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter, prStaRec->ucBssIndex);
+	prRxFrame = (struct ACTION_SA_QUERY_FRAME *)
+	    prSwRfb->pvHeader;
+	if (!prRxFrame)
+		return;
+
+	DBGLOG(RSN, INFO,
+	       "IEEE 802.11: AP Received SA Query Request from " MACSTR
+	       "\n", MAC2STR(prStaRec->aucMacAddr));
+
+	DBGLOG_MEM8(RSN, INFO, prRxFrame->ucTransId, ACTION_SA_QUERY_TR_ID_LEN);
+
+	if (!rsnCheckBipKeyInstalled(prAdapter, prStaRec)) {
+		DBGLOG(RSN, INFO,
+		       "IEEE 802.11: AP Ignore SA Query Request non-PMF STA "
+		       MACSTR "\n", MAC2STR(prStaRec->aucMacAddr));
+		return;
+	}
+
+	DBGLOG(RSN, INFO,
+	       "IEEE 802.11: Sending SA Query Response to " MACSTR "\n",
+	       MAC2STR(prStaRec->aucMacAddr));
+
+	prMsduInfo = (struct MSDU_INFO *)cnmMgtPktAlloc(prAdapter,
+							MAC_TX_RESERVED_FIELD +
+							PUBLIC_ACTION_MAX_LEN);
+
+	if (!prMsduInfo)
+		return;
+
+	/* drop cipher mismatch */
+	if (rsnCheckBipKeyInstalled(prAdapter, prStaRec)) {
+		if (prSwRfb->fgIsCipherMS ||
+			prSwRfb->fgIsCipherLenMS) {
+			/* if cipher mismatch, or incorrect encrypt,
+			 * just drop
+			 */
+			DBGLOG(RSN, ERROR, "drop SAQ req CM/CLM=1\n");
+			return;
+		}
+	}
+
+	prTxFrame = (struct ACTION_SA_QUERY_FRAME *)
+	    ((unsigned long)(prMsduInfo->prPacket) + MAC_TX_RESERVED_FIELD);
+
+	prTxFrame->u2FrameCtrl = MAC_FRAME_ACTION;
+	if (rsnCheckBipKeyInstalled(prAdapter, prStaRec)) {
+		prTxFrame->u2FrameCtrl |= MASK_FC_PROTECTED_FRAME;
+		DBGLOG(RSN, INFO, "AP SAQ resp set FC PF bit\n");
+	}
+	COPY_MAC_ADDR(prTxFrame->aucDestAddr, prStaRec->aucMacAddr);
+	COPY_MAC_ADDR(prTxFrame->aucSrcAddr, prBssInfo->aucBSSID);
+	COPY_MAC_ADDR(prTxFrame->aucBSSID, prBssInfo->aucBSSID);
+
+	prTxFrame->ucCategory = CATEGORY_SA_QUERY_ACTION;
+	prTxFrame->ucAction = ACTION_SA_QUERY_RESPONSE;
+
+	kalMemCopy(prTxFrame->ucTransId, prRxFrame->ucTransId,
+		   ACTION_SA_QUERY_TR_ID_LEN);
+
+	u2PayloadLen = 2 + ACTION_SA_QUERY_TR_ID_LEN;
+
+	/* 4 <3> Update information of MSDU_INFO_T */
+	TX_SET_MMPDU(prAdapter,
+		     prMsduInfo,
+		     prStaRec->ucBssIndex,
+		     prStaRec->ucIndex,
+		     WLAN_MAC_MGMT_HEADER_LEN,
+		     WLAN_MAC_MGMT_HEADER_LEN + u2PayloadLen, NULL,
+		     MSDU_RATE_MODE_AUTO);
+
+	/* 4 Enqueue the frame to send this action frame. */
+	nicTxEnqueueMsdu(prAdapter, prMsduInfo);
+
+}
+
+void rsnApSaQueryAction(IN struct ADAPTER *prAdapter, IN struct SW_RFB *prSwRfb)
+{
+	struct ACTION_SA_QUERY_FRAME *prRxFrame;
+	struct STA_RECORD *prStaRec;
+	uint16_t u2SwapTrID;
+
+	prRxFrame = (struct ACTION_SA_QUERY_FRAME *)
+	    prSwRfb->pvHeader;
+	prStaRec = cnmGetStaRecByIndex(prAdapter, prSwRfb->ucStaRecIdx);
+
+	if (prStaRec == NULL) {
+		DBGLOG(RSN, INFO, "rsnApSaQueryAction: prStaRec is NULL");
+		return;
+	}
+
+	DBGLOG(RSN, TRACE,
+	       "AP PMF SAQ action enter from " MACSTR "\n",
+	       MAC2STR(prStaRec->aucMacAddr));
+	if (prSwRfb->u2PacketLen < ACTION_SA_QUERY_TR_ID_LEN) {
+		DBGLOG(RSN, INFO,
+		       "IEEE 802.11: Too short SA Query Action frame (len=%lu)\n",
+		       (unsigned long)prSwRfb->u2PacketLen);
+		return;
+	}
+
+	if (prRxFrame->ucAction == ACTION_SA_QUERY_REQUEST) {
+		rsnApSaQueryRequest(prAdapter, prSwRfb);
+		return;
+	}
+
+	if (prRxFrame->ucAction != ACTION_SA_QUERY_RESPONSE) {
+		DBGLOG(RSN, INFO,
+		       "IEEE 802.11: Unexpected SA Query Action %d\n",
+		       prRxFrame->ucAction);
+		return;
+	}
+
+	DBGLOG(RSN, INFO,
+	       "IEEE 802.11: Received SA Query Response from " MACSTR "\n",
+	       MAC2STR(prStaRec->aucMacAddr));
+
+	DBGLOG_MEM8(RSN, INFO, prRxFrame->ucTransId, ACTION_SA_QUERY_TR_ID_LEN);
+
+	/* MLME-SAQuery.confirm */
+	/* transform to network byte order */
+	u2SwapTrID = htons(prStaRec->rPmfCfg.u2TransactionID);
+	if (kalMemCmp((uint8_t *) &u2SwapTrID, prRxFrame->ucTransId,
+		      ACTION_SA_QUERY_TR_ID_LEN) == 0) {
+		DBGLOG(RSN, INFO, "AP Reply to SA Query received\n");
+		rsnApStopSaQuery(prAdapter, prStaRec);
+	} else {
+		DBGLOG(RSN, INFO,
+		       "IEEE 802.11: AP No matching SA Query transaction identifier found\n");
+	}
+
 }

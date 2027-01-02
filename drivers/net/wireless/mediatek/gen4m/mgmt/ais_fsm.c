@@ -73,6 +73,7 @@
  * Disabled interfaces are not registered by this built-in driver.
  */
 #include "precomp.h"
+#include "bl8000_wlan.h"
 #include "gl_cfg80211.h"
 #include "mddp.h"
 /*******************************************************************************
@@ -1589,6 +1590,7 @@ void aisFsmSteps(IN struct ADAPTER *prAdapter,
 			break;
 
 		case AIS_STATE_SEARCH:
+			bl8000_join_note(BL_JOIN_SEARCH, 0);
 			/* 4 <1> Search for a matched candidate and save
 			 * it to prTargetBssDesc.
 			 * changing the state,
@@ -1658,7 +1660,7 @@ void aisFsmSteps(IN struct ADAPTER *prAdapter,
 				u2ScanIELen =
 				    (uint16_t) prScanRequest->u4IELength;
 			} else {
-				u2ScanIELen = 0;
+				u2ScanIELen = prConnSettings->u2WSCIELen;
 			}
 
 			prScanReqMsg =
@@ -1866,6 +1868,12 @@ void aisFsmSteps(IN struct ADAPTER *prAdapter,
 			if (u2ScanIELen > 0) {
 				kalMemCopy(prScanReqMsg->aucIE,
 					   prScanRequest->pucIE, u2ScanIELen);
+			} else {
+				if (prConnSettings->u2WSCIELen > 0) {
+					kalMemCopy(prScanReqMsg->aucIE,
+						   &prConnSettings->aucWSCIE,
+						   prConnSettings->u2WSCIELen);
+				}
 			}
 			prScanReqMsg->u2IELen = u2ScanIELen;
 
@@ -1896,6 +1904,23 @@ void aisFsmSteps(IN struct ADAPTER *prAdapter,
 			break;
 
 		case AIS_STATE_REQ_CHANNEL_JOIN:
+			bl8000_join_note(BL_JOIN_CHANNEL, 0);
+			if (!prAisFsmInfo->prTargetBssDesc) {
+				bl8000_join_note(BL_JOIN_CH_BAD, -ENOENT);
+				eNextState = prAisBssInfo->eConnectionState ==
+					MEDIA_STATE_CONNECTED ? AIS_STATE_NORMAL_TR :
+					AIS_STATE_JOIN_FAILURE;
+				fgIsTransition = TRUE;
+				break;
+			}
+			/* Previous attempts can leave an AP status and association
+			 * IEs on the candidate. They do not describe this join.
+			 */
+			if (prAisBssInfo->eConnectionState == MEDIA_STATE_DISCONNECTED) {
+				prAisFsmInfo->prTargetBssDesc->u2JoinStatus = 0;
+				prConnSettings->u4ReqIeLength = 0;
+				prConnSettings->u4RspIeLength = 0;
+			}
 			/* stop Tx due to we need to connect a new AP. even the
 			 ** new AP is operating on the same channel with current
 			 ** , we still need to stop Tx, because firmware should
@@ -1916,6 +1941,12 @@ void aisFsmSteps(IN struct ADAPTER *prAdapter,
 				sizeof(struct MSG_CH_REQ));
 			if (!prMsgChReq) {
 				DBGLOG(AIS, ERROR, "Can't indicate CNM\n");
+				bl8000_join_note(BL_JOIN_CH_BAD, -ENOMEM);
+				if (prAisBssInfo->eConnectionState == MEDIA_STATE_DISCONNECTED) {
+					eNextState = AIS_STATE_JOIN_FAILURE;
+					fgIsTransition = TRUE;
+					break;
+				}
 				return;
 			}
 
@@ -1967,11 +1998,17 @@ void aisFsmSteps(IN struct ADAPTER *prAdapter,
 				       &prMsgChReq->ucRfCenterFreqSeg1,
 				       &prMsgChReq->ucPrimaryChannel);
 
+			/* Bound the initial wait for a reply using the AIS join
+			 * budget. The accepted grant replaces this timer with its
+			 * own interval. No grant means no authentication TX.
+			 */
+			prAisFsmInfo->fgIsChannelRequested = TRUE;
+			if (prAisBssInfo->eConnectionState == MEDIA_STATE_DISCONNECTED)
+				cnmTimerStartTimer(prAdapter, &prAisFsmInfo->rJoinTimeoutTimer,
+						   SEC_TO_MSEC(AIS_JOIN_TIMEOUT));
 			mboxSendMsg(prAdapter, MBOX_ID_0,
 				    (struct MSG_HDR *)prMsgChReq,
 				    MSG_SEND_METHOD_BUF);
-
-			prAisFsmInfo->fgIsChannelRequested = TRUE;
 			break;
 
 		case AIS_STATE_JOIN:
@@ -2528,6 +2565,7 @@ void aisFsmStateAbort(IN struct ADAPTER *prAdapter,
 
 	case AIS_STATE_REQ_CHANNEL_JOIN:
 		/* Release channel to CNM */
+		cnmTimerStopTimer(prAdapter, &prAisFsmInfo->rJoinTimeoutTimer);
 		aisFsmReleaseCh(prAdapter, ucBssIndex);
 
 		/* in case roaming is triggered */
@@ -3669,7 +3707,18 @@ void aisFsmRunEventJoinTimeout(IN struct ADAPTER *prAdapter,
 	GET_CURRENT_SYSTIME(&rCurrentTime);
 
 	switch (prAisFsmInfo->eCurrentState) {
+	case AIS_STATE_REQ_CHANNEL_JOIN:
+		bl8000_join_note(BL_JOIN_EXPIRED, -ETIMEDOUT);
+		aisFsmReleaseCh(prAdapter, ucBssIndex);
+		if (prAisBssInfo->eConnectionState == MEDIA_STATE_DISCONNECTED) {
+			if (prAisFsmInfo->prTargetBssDesc)
+				prAisFsmInfo->prTargetBssDesc->u2JoinStatus =
+					STATUS_CODE_JOIN_TIMEOUT;
+			eNextState = AIS_STATE_JOIN_FAILURE;
+		}
+		break;
 	case AIS_STATE_JOIN:
+		bl8000_join_note(BL_JOIN_EXPIRED, -ETIMEDOUT);
 		DBGLOG(AIS, WARN, "EVENT- JOIN TIMEOUT\n");
 
 		/* 1. Do abort JOIN */
@@ -4001,7 +4050,35 @@ void aisFsmRunEventChGrant(IN struct ADAPTER *prAdapter,
 		aisGetAisSpecBssInfo(prAdapter, ucBssIndex);
 	prConnSettings = aisGetConnSettings(prAdapter, ucBssIndex);
 
-	/* Driver record granted CH in BSS info */
+	/* A previous request can complete after disconnect or a new
+	 * scan. Publish neither copy of a stale grant. A short interval
+	 * would wrap the unsigned timer subtraction below.
+	 */
+	if (!prAisBssInfo || !prAisFsmInfo ||
+	    !prAisFsmInfo->fgIsChannelRequested ||
+	    prAisFsmInfo->ucSeqNumOfChReq != ucTokenID ||
+	    (prAisFsmInfo->eCurrentState != AIS_STATE_REQ_CHANNEL_JOIN &&
+	     prAisFsmInfo->eCurrentState != AIS_STATE_REQ_REMAIN_ON_CHANNEL)) {
+		bl8000_join_note(BL_JOIN_CH_BAD, -ESTALE);
+		cnmMemFree(prAdapter, prMsgHdr);
+		return;
+	}
+	if (prAisFsmInfo->eCurrentState == AIS_STATE_REQ_CHANNEL_JOIN &&
+	    (prMsgChGrant->eReqType != CH_REQ_TYPE_JOIN ||
+	     u4GrantInterval <= AIS_JOIN_CH_GRANT_THRESHOLD ||
+	     !prAisFsmInfo->prTargetBssDesc ||
+	     prMsgChGrant->eRfBand != prAisFsmInfo->prTargetBssDesc->eBand ||
+	     prMsgChGrant->ucPrimaryChannel !=
+				prAisFsmInfo->prTargetBssDesc->ucChannelNum ||
+	     !rlmDomainIsLegalChannel(prAdapter, prMsgChGrant->eRfBand,
+				      prMsgChGrant->ucPrimaryChannel))) {
+		bl8000_join_note(BL_JOIN_CH_BAD, -EPROTO);
+		cnmMemFree(prAdapter, prMsgHdr);
+		return;
+	}
+	prAdapter->rCnmInfo.ucBssIndex = ucBssIndex;
+	prAdapter->rCnmInfo.ucTokenID = ucTokenID;
+	prAdapter->rCnmInfo.fgChGranted = TRUE;
 	prAisBssInfo->fgIsGranted = TRUE;
 	prAisBssInfo->eBandGranted = prMsgChGrant->eRfBand;
 	prAisBssInfo->ucPrimaryChannelGranted = prMsgChGrant->ucPrimaryChannel;
@@ -4012,7 +4089,10 @@ void aisFsmRunEventChGrant(IN struct ADAPTER *prAdapter,
 	if (prAisFsmInfo->eCurrentState == AIS_STATE_REQ_CHANNEL_JOIN
 	    && prAisFsmInfo->ucSeqNumOfChReq == ucTokenID) {
 		/* 2. channel privilege has been approved */
-		prAisFsmInfo->u4ChGrantedInterval = u4GrantInterval;
+		bl8000_join_note(BL_JOIN_GRANT, 0);
+		prAisFsmInfo->u4ChGrantedInterval =
+			min_t(u32, u4GrantInterval, AIS_JOIN_CH_REQUEST_INTERVAL);
+		prAisFsmInfo->fgIsChannelGranted = TRUE;
 
 		/* 3. state transition to join/ibss-alone/ibss-merge */
 		/* 3.1 set timeout timer in cases join could not be completed */
@@ -4022,8 +4102,6 @@ void aisFsmRunEventChGrant(IN struct ADAPTER *prAdapter,
 				   AIS_JOIN_CH_GRANT_THRESHOLD);
 		DBGLOG(AIS, INFO, "Start JOIN Timer!");
 		aisFsmSteps(prAdapter, AIS_STATE_JOIN, ucBssIndex);
-
-		prAisFsmInfo->fgIsChannelGranted = TRUE;
 	} else if (prAisFsmInfo->eCurrentState ==
 		   AIS_STATE_REQ_REMAIN_ON_CHANNEL
 		   && prAisFsmInfo->ucSeqNumOfChReq == ucTokenID) {
@@ -4058,10 +4136,6 @@ void aisFsmRunEventChGrant(IN struct ADAPTER *prAdapter,
 		}
 
 		prAisFsmInfo->fgIsChannelGranted = TRUE;
-	} else {		/* mismatched grant */
-		/* 2. return channel privilege to CNM immediately */
-		/* aisFsmReleaseCh(prAdapter, ucBssIndex); */
-		DBGLOG(AIS, WARN, "channel grant token mismatch\n");
 	}
 }				/* end of aisFsmRunEventChGrant() */
 

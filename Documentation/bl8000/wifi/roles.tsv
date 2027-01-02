@@ -1,0 +1,52 @@
+slot	factory	factory_text	branch_targets	linux_4_19	local_handler	scope_ru
+0x0	mtk_cfg_suspend	0xbc028	mtk_cfg80211_suspend@0xb970c	suspend	-	Роль закрывает владелец Alpine до сна. Питанием управляет WMT.
+0x8	mtk_cfg_resume	0xbc094	mtk_cfg80211_resume@0xb97d0	resume	-	WMT возобновляет питание. Автоматического повторного входа нет.
+0x18	mtk_cfg_add_iface	0xba010	mtk_p2p_cfg80211_add_iface@0xc654c	add_virtual_intf	-	Один заранее зарегистрированный wlan0. Отдельная группа на втором интерфейсе не публикуется.
+0x20	mtk_cfg_del_iface	0xba078	mtk_p2p_cfg80211_del_iface@0xc6d50	del_virtual_intf	-	Интерфейс удаляет WMT при штатной остановке.
+0x28	mtk_cfg_change_iface	0xba0d8	kalIoctlByBssIdx@0x6f7f0, mtk_cfg80211_change_iface@0xb2698, mtk_p2p_cfg80211_change_iface@0xca5f0	change_virtual_intf	bl_role_change	STA, AP, P2P GO и P2P client по очереди. Контекст поиска не является netdev.
+0x30	mtk_cfg_add_key	0xba5ec	mtk_cfg80211_add_key@0xb27dc, mtk_p2p_cfg80211_add_key@0xc70c0	add_key	sta_join_key	STA с прежними ограничениями 0.13.11. В AP и Direct только CCMP.
+0x38	mtk_cfg_get_key	0xba704	mtk_p2p_cfg80211_get_key@0xc7364	get_key	-	Обе штатные ветви возвращают -EINVAL. Чтения ключей в порте нет.
+0x40	mtk_cfg_del_key	0xba7ec	mtk_cfg80211_del_key@0xb2a3c, mtk_p2p_cfg80211_del_key@0xc73a8	del_key	mtk_cfg80211_del_key	Удаление ключа из выбранной сети и закрытие порта клиента.
+0x48	mtk_cfg_set_default_key	0xba8f8	kalIoctlByBssIdx@0x6f7f0, mtk_p2p_cfg80211_set_default_key@0xc7528	set_default_key	mtk_cfg80211_set_default_key	Выбор группового ключа в пределах BSS.
+0x50	mtk_cfg_set_default_mgmt_key	0xbaa9c	mtk_p2p_cfg80211_set_mgmt_key@0xc76a8	set_default_mgmt_key	-	В AP .text+0xc76a8 возвращает 0 без установки. Передача PMF от AP не заявлена.
+0x60	mtk_cfg_start_ap	0xbcaf8	mtk_p2p_cfg80211_start_ap@0xc84f8	start_ap	bl_start_ap	Один проверенный канал шириной 20 МГц, без DFS. Ожидание подтверждения канала.
+0x68	mtk_cfg_change_beacon	0xbcbc4	mtk_p2p_cfg80211_change_beacon@0xc8f6c	change_beacon	bl_change_beacon	Проверенные обе части полного шаблона и дополнительные IE ответа.
+0x70	mtk_cfg_stop_ap	0xbcc90	mtk_p2p_cfg80211_stop_ap@0xc9184	stop_ap	bl_stop_ap	Снятие несущей, остановка группы и ожидание завершения.
+0x78	mtk_cfg_add_station	0xbad58	kalIoctlByBssIdx@0x6f7f0, mtk_p2p_cfg80211_add_station@0xc9ccc	add_station	-	Участник появляется по событию встроенного SME. Ручное добавление и TDLS не публикуются.
+0x80	mtk_cfg_del_station	0xbb108	mtk_p2p_cfg80211_del_station@0xc9da0	del_station	bl_del_station	Удаление зарегистрированного участника или всех собственных участников.
+0x88	mtk_cfg_change_station	0xbac60	mtk_cfg80211_change_station@0xb797c, mtk_p2p_cfg80211_change_station@0xc9bf8	change_station	bl_change_station	Флаг авторизации SME дополнен проверкой подтверждения индивидуального ключа.
+0x90	mtk_cfg_get_station	0xbab68	mtk_cfg80211_get_station@0xb2da4, mtk_p2p_cfg80211_get_station@0xc76e8	get_station	mtk_cfg80211_get_station	STA сохраняет статистику. AP и Direct отдают состояние зарегистрированного участника.
+0x108	mtk_cfg_change_bss	0xbc7a4	mtk_p2p_cfg80211_change_bss@0xc9a78	change_bss	bl_change_bss	Постоянная изоляция. Ограниченный набор параметров SME, нет ручной смены защиты и CTWindow.
+0x128	mtk_cfg_scan	0xbb284	mtk_cfg80211_scan@0xb3428, mtk_p2p_cfg80211_scan@0xc7a00	scan	sta_join_scan	Проверенные каналы. Поиск Direct использует служебный BSS и общий V2.
+0x130	mtk_cfg_abort_scan	0xbb364	mtk_cfg80211_abort_scan@0xb3bb0, mtk_p2p_cfg80211_abort_scan@0xc7f48	abort_scan	mtk_cfg80211_abort_scan	Раздельные идентификаторы и отмена через штатный автомат.
+0x140	mtk_cfg_assoc	0xbc100	mtk_cfg80211_assoc@0xb76c4	assoc	-	Связь через connect и встроенный SME. Отдельный userspace MLME не включён.
+0x148	mtk_cfg_deauth	0xbc960	mtk_p2p_cfg80211_deauth@0xc9320	deauth	-	Отключение через disconnect и del_station.
+0x150	mtk_cfg_disassoc	0xbca2c	mtk_p2p_cfg80211_disassoc@0xc9364	disassoc	-	Отключение через disconnect и del_station.
+0x158	mtk_cfg_connect	0xbb584	mtk_cfg80211_connect@0xb3ca0, mtk_p2p_cfg80211_connect@0xca054	connect	sta_join_connect	Путь STA и отдельный P2P client. Временная настройка PBC пропускает только EAPOL.
+0x160	mtk_cfg_update_connect_params	0xbb670	kalIoctlByBssIdx@0x6f7f0	update_connect_params	-	Изменение параметров уже запущенного подключения не публикуется.
+0x168	mtk_cfg_disconnect	0xbb7a0	mtk_cfg80211_disconnect@0xb4bcc, mtk_p2p_cfg80211_disconnect@0xca4b0	disconnect	mtk_cfg80211_disconnect	Учитывается текущая роль. Завершение прерванного входа отделено от потери связи.
+0x170	mtk_cfg_join_ibss	0xbb878	mtk_cfg80211_join_ibss@0xb4cc8, mtk_p2p_cfg80211_join_ibss@0xc824c	join_ibss	-	IBSS не заявлена. Это отдельная роль, вне клиентского режима, AP и Direct.
+0x178	mtk_cfg_leave_ibss	0xbb964	kalIoctlByBssIdx@0x6f7f0, mtk_p2p_cfg80211_leave_ibss@0xc8290	leave_ibss	-	IBSS не заявлена.
+0x188	mtk_cfg_set_wiphy_params	0xbcd5c	mtk_p2p_cfg80211_set_wiphy_params@0xc8130	set_wiphy_params	-	Общие настройки wiphy через nl80211 не публикуются.
+0x190	mtk_cfg_set_txpower	0xbce88	mtk_p2p_cfg80211_set_txpower@0xc82d4	set_txpower	-	Пределы остаются под управлением проверенных N9 и регуляторного домена.
+0x198	mtk_cfg_get_txpower	0xbcf58	mtk_p2p_cfg80211_get_txpower@0xc8328	get_txpower	-	Нет измерения текущей мощности. Значение не подставляется.
+0x1b0	mtk_cfg_testmode_cmd	0xbc66c	mtk_cfg80211_testmode_cmd@0xb6bd8, mtk_p2p_cfg80211_testmode_cmd@0xcadb4	testmode_cmd	-	Заводской тестовый интерфейс отключён в конфигурации.
+0x1c0	mtk_cfg_set_bitrate_mask	0xbcdbc	mtk_p2p_cfg80211_set_bitrate_mask@0xcaa04	set_bitrate_mask	-	Выбор скорости оставлен прошивке.
+0x1d0	mtk_cfg_set_pmksa	0xbbbd0	mtk_cfg80211_set_pmksa@0xb5094	set_pmksa	mtk_cfg80211_set_pmksa	Кэш PMKSA станции.
+0x1d8	mtk_cfg_del_pmksa	0xbbcc0	mtk_cfg80211_del_pmksa@0xb51d0	del_pmksa	mtk_cfg80211_del_pmksa	Кэш PMKSA станции.
+0x1e0	mtk_cfg_flush_pmksa	0xbbdb0	kalIoctlByBssIdx@0x6f7f0	flush_pmksa	mtk_cfg80211_flush_pmksa	Кэш PMKSA станции.
+0x1e8	mtk_cfg_remain_on_channel	0xbc1f0	mtk_cfg80211_remain_on_channel@0xb5868, mtk_p2p_cfg80211_remain_on_channel@0xc93a8	remain_on_channel	bl_direct_roc	Проверенный канал и время до 5 секунд.
+0x1f0	mtk_cfg_cancel_remain_on_channel	0xbc300	mtk_p2p_cfg80211_cancel_remain_on_channel@0xc94dc	cancel_remain_on_channel	bl_direct_cancel	Отмена только своей операции по cookie.
+0x1f8	mtk_cfg_mgmt_tx	0xbc460	_mtk_cfg80211_mgmt_tx@0xb5a30, mtk_p2p_cfg80211_mgmt_tx@0xc98b4	mgmt_tx	mtk_cfg80211_mgmt_tx	Внешняя SAE-аутентификация клиента, ответы Probe и служебные кадры Wi-Fi Direct.
+0x200	mtk_cfg_mgmt_tx_cancel_wait	0xbc870	mtk_cfg80211_mgmt_tx_cancel_wait@0xb5c74, mtk_p2p_cfg80211_mgmt_tx_cancel_wait@0xc9904	mgmt_tx_cancel_wait	bl_direct_cancel_tx	Отмена ожидания обмена Wi-Fi Direct.
+0x208	mtk_cfg_set_power_mgmt	0xbbad8	mtk_cfg80211_set_power_mgmt@0xb4ed4, mtk_p2p_cfg80211_set_power_mgmt@0xc837c	set_power_mgmt	mtk_cfg80211_set_power_mgmt	Управление энергосбережением станции. Питание при сне остаётся за WMT.
+0x228	mtk_cfg_mgmt_frame_register	0xbc588	mtk_cfg80211_mgmt_frame_register@0xb56bc, mtk_p2p_cfg80211_mgmt_frame_register@0xcaa54	mgmt_frame_register	bl_role_register	Запросы Probe и Action для Direct. Отдельный путь SAE для STA.
+0x240	mtk_cfg_sched_scan_start	0xbb434	mtk_cfg80211_sched_scan_start@0xb6e6c	sched_scan_start	-	Встроенное фоновое сканирование по расписанию не опубликовано.
+0x248	mtk_cfg_sched_scan_stop	0xbb524	mtk_cfg80211_sched_scan_stop@0xb7558	sched_scan_stop	-	Обычное сканирование отменяется через abort_scan.
+0x250	mtk_cfg_set_rekey_data	0xbbf38	mtk_cfg80211_set_rekey_data@0xb53d8	set_rekey_data	-	Автономная смена GTK во сне не заявлена. Активные ключи обновляет supplicant.
+0x258	mtk_cfg_tdls_mgmt	0xbafe4	mtk_cfg80211_tdls_mgmt@0xb7da4	tdls_mgmt	-	TDLS не входит в групповое соединение Direct.
+0x260	mtk_cfg_tdls_oper	0xbaeec	mtk_cfg80211_tdls_oper@0xb7f40	tdls_oper	-	Самостоятельный протокол TDLS не опубликован.
+0x298	mtk_cfg_start_radar_detection	0xb9e78	mtk_p2p_cfg80211_start_radar_detection@0xc8a0c	start_radar_detection	-	Режим DFS master не заявлен. Каналы с требованием радара исключены для AP и Direct.
+0x2a8	mtk_cfg80211_update_ft_ies	0xbd058	kalIoctlByBssIdx@0x6f7f0	update_ft_ies	-	Нет отдельного управления 802.11r через nl80211.
+0x2c8	mtk_cfg_channel_switch	0xb9f44	mtk_p2p_cfg80211_channel_switch@0xc8af8	channel_switch	-	Смена канала без остановки точки не опубликована.
+0x348	mtk_cfg80211_external_auth	0xb4abc	kalIoctlByBssIdx@0x6f7f0	external_auth	mtk_cfg80211_external_auth	SAE клиента через запрос внешней аутентификации.

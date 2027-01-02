@@ -1,0 +1,490 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Host-only Kbase and DMA-BUF ABI fixture. The simulated Mali peer alone
+ * can write pixels. It decodes real RT pointers relative to a separate VA.
+ */
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+#include "phone.h"
+#include "gpu-jm.h"
+#include "mali_base_kernel.h"
+#include <linux/dma-buf.h>
+#include <linux/sync_file.h>
+#include "gpu-chart.h"
+#include "gpu-prime.h"
+
+/* BUDGETS */
+
+enum fault {
+	NORMAL, REVERSE, SHORT_GEOMETRY, BAD_PITCH, BAD_FD, NOT_CLOEXEC, WRONG_FILE_SIZE,
+	SCREEN_OFF, BUSY, STALE, CPU_RETRY, CPU_RETRY_LATE, PRE_BEGIN_ERR, PRE_END_ERR,
+	NO_CONTEXT, NO_TRACKING, NO_STREAM, IMPORT_ERR, IMPORT_SIZE, IMPORT_FLAGS,
+	IMPORT_COOKIE, IMPORT_MAP, NO_ARENA, NO_ARENA_MAP, UPLOAD_ERR, EPOCH_ERR,
+	LOST_SUBMIT, PAIR_LOST_SUBMIT, READ_WAIT_ERR, WAIT_HUP, SHORT_READ, RETRY,
+	LATE_DONE, HOT, BAD_JOB, WRONG_ID, WRONG_TAG, WRONG_SERIAL, FENCE_FIRST, LAST_HW_FAILURE,
+	MISSING_FENCE, DUPLICATE, BAD_SOFT, FENCE_INVALID, FENCE_TIMEOUT,
+	FENCE_MERGED, FENCE_ERROR, FENCE_POINT_ERROR, NO_STAMP, NOT_MALI,
+	CANARY, LOST_EPOCH, DOWNLOAD_ERR, UNMAP_ERR, CLOSE_ERR, DETACH_ERR,
+	POST_BEGIN_ERR, POST_END_ERR, DROPPED_RENDER, WRONG_PIXEL, LAST_WORD, FAULTS,
+};
+
+enum { D = 16, GPU = 17, STREAM = 18, FENCE = 19 };
+
+static struct {
+	enum fault fault;
+	int64_t now;
+	unsigned int cpu, imports, submits, replies, fence_done, rest, count, syncs;
+	bool context, stream, mapped, tracking, commands, fence, output, injecting;
+	struct base_jd_event_v2 events[2];
+	unsigned int hits[CARD_ROWS][CARD_COLS];
+} sim;
+static uint8_t *arena, *pixels, *other;
+static const uintptr_t gpu_addr = UINT64_C(0x4800000000);
+static uint8_t page[CARD_PAGE];
+
+static int error(int code) { errno = code; return -1; }
+static int64_t frame_now(void) { return sim.now; }
+static int frame_visible(void) { return sim.fault == SCREEN_OFF ? -EHOSTDOWN : 0; }
+static int frame_power(bool client)
+{
+	assert(sim.context == client);
+	if (sim.fault == HOT && sim.submits >= 8 && client)
+		return -EHOSTDOWN;
+	if (sim.fault == DETACH_ERR && sim.submits && !client)
+		return -EBUSY;
+	return sim.fault == BUSY ? -EBUSY : 0;
+}
+
+int gpu_frame_context(const char **step)
+{
+	*step = "fixture";
+	assert(!sim.context && sim.cpu == 2);
+	if (sim.fault == NO_CONTEXT)
+		return -ENODEV;
+	sim.context = true;
+	return GPU;
+}
+
+static int test_uname(struct utsname *u)
+{
+	strcpy(u->machine,"aarch64");
+	strcpy(u->release,BL8000_KERNEL);
+	return 0;
+}
+static int test_fstat(int fd, struct stat *st)
+{
+	assert(fd == D);
+	st->st_size = CARD_FRAME - (sim.fault == WRONG_FILE_SIZE);
+	return 0;
+}
+
+static void *test_map(void *addr, size_t n, int prot, int flags, int fd, off_t off)
+{
+	assert(addr == NULL && flags == MAP_SHARED && fd == GPU && sim.context);
+	if (off == BASE_MEM_MAP_TRACKING_HANDLE) {
+		assert(n == CARD_PAGE && prot == PROT_NONE && !sim.tracking);
+		if (sim.fault != NO_TRACKING) {
+			sim.tracking = true;
+			return page;
+		}
+	} else if (off == BASE_MEM_COOKIE_BASE) {
+		assert(n == CARD_FRAME && prot == PROT_NONE && sim.tracking && sim.imports == 1);
+		if (sim.fault != IMPORT_MAP) {
+			sim.mapped = true;
+			return (void *)gpu_addr;
+		}
+	} else {
+		assert(off == BASE_MEM_COOKIE_BASE + CARD_PAGE && prot == (PROT_READ | PROT_WRITE) &&
+		       n == CARD_PIXELS && sim.mapped && !sim.commands);
+		if (sim.fault != NO_ARENA_MAP) {
+			sim.commands = true;
+			return arena;
+		}
+	}
+	errno = ENOMEM;
+	return MAP_FAILED;
+}
+
+static int test_unmap(void *address, size_t n)
+{
+	assert(sim.context);
+	if (address == arena) {
+		assert(sim.commands && n == CARD_PIXELS);
+		sim.commands = false;
+	} else if (address == (void *)gpu_addr) {
+		assert(!sim.commands && sim.mapped && n == CARD_FRAME);
+		sim.mapped = false;
+		if (sim.fault == UNMAP_ERR)
+			return error(EIO);
+	} else {
+		assert(!sim.mapped && address == page && sim.tracking && n == CARD_PAGE);
+		sim.tracking = false;
+	}
+	return 0;
+}
+
+static int test_close(int fd)
+{
+	/* The fixture never closes the caller's PRIME handle. */
+	switch (fd) {
+	case GPU:
+		assert(sim.context && !sim.stream);
+		sim.context = false;
+		if (sim.fault == CLOSE_ERR)
+			return error(EIO);
+		break;
+	case STREAM:
+		assert(sim.stream);
+		sim.stream = false;
+		break;
+	case FENCE:
+		assert(sim.fence);
+		sim.fence = false;
+		break;
+	default: assert(0);
+	}
+	return 0;
+}
+
+static uint64_t pair64(const uint32_t *p)
+{
+	return p[0] | ((uint64_t)p[1] << 32);
+}
+
+static void clear_tiles(const struct base_jd_atom *job)
+{
+	const uint32_t *cmd = (const uint32_t *)(uintptr_t)job->jc;
+	const uint32_t *fb = cmd + 32, *rt = fb + 32;
+	const unsigned int width = (fb[8] & 65535) + 1, height = (fb[8] >> 16) + 1;
+	const uint64_t target = pair64(rt + 8);
+	const unsigned int y = (target - gpu_addr) / BL_STRIDE;
+	const unsigned int x = (target - gpu_addr) % BL_STRIDE / 4;
+	struct base_external_resource *ext = (void *)(uintptr_t)job->extres_list;
+
+	assert(job->core_req == (BASE_JD_REQ_EXTERNAL_RESOURCES | BASE_JD_REQ_FS));
+	assert(job->nr_extres == 1 && ext->ext_resource == (gpu_addr | BASE_EXT_RES_ACCESS_EXCLUSIVE));
+	assert(!job->pre_dep[0].atom_id && !job->pre_dep[1].atom_id);
+	assert((uint8_t *)cmd == arena + CARD_COMMANDS + sim.submits * CARD_JOB_BYTES);
+	assert(job->seq_nr == sim.submits+1 && job->atom_number == sim.submits+1);
+	assert(cmd[4] == 0x10012 && !pair64(cmd + 6) && !cmd[8]);
+	assert(pair64(cmd + 10) == ((uintptr_t)fb | 1) && pair64(fb + 4) == (uintptr_t)arena);
+	assert(fb[8] == fb[10] && fb[11] == 0x01009080 && fb[12] == 0x10000);
+	assert(rt[0] == 0x04000000 && rt[1] == 0x86888299 && rt[10] == BL_STRIDE);
+	assert(target >= gpu_addr && target < gpu_addr + CARD_FRAME && !(target & 63));
+	assert(width % CARD_TILE == 0 && height % CARD_TILE == 0 && width && height);
+	assert(x % CARD_TILE == 0 && y % CARD_TILE == 0 &&
+	       x + width <= CARD_WIDTH && y + height <= CARD_HEIGHT);
+	assert((rt[12] >> 24) == 255 && rt[12] == rt[13] && rt[13] == rt[14] && rt[14] == rt[15]);
+	for (unsigned int j = y; j < y + height; j += CARD_TILE)
+		for (unsigned int i = x; i < x + width; i += CARD_TILE)
+			assert(!sim.hits[j/CARD_TILE][i/CARD_TILE]++);
+	if (sim.fault == DROPPED_RENDER)
+		return;
+	for (unsigned int j = y; j < y + height; ++j) {
+		uint32_t *row = (uint32_t *)(pixels + j * BL_STRIDE);
+
+		for (unsigned int i = x; i < x + width; ++i)
+			row[i] = rt[12];
+	}
+}
+
+static int submit_pair(struct kbase_ioctl_job_submit *batch)
+{
+	const struct base_jd_atom *job = (const void *)(uintptr_t)batch->addr;
+	unsigned int total = sim.submits == 92 ? 2 : 1;
+	bool reversed = sim.fault == REVERSE || sim.fault == FENCE_FIRST || sim.fault == LAST_HW_FAILURE;
+
+	assert(sim.commands && sim.mapped && sim.stream && sim.tracking && sim.context);
+	assert(sim.syncs == 1 && sim.cpu == 2 && !sim.rest);
+	assert(batch->stride == sizeof(*job) && batch->nr_atoms == total && sim.submits < 93);
+	assert(!sim.fence);
+	if (sim.fault == LOST_SUBMIT)
+		return error(EIO);
+	clear_tiles(job);
+	if (total == 2) {
+		struct base_fence *cross = (void *)(uintptr_t)job[1].jc;
+
+		assert(job[1].core_req == BASE_JD_REQ_SOFT_FENCE_TRIGGER && !job[1].nr_extres);
+		assert(job[1].pre_dep[0].atom_id == job[0].atom_number);
+		assert(job[1].pre_dep[0].dependency_type == BASE_JD_DEP_TYPE_DATA);
+		assert(!job[1].pre_dep[1].atom_id && job[1].atom_number == job[0].atom_number + 1);
+		assert(cross->basep.stream_fd == STREAM && cross->basep.fd == -1);
+		if (sim.fault != MISSING_FENCE) {
+			cross->basep.fd = FENCE;
+			sim.fence = true;
+		}
+		if (sim.fault == PAIR_LOST_SUBMIT)
+			return error(EINTR);
+		if (sim.fault == CANARY)
+			arena[CARD_BEFORE + 11] ^= 1;
+		if (sim.fault == WRONG_PIXEL)
+			pixels[334] ^= 1;
+		if (sim.fault == LAST_WORD)
+			pixels[CARD_FRAME - 1] ^= 1;
+	}
+	for (unsigned int i = 0; i < total; ++i) {
+		const struct base_jd_atom *a = job + (reversed ? total-i-1 : i);
+		sim.events[i] = (struct base_jd_event_v2) {
+			.atom_number = a->atom_number, .event_code = BASE_JD_EVENT_DONE, .udata = a->udata,
+		};
+	}
+	if (total == 2) {
+		if (sim.fault == DUPLICATE)
+			sim.events[1] = sim.events[0];
+		if (sim.fault == BAD_SOFT || sim.fault == LAST_HW_FAILURE)
+			sim.events[1].event_code = 3;
+		if (sim.fault == FENCE_FIRST)
+			sim.events[0].event_code = 3;
+	}
+	sim.rest = sim.count = total;
+	sim.submits++;
+	return 0;
+}
+
+static int test_ioctl(int fd, uint32_t req, void *arg)
+{
+	if (req == DMA_BUF_IOCTL_SYNC) {
+		struct dma_buf_sync *sync = arg;
+		assert(fd == D && !sim.context && !sim.mapped && !sim.commands);
+		assert(sync->flags == (unsigned)(DMA_BUF_SYNC_READ |
+				(sim.cpu % 2 ? DMA_BUF_SYNC_END : DMA_BUF_SYNC_START)));
+		if (sim.cpu >= 2)
+			assert(sim.fence_done && sim.submits == 93 && sim.replies == 94 && sim.syncs == 2);
+		if (sim.fault == CPU_RETRY_LATE)
+			return error(EAGAIN);
+		if (sim.fault == CPU_RETRY && !sim.injecting) {
+			sim.injecting = true;
+			return error(EINTR);
+		}
+		if ((sim.cpu == 0 && sim.fault == PRE_BEGIN_ERR) ||
+		    (sim.cpu == 1 && sim.fault == PRE_END_ERR) ||
+		    (sim.cpu == 2 && sim.fault == POST_BEGIN_ERR) ||
+		    (sim.cpu == 3 && sim.fault == POST_END_ERR))
+			return error(EIO);
+		sim.cpu++;
+		return 0;
+	}
+	if (req == SYNC_IOC_FILE_INFO) {
+		struct sync_file_info *info = arg;
+		struct sync_fence_info *one = (void *)(uintptr_t)info->sync_fence_info;
+		assert(sim.fence && sim.context && fd == FENCE && info->num_fences == 1);
+		assert(sim.replies == 94 && !sim.rest && one);
+		if (sim.fault == FENCE_MERGED)
+			info->num_fences = 2;
+		info->status = sim.fault == FENCE_ERROR ? -EFAULT : 1;
+		one->status = sim.fault == FENCE_POINT_ERROR ? -EFAULT : 1;
+		strcpy(one->driver_name, sim.fault == NOT_MALI ? "other" : "mali");
+		strcpy(one->obj_name, "mali.timeline");
+		one->timestamp_ns = sim.fault == NO_STAMP ? 0 : 1;
+		sim.fence_done++;
+		return 0;
+	}
+	assert(sim.context && fd == GPU && sim.tracking);
+	switch (req) {
+	case KBASE_IOCTL_STREAM_CREATE: {
+		struct kbase_ioctl_stream_create *p = arg;
+		assert(!strcmp(p->name, "bl8000-prime") && !sim.stream);
+		if (sim.fault == NO_STREAM)
+			return error(ENFILE);
+		sim.stream = true;
+		return STREAM;
+	}
+	case KBASE_IOCTL_MEM_IMPORT: {
+		union kbase_ioctl_mem_import *op = arg;
+		assert(sim.stream && !sim.imports);
+		assert(op->in.type == BASE_MEM_IMPORT_TYPE_UMM && !op->in.padding &&
+		       *(int *)(uintptr_t)op->in.phandle == D);
+		assert(op->in.flags == (BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
+				       BASE_MEM_IMPORT_SHARED));
+		if (sim.fault == IMPORT_ERR)
+			return error(ENOMEM);
+		sim.imports++;
+		op->out.flags = op->in.flags | BASE_MEM_CACHED_CPU | BASE_MEM_NEED_MMAP;
+		if (sim.fault == IMPORT_FLAGS)
+			op->out.flags |= BASE_MEM_PROT_CPU_WR;
+		op->out.va_pages = CARD_FRAME/CARD_PAGE + (sim.fault == IMPORT_SIZE);
+		op->out.gpu_va = BASE_MEM_COOKIE_BASE + (sim.fault == IMPORT_COOKIE);
+		return 0;
+	}
+	case KBASE_IOCTL_MEM_ALLOC: {
+		union kbase_ioctl_mem_alloc *op = arg;
+		assert(sim.mapped && op->in.va_pages == CARD_PIXELS/CARD_PAGE &&
+		       op->in.va_pages == op->in.commit_pages);
+		if (sim.fault == NO_ARENA)
+			return error(ENOMEM);
+		op->out.flags = op->in.flags;
+		op->out.gpu_va = BASE_MEM_COOKIE_BASE + CARD_PAGE;
+		return 0;
+	}
+	case KBASE_IOCTL_MEM_SYNC: {
+		struct kbase_ioctl_mem_sync *op = arg;
+		assert(sim.mapped && sim.commands && op->handle == (uintptr_t)arena &&
+		       op->user_addr == (uintptr_t)arena && op->size == CARD_PIXELS);
+		assert(op->type == (sim.syncs ? BASE_SYNCSET_OP_CSYNC : BASE_SYNCSET_OP_MSYNC));
+		if (sim.syncs)
+			assert(sim.replies == 94 && sim.fence_done == 1);
+		if ((!sim.syncs && sim.fault == UPLOAD_ERR) || (sim.syncs && sim.fault == DOWNLOAD_ERR))
+			return error(EIO);
+		sim.syncs++;
+		return 0;
+	}
+	case KBASE_IOCTL_DISJOINT_QUERY: {
+		struct kbase_ioctl_disjoint_query *epoch = arg;
+		if (sim.fault == EPOCH_ERR)
+			return error(EIO);
+		epoch->counter = 3 + (sim.syncs > 1 && sim.fault == LOST_EPOCH);
+		return 0;
+	}
+	case KBASE_IOCTL_JOB_SUBMIT:
+		return submit_pair(arg);
+	case KBASE_IOCTL_FENCE_VALIDATE:
+		assert(((struct kbase_ioctl_fence_validate *)arg)->fd == FENCE && sim.fence);
+		return sim.fault == FENCE_INVALID ? error(EINVAL) : 0;
+	default: assert(0);
+	}
+}
+
+static int test_poll(struct pollfd *file, nfds_t count, int ms)
+{
+	if (!count) {
+		assert(!file && ms == 1);
+		sim.now += ms;
+		return 0;
+	}
+	assert(count == 1 && ms > 0 && ms <= 1500);
+	assert(file->events == POLLIN && sim.context);
+	if (file->fd == FENCE) {
+		assert(sim.fence && !sim.rest);
+		if (sim.fault == FENCE_TIMEOUT)
+			return 0;
+	} else {
+		assert(file->fd == GPU && sim.rest);
+		if (sim.fault == READ_WAIT_ERR)
+			return 0;
+		if (sim.fault == WAIT_HUP) {
+			file->revents = POLLIN | POLLHUP;
+			return 1;
+		}
+	}
+	file->revents = POLLIN;
+	return 1;
+}
+static ssize_t test_read(int fd, void *ptr, size_t n)
+{
+	struct base_jd_event_v2 *ev = ptr;
+	assert(sim.context && fd == GPU && n == sizeof(*ev) && sim.rest);
+	if (sim.fault == RETRY && !sim.injecting) {
+		sim.injecting = true;
+		return error(EAGAIN);
+	}
+	*ev = sim.events[sim.count - sim.rest];
+	sim.rest--;
+	sim.replies++;
+	sim.now += 1;
+	switch (sim.fault) {
+	case SHORT_READ: return 2;
+	case BAD_JOB: ev->event_code = 3; break;
+	case LATE_DONE: sim.now += 2000; break;
+	case WRONG_ID: ev->atom_number = 0; break;
+	case WRONG_TAG: ev->udata.blob[0] ^= 1; break;
+	case WRONG_SERIAL: ev->udata.blob[1] ^= 1; break;
+	default: break;
+	}
+	return n;
+}
+
+static int test_fcntl(int fd, int request)
+{
+	assert(request == F_GETFD && (fd == D || fd == FENCE || fd == STREAM));
+	return sim.fault == NOT_CLOEXEC ? 0 : FD_CLOEXEC;
+}
+#define fcntl test_fcntl
+#define ioctl(fd,req,arg) test_ioctl(fd, (uint32_t)(req), arg)
+#define poll test_poll
+#define read test_read
+#define mmap test_map
+#define munmap test_unmap
+#define close test_close
+#define fstat test_fstat
+#define getuid() 0
+#define geteuid() 0
+#define prctl(...) 0
+#define uname test_uname
+#define sysconf(code) CARD_PAGE
+/* FRAME_IO */
+/* CLEANUP */
+#include "gpu-prime.inc"
+
+static void exercise(enum fault fault)
+{
+	int fence = 0, rc;
+	bool ok = fault == NORMAL || fault == REVERSE || fault == CPU_RETRY || fault == RETRY;
+
+	memset(&sim, 0, sizeof(sim));
+	sim.fault = fault;
+	sim.now = 10;
+	memset(pixels, 0, CARD_FRAME);
+	if (fault == STALE)
+		((uint32_t *)pixels)[0] = card_color[0];
+	rc = bl8000_gpu_render_prime(fault == BAD_FD ? -1 : D, pixels,
+			     CARD_FRAME - (fault == SHORT_GEOMETRY),
+			     BL_STRIDE - (fault == BAD_PITCH), &fence);
+	assert(!sim.context && !sim.stream);
+	assert(!sim.commands || (sim.mapped && sim.tracking));
+	if (ok) {
+		assert(!rc && fence == FENCE && sim.fence && sim.fence_done == 1 && sim.cpu == 4);
+		assert(sim.replies == 94 && sim.submits == 93 && !sim.rest && sim.imports == 1);
+		assert(!sim.commands && !sim.tracking && !sim.mapped && sim.syncs == 2);
+		for (unsigned int y = 0; y < CARD_ROWS; ++y)
+			for (unsigned int x = 0; x < CARD_COLS; ++x)
+				assert(sim.hits[y][x] == 1);
+		assert(!test_close(fence));
+	} else {
+		assert(rc < 0 && fence < 0 && !sim.fence);
+		if (fault == DROPPED_RENDER)
+			for (unsigned int i = 0; i < CARD_FRAME; ++i)
+				assert(!pixels[i]);
+		if (fault == LOST_SUBMIT || fault == PAIR_LOST_SUBMIT ||
+		    fault == READ_WAIT_ERR || fault == SHORT_READ ||
+		    fault == WRONG_TAG || fault == WRONG_ID || fault == WAIT_HUP ||
+		    fault == WRONG_SERIAL || fault == FENCE_FIRST || fault == DUPLICATE)
+			assert(sim.commands && sim.tracking && sim.mapped);
+		if (fault == HOT)
+			assert(sim.submits == 8 && !sim.mapped);
+	}
+}
+
+int main(void)
+{
+	struct card_plan chart;
+
+	/* Also check the existing private target with the factored encoder. */
+	arena = aligned_alloc(CARD_PAGE,CARD_PIXELS);
+	pixels = aligned_alloc(CARD_PAGE,CARD_FRAME);
+	other = aligned_alloc(CARD_PAGE,CARD_BYTES);
+	assert(arena && pixels && other && !card_plan_build(&chart));
+	assert(!card_encode(other,&chart) && !card_guards(other));
+	assert(card_pixels(other,&chart,CARD_HEIGHT) == -EILSEQ);
+	assert(card_descriptors(arena,&chart,(uintptr_t)arena,CARD_FRAME) == -EINVAL);
+	assert(card_descriptors(arena,&chart,gpu_addr,CARD_FRAME-CARD_PAGE) == -EINVAL);
+	assert(card_descriptors(arena,&chart,gpu_addr-1,CARD_FRAME) == -EINVAL);
+	assert(card_descriptors(arena,&chart,UINT64_MAX-(CARD_PAGE-1),CARD_FRAME) == -EINVAL);
+	for (unsigned int i = 0; i < FAULTS; ++i)
+		exercise(i);
+	free(arena);
+	free(other);
+	free(pixels);
+	printf("Mali PRIME model: %u cases, 93 jobs, 10,472 tiles. No device opened.\n", FAULTS);
+	return 0;
+}

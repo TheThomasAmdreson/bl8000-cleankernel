@@ -71,6 +71,7 @@
  */
 #include "precomp.h"
 #include "bl8000_wlan.h"
+#include <linux/soc/mediatek/mt6877-emi.h>
 
 #include "hif_pdma.h"
 
@@ -229,13 +230,11 @@ uint32_t halRxWaitResponse(IN struct ADAPTER *prAdapter, IN uint8_t ucPortIdx,
 	struct GLUE_INFO *prGlueInfo;
 	uint32_t u4PktLen = 0, u4Time;
 	u_int8_t fgStatus;
-	struct mt66xx_chip_info *prChipInfo;
 
 	DEBUGFUNC("nicRxWaitResponse");
 
 	ASSERT(prAdapter);
 	prGlueInfo = prAdapter->prGlueInfo;
-	prChipInfo = prAdapter->chip_info;
 	ASSERT(prGlueInfo);
 	ASSERT(pucRspBuffer);
 
@@ -243,17 +242,19 @@ uint32_t halRxWaitResponse(IN struct ADAPTER *prAdapter, IN uint8_t ucPortIdx,
 	ucPortIdx = HIF_IMG_DL_STATUS_PORT_IDX;
 
 	u4Time = kalGetTimeTick();
-	u4PktLen = u4MaxRespBufferLen;
+	*pu4Length = 0;
 
 	do {
+		if (mt6877_emi_wlan_faulted())
+			return WLAN_STATUS_FAILURE;
 		if (wlanIsChipNoAck(prAdapter)) {
 			DBGLOG(HAL, ERROR, "Chip No Ack\n");
 			return WLAN_STATUS_FAILURE;
 		}
 
-		fgStatus = kalDevPortRead(
-			prGlueInfo, ucPortIdx, u4PktLen,
-			pucRspBuffer, HIF_RX_COALESCING_BUFFER_SIZE);
+		fgStatus = bl8000_wlan_read_port(
+			prGlueInfo, ucPortIdx, u4MaxRespBufferLen,
+			pucRspBuffer, HIF_RX_COALESCING_BUFFER_SIZE, &u4PktLen);
 		if (fgStatus) {
 			*pu4Length = u4PktLen;
 			break;
@@ -2080,6 +2081,8 @@ enum ENUM_CMD_TX_RESULT halWpdmaWriteCmd(IN struct GLUE_INFO *prGlueInfo,
 	uint32_t u4TotalLen;
 	void *pucSrc = NULL;
 
+	if (mt6877_emi_wlan_faulted())
+		return CMD_TX_RESULT_FAILED;
 	ASSERT(prGlueInfo);
 
 	prChipInfo = prGlueInfo->prAdapter->chip_info;
@@ -2284,6 +2287,8 @@ static bool halWpdmaWriteData(struct GLUE_INFO *prGlueInfo,
 	struct mt66xx_chip_info *prChipInfo;
 	bool fgIsLast = (u4Idx + 1) == u4Num;
 
+	if (mt6877_emi_wlan_faulted())
+		return false;
 	ASSERT(prGlueInfo);
 	prHifInfo = &prGlueInfo->rHifInfo;
 	prChipInfo = prGlueInfo->prAdapter->chip_info;

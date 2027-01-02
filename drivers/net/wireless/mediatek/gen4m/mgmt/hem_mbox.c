@@ -100,7 +100,8 @@ static struct MSG_HNDL_ENTRY arMsgMapTable[] = {
 	{MID_MNY_CNM_CH_REQ, cnmChMngrRequestPrivilege},
 	{MID_MNY_CNM_CH_ABORT, cnmChMngrAbortPrivilege},
 	{MID_CNM_AIS_CH_GRANT, aisFsmRunEventChGrant},
-	{MID_CNM_P2P_CH_GRANT, mboxDummy},
+	/*set in gl_p2p_init.c */
+	{MID_CNM_P2P_CH_GRANT, p2pFsmRunEventChGrant},
 
 	{MID_CNM_BOW_CH_GRANT, mboxDummy},
 
@@ -111,8 +112,8 @@ static struct MSG_HNDL_ENTRY arMsgMapTable[] = {
 	{MID_AIS_SCN_SCAN_REQ_V2, scnFsmMsgStart},
 	{MID_AIS_SCN_SCAN_CANCEL, scnFsmMsgAbort},
 	{MID_P2P_SCN_SCAN_REQ, mboxDummy},
-	{MID_P2P_SCN_SCAN_REQ_V2, mboxDummy},
-	{MID_P2P_SCN_SCAN_CANCEL, mboxDummy},
+	{MID_P2P_SCN_SCAN_REQ_V2, scnFsmMsgStart},
+	{MID_P2P_SCN_SCAN_CANCEL, scnFsmMsgAbort},
 	{MID_BOW_SCN_SCAN_REQ, mboxDummy},
 	{MID_BOW_SCN_SCAN_REQ_V2, mboxDummy},
 	{MID_BOW_SCN_SCAN_CANCEL, mboxDummy},
@@ -120,7 +121,8 @@ static struct MSG_HNDL_ENTRY arMsgMapTable[] = {
 	{MID_RLM_SCN_SCAN_REQ_V2, scnFsmMsgStart},
 	{MID_RLM_SCN_SCAN_CANCEL, scnFsmMsgAbort},
 	{MID_SCN_AIS_SCAN_DONE, aisFsmRunEventScanDone},
-	{MID_SCN_P2P_SCAN_DONE, mboxDummy},
+	/*set in gl_p2p_init.c */
+	{MID_SCN_P2P_SCAN_DONE, p2pFsmRunEventScanDone},
 
 	{MID_SCN_BOW_SCAN_DONE, mboxDummy},
 	{MID_SCN_RLM_SCAN_DONE, rlmObssScanDone},
@@ -135,6 +137,29 @@ static struct MSG_HNDL_ENTRY arMsgMapTable[] = {
 	{MID_OID_SAA_FSM_EXTERNAL_AUTH, saaFsmRunEventExternalAuthDone},
 	{MID_AIS_SAA_FSM_ABORT, saaFsmRunEventAbort},
 	{MID_SAA_AIS_JOIN_COMPLETE, aisFsmRunEventJoinComplete},
+
+	{MID_P2P_SAA_FSM_START, saaFsmRunEventStart},
+	{MID_P2P_SAA_FSM_ABORT, saaFsmRunEventAbort},
+	{MID_SAA_P2P_JOIN_COMPLETE, p2pRoleFsmRunEventJoinComplete},	/* V */
+
+	{MID_MNY_P2P_FUN_SWITCH, p2pRoleFsmRunEventSwitchOPMode},
+	{MID_MNY_P2P_DEVICE_DISCOVERY, p2pFsmRunEventScanRequest},	/* V */
+	{MID_MNY_P2P_CONNECTION_REQ, p2pRoleFsmRunEventConnectionRequest},
+	{MID_MNY_P2P_CONNECTION_ABORT, p2pRoleFsmRunEventConnectionAbort},
+	{MID_MNY_P2P_BEACON_UPDATE, p2pRoleFsmRunEventBeaconUpdate},
+	{MID_MNY_P2P_STOP_AP, p2pRoleFsmRunEventStopAP},
+	{MID_MNY_P2P_CHNL_REQ, p2pDevFsmRunEventChannelRequest},	/* V */
+	{MID_MNY_P2P_CHNL_ABORT, p2pDevFsmRunEventChannelAbort},	/* V */
+	{MID_MNY_P2P_MGMT_TX, p2pFsmRunEventMgmtFrameTx},	/* V */
+	{MID_MNY_P2P_MGMT_TX_CANCEL_WAIT, p2pFsmRunEventTxCancelWait},
+	{MID_MNY_P2P_GROUP_DISSOLVE, p2pRoleFsmRunEventDissolve},
+	{MID_MNY_P2P_MGMT_FRAME_REGISTER,
+		p2pDevFsmRunEventMgmtFrameRegister},
+	{MID_MNY_P2P_NET_DEV_REGISTER, mboxDummy},
+	{MID_MNY_P2P_START_AP, p2pRoleFsmRunEventPreStartAP},
+	{MID_MNY_P2P_DEL_IFACE, p2pRoleFsmRunEventDelIface},
+	{MID_MNY_P2P_MGMT_FRAME_UPDATE, p2pFsmRunEventUpdateMgmtFrame},
+	{MID_MNY_P2P_ACTIVE_BSS, p2pDevFsmRunEventActiveDevBss},
 
 	{MID_SAA_AIS_FSM_ABORT, aisFsmRunEventAbort},
 	{MID_MNY_AIS_REMAIN_ON_CHANNEL,
@@ -414,6 +439,12 @@ void mboxDestroy(IN struct ADAPTER *prAdapter)
 			KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_MAILBOX);
 
 			ASSERT(prMsg);
+			if (prMsg->eMsgId == MID_MNY_P2P_MGMT_TX) {
+				struct MSG_MGMT_TX_REQUEST *tx = (void *)prMsg;
+
+				if (tx->prMgmtMsduInfo)
+					cnmMgtPktFree(prAdapter, tx->prMgmtMsduInfo);
+			}
 			cnmMemFree(prAdapter, prMsg);
 		}
 	}

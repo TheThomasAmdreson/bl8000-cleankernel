@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * BL8000 calibration source. New native 4.19 integration. Only names
- * from the supplied MD1 V151 directory and the single Wi-Fi record are
- * accepted. Never expose a mount, directory, block address, or pathname.
+ * from the MD1 V151/V155.P4 list, the fixed EEA MD1 startup profile,
+ * and one Wi-Fi record. No exposed mount, directory, address or path.
  */
 #include <linux/backing-dev.h>
 #include <linux/bitmap.h>
@@ -30,6 +30,7 @@
 
 #include "ext4.h"
 #include "bl8000-nv.h"
+#include "bl8000-sbp.h"
 #include "../../drivers/scsi/ufs/bl8000-nv-disk.h"
 
 #define NV_FLAGS (SB_KERNMOUNT | SB_NOUSER | SB_RDONLY | SB_NOATIME | SB_SILENT)
@@ -55,7 +56,7 @@ struct bl_nv_session {
 	DECLARE_BITMAP(fetched, BL_NV_RECORDS);
 };
 
-enum nv_action { NV_SCAN, NV_FETCH, NV_FINISH, NV_WIFI };
+enum nv_action { NV_SCAN, NV_FETCH, NV_FINISH, NV_WIFI, NV_SBP };
 
 struct nv_job {
 	struct kthread_work work;
@@ -64,6 +65,8 @@ struct nv_job {
 	unsigned int slot;
 	void *buf;
 	int error;
+	const char *detail;
+	struct bl_nv_failure first;
 };
 
 /* One worker exclusively owns every mount and file reference. No VFS
@@ -74,6 +77,10 @@ static struct kthread_worker *executor;
 static struct bl_nv_session *owner;
 static struct bl_nv_disk disk;
 static struct vfsmount *volume;
+/* Only the synchronous mount callback and its sole worker use this.
+ * Mount data stays NULL. No caller-controlled string or pointer.
+ */
+static const char *mount_detail;
 
 /* Only a request actually delivered on the exclusive MD1 filesystem
  * endpoint may grant the corresponding file. A guessed record number
@@ -235,12 +242,18 @@ static int clean_volume(struct super_block *sb)
 	incompat = le32_to_cpu(es->s_feature_incompat);
 	blocks = ext4_blocks_count(es);
 	limit = i_size_read(sb->s_bdev->bd_inode) >> 12;
-	if (le16_to_cpu(es->s_magic) == EXT4_SUPER_MAGIC &&
-	    le16_to_cpu(es->s_state) == EXT4_VALID_FS &&
-	    le32_to_cpu(es->s_log_block_size) == 2 &&
-	    blocks && blocks <= limit && !es->s_last_orphan && !es->s_journal_dev &&
-	    !es->s_mount_opts[0] && !(incompat & (EXT4_FEATURE_INCOMPAT_RECOVER |
-		 EXT4_FEATURE_INCOMPAT_JOURNAL_DEV | EXT4_FEATURE_INCOMPAT_MMP)))
+	if (le16_to_cpu(es->s_magic) != EXT4_SUPER_MAGIC)
+		mount_detail = "ext4_magic";
+	else if (le32_to_cpu(es->s_log_block_size) != 2 || !blocks || blocks > limit)
+		mount_detail = "ext4_layout";
+	else if (le16_to_cpu(es->s_state) != EXT4_VALID_FS || es->s_last_orphan ||
+		 (incompat & EXT4_FEATURE_INCOMPAT_RECOVER))
+		mount_detail = "ext4_dirty";
+	else if (es->s_journal_dev || es->s_mount_opts[0] ||
+		 (incompat & (EXT4_FEATURE_INCOMPAT_JOURNAL_DEV |
+			      EXT4_FEATURE_INCOMPAT_MMP)))
+		mount_detail = "ext4_policy";
+	else
 		err = 0;
 	brelse(bh);
 	return err;
@@ -260,8 +273,11 @@ static struct dentry *nv_mount(struct file_system_type *type, int flags,
 	    type != &bl8000_nv_type || flags != NV_FLAGS || disk.private)
 		return ERR_PTR(-EPERM);
 	ret = bl_nv_disk_open(&disk, type, &bdev);
-	if (ret)
+	if (ret) {
+		bl_nv_fail(&disk.first, "disk", "disk_open", ret);
 		return ERR_PTR(ret);
+	}
+	mount_detail = "ext4_sget";
 	mutex_lock(&bdev->bd_fsfreeze_mutex);
 	if (bdev->bd_fsfreeze_count || bdev->bd_super)
 		sb = ERR_PTR(-EBUSY);
@@ -272,9 +288,14 @@ static struct dentry *nv_mount(struct file_system_type *type, int flags,
 		blkdev_put(bdev, NV_MODE);
 		return ERR_CAST(sb);
 	}
+	mount_detail = "ext4_super";
 	ret = clean_volume(sb);
-	if (!ret)
+	if (!ret) {
+		mount_detail = "ext4_fill";
 		ret = bl8000_nv_fill_super(sb);
+	}
+	if (!ret)
+		mount_detail = "ext4_policy";
 	if (!ret && (!sb->s_root || !sb_rdonly(sb) || !test_opt(sb, NOLOAD) ||
 		     test_opt(sb, DISCARD) || EXT4_SB(sb)->s_journal ||
 		     ext4_has_feature_journal_needs_recovery(sb)))
@@ -283,6 +304,7 @@ static struct dentry *nv_mount(struct file_system_type *type, int flags,
 		deactivate_locked_super(sb);
 		return ERR_PTR(ret);
 	}
+	mount_detail = "ext4_mount";
 	sb->s_flags |= SB_ACTIVE;
 	bdev->bd_super = sb;
 	return dget(sb->s_root);
@@ -297,22 +319,29 @@ struct file_system_type bl8000_nv_type = {
 	.kill_sb = kill_block_super,
 };
 
-static int mount_nv(void)
+static int mount_nv(struct nv_job *job)
 {
 	struct vfsmount *mnt;
 
 	if (volume)
-		return READ_ONCE(disk.error);
+		return bl_nv_disk_status(&disk, &job->first);
 	if (disk.private)
-		return -EBUSY;
+		return bl_nv_fail(&job->first, "disk", "disk_busy", -EBUSY);
+	/* An early failure in vfs_kern_mount need not reach .mount. Never
+	 * attribute a prior unmounted disk's result to this request.
+	 */
+	disk.first = (struct bl_nv_failure){};
+	mount_detail = "ext4_mount";
 	mnt = vfs_kern_mount(&bl8000_nv_type, NV_FLAGS, "blnv-ro", NULL);
 	if (IS_ERR(mnt)) {
+		bl_nv_disk_status(&disk, &job->first);
+		bl_nv_fail(&job->first, "ext4", mount_detail, PTR_ERR(mnt));
 		bl_nv_disk_close(&disk);
 		return PTR_ERR(mnt);
 	}
 	mnt->mnt_flags |= MNT_READONLY | MNT_NODEV | MNT_NOEXEC | MNT_NOSUID | MNT_NOATIME;
 	volume = mnt;
-	return READ_ONCE(disk.error);
+	return bl_nv_disk_status(&disk, &job->first);
 }
 
 static int unmount_nv(void)
@@ -324,7 +353,7 @@ static int unmount_nv(void)
 	bl_nv_disk_close(&disk);
 	if (disk.private)
 		return -EBUSY;
-	return disk.error;
+	return bl_nv_disk_status(&disk, NULL);
 }
 
 static bool regular(struct dentry *d, bool directory)
@@ -359,11 +388,13 @@ static struct dentry *descend(struct dentry *parent, const char *name, bool dir)
 	return child;
 }
 
-static struct dentry *folder(bool wifi)
+static struct dentry *folder(enum nv_action action)
 {
 	static const char *const md_path[] = { "md", "NVRAM", "CALIBRAT", NULL };
 	static const char *const wlan_path[] = { "APCFG", "APRDEB", NULL };
-	const char *const *p = wifi ? wlan_path : md_path;
+	static const char *const sbp_path[] = { "APCFG", "APRDCL", NULL };
+	const char *const *p = action == NV_WIFI ? wlan_path :
+			       action == NV_SBP ? sbp_path : md_path;
 	struct dentry *parent = dget(volume->mnt_root);
 
 	for (; *p; p++) {
@@ -421,21 +452,29 @@ static int copy_record(struct nv_job *job, struct dentry *parent)
 	struct file *file;
 	int ret = 0;
 
+	if (wifi)
+		job->detail = "wifi_lookup";
 	path.dentry = descend(parent, wifi ? "WIFI" : names[id], false);
 	if (IS_ERR(path.dentry))
 		return PTR_ERR(path.dentry);
 	inode = d_inode(path.dentry);
+	if (wifi)
+		job->detail = "wifi_size";
 	if (i_size_read(inode) != expected ||
 	    (!wifi && (md->ino[id] != inode->i_ino || md->gen[id] != inode->i_generation))) {
 		ret = -ESTALE;
 		goto out;
 	}
+	if (wifi)
+		job->detail = "wifi_open";
 	file = dentry_open(&path, O_RDONLY | O_NOFOLLOW | O_NOATIME | O_LARGEFILE,
 			   current_cred());
 	if (IS_ERR(file)) {
 		ret = PTR_ERR(file);
 		goto out;
 	}
+	if (wifi)
+		job->detail = "wifi_read";
 	file->f_ra.ra_pages = 0;
 	while (pos < bytes) {
 		size_t n = min_t(size_t, SZ_64K, bytes - pos);
@@ -446,12 +485,81 @@ static int copy_record(struct nv_job *job, struct dentry *parent)
 			break;
 		}
 	}
+	if (wifi && !ret)
+		job->detail = "wifi_verify";
 	if (!ret && (i_size_read(inode) != expected || !regular(path.dentry, false)))
 		ret = -ESTALE;
 	__fput_sync(file);
 out:
 	dput(path.dentry);
 	return ret;
+}
+
+/* Runs on the existing read-only volume. File selection and buffer
+ * lifetime are internal. Neither the decoded number nor the raw record is
+ * ever returned over CCCI FS, sysfs or an ioctl.
+ */
+static int read_sbp_file(struct dentry *parent, bool cxp, u32 *out)
+{
+	struct path path = { .mnt = volume };
+	struct file *file;
+	u8 bytes[26] = {};
+	loff_t pos = 0, size;
+	ssize_t got;
+	int ret;
+
+	path.dentry = descend(parent, cxp ? "CXP_SBP" : "MD_SBP", false);
+	if (IS_ERR(path.dentry))
+		return PTR_ERR(path.dentry);
+	size = i_size_read(d_inode(path.dentry));
+	if (size < 0 || size > (cxp ? 15 : 26)) {
+		ret = -EFBIG;
+		goto done;
+	}
+	file = dentry_open(&path, O_RDONLY | O_NOFOLLOW | O_NOATIME | O_LARGEFILE,
+			   current_cred());
+	if (IS_ERR(file)) {
+		ret = PTR_ERR(file);
+		goto done;
+	}
+	file->f_ra.ra_pages = 0;
+	got = kernel_read(file, bytes, size, &pos);
+	if (got != size)
+		ret = got < 0 ? got : -EIO;
+	else if (i_size_read(d_inode(path.dentry)) != size || !regular(path.dentry, false))
+		ret = -ESTALE;
+	else
+		ret = cxp ? sbp_cxp(bytes, size, out) : sbp_nvm(bytes, size, out);
+	__fput_sync(file);
+done:
+	memzero_explicit(bytes, sizeof(bytes));
+	dput(path.dentry);
+	return ret;
+}
+
+static int select_sbp(struct nv_job *job)
+{
+	struct dentry *parent = folder(NV_SBP);
+	int ret;
+
+	if (IS_ERR(parent)) {
+		ret = PTR_ERR(parent);
+	} else {
+		job->detail = "cxp";
+		ret = read_sbp_file(parent, true, job->buf);
+		if (ret == -ENOENT) {
+			/* No /custom CIP in this RAM profile. EEA libccci_util
+			 * +9be0 returns -1 for the project query.
+			 */
+			job->detail = "nvm";
+			ret = read_sbp_file(parent, false, job->buf);
+		}
+		dput(parent);
+	}
+	if (ret != -ENOENT)
+		return ret;
+	job->detail = "default";
+	return 0;
 }
 
 static void execute(struct kthread_work *work)
@@ -465,23 +573,52 @@ static void execute(struct kthread_work *work)
 		j->error = unmount_nv();
 		return;
 	}
-	ret = mount_nv();
+	if (j->action == NV_SBP) {
+		if (!volume) {
+			j->error = -ESTALE;
+			return;
+		}
+		ret = bl_nv_disk_status(&disk, &j->first);
+		if (!ret)
+			ret = select_sbp(j);
+		goto done;
+	}
+	ret = mount_nv(j);
 	if (ret)
 		goto done;
-	parent = folder(j->action == NV_WIFI);
+	j->detail = j->action == NV_WIFI ? "wifi_directory" : "index_directory";
+	parent = folder(j->action);
 	if (IS_ERR(parent)) {
 		ret = PTR_ERR(parent);
 		goto done;
 	}
-	if (j->action == NV_SCAN)
+	if (j->action == NV_SCAN) {
 		ret = enumerate(j->md, parent);
-	else
+		if (ret == -ENODATA)
+			j->detail = "index_empty";
+		else if (ret == -EFBIG)
+			j->detail = "index_limit";
+		else
+			j->detail = "index_catalog";
+	} else {
 		ret = copy_record(j, parent);
+	}
 	dput(parent);
 done:
-	ret = ret ?: READ_ONCE(disk.error);
-	if (temporary || (ret && j->action == NV_SCAN))
+	/* Prefer the underlying I/O cause over a generic VFS error. Keep
+	 * the original return contract for both MD1 and WMT.
+	 */
+	bl_nv_disk_status(&disk, &j->first);
+	ret = ret ?: j->first.error;
+	if (j->action == NV_WIFI)
+		bl_nv_fail(&j->first, "wifi", j->detail, ret);
+	else if (j->action == NV_SCAN)
+		bl_nv_fail(&j->first, "index", j->detail, ret);
+	if (temporary || (ret && j->action == NV_SCAN)) {
 		close_error = unmount_nv();
+		bl_nv_disk_status(&disk, &j->first);
+		bl_nv_fail(&j->first, "ext4", "ext4_close", close_error);
+	}
 	j->error = ret ?: close_error;
 }
 
@@ -492,6 +629,18 @@ static int run(struct nv_job *job)
 	int ret;
 
 	mutex_lock(&nv_control);
+	if (job->action == NV_SBP) {
+		ret = bl8000_md_start_permit(0);
+		if (ret)
+			goto out;
+		if (!owner) {
+			/* The operator supplied a private RAM tree. Do not
+			 * create a mount or obtain a reference on its behalf.
+			 */
+			job->detail = "ram";
+			goto out;
+		}
+	}
 	if (job->action == NV_SCAN && owner) {
 		ret = -EBUSY;
 		goto out;
@@ -530,6 +679,23 @@ out:
 	return ret;
 }
 
+int bl8000_nv_md_sbp(u32 *value, const char **source)
+{
+	struct nv_job job = { .action = NV_SBP, .buf = value };
+	int ret;
+
+	if (!value || !source)
+		return -EINVAL;
+	*value = 0;
+	ret = run(&job);
+	if (!ret)
+		ret = bl8000_md_start_permit(0);
+	if (ret)
+		*value = 0;
+	*source = ret ? "error" : job.detail;
+	return ret;
+}
+
 int bl8000_nv_md_release(struct bl_nv_session *md)
 {
 	struct nv_job job = { .action = NV_FINISH, .md = md };
@@ -549,21 +715,30 @@ int bl8000_nv_md_release(struct bl_nv_session *md)
 	return ret;
 }
 
-static long start_index(struct bl_nv_session **session, void __user *arg)
+static long start_index(struct bl_nv_session **session, void __user *arg,
+			struct bl_nv_failure *first)
 {
 	struct bl_nv_session *md;
-	struct nv_job job = { .action = NV_SCAN };
+	struct nv_job job = { .action = NV_SCAN, .detail = "index_worker" };
 	int ret;
 
+	if (!first)
+		return -EINVAL;
+	*first = (struct bl_nv_failure){};
 	if (*session)
 		return -EALREADY;
 	md = kvzalloc(sizeof(*md), GFP_KERNEL);
 	if (!md)
-		return -ENOMEM;
+		return bl_nv_fail(first, "index", "index_alloc", -ENOMEM);
 	job.md = md;
 	md->reader = get_pid(task_pid(current));
 	ret = run(&job);
 	if (ret) {
+		/* Keep the transport failure even if VFS returned -EIO.
+		 * The only pointers copied here are immutable kernel tokens.
+		 */
+		*first = job.first;
+		bl_nv_fail(first, "index", "index_worker", ret);
 		put_pid(md->reader);
 		kvfree_sensitive(md, sizeof(*md));
 		return ret;
@@ -571,18 +746,18 @@ static long start_index(struct bl_nv_session **session, void __user *arg)
 	if (!bl8000_md_prepared() || bl8000_md_is_running() ||
 	    bl8000_md_hif_permit(0)) {
 		bl8000_nv_md_release(md);
-		return -ESTALE;
+		return bl_nv_fail(first, "index", "index_state", -ESTALE);
 	}
 	if (copy_to_user(arg, &md->index, sizeof(md->index))) {
 		bl8000_nv_md_release(md);
-		return -EFAULT;
+		return bl_nv_fail(first, "index", "index_copy", -EFAULT);
 	}
 	*session = md;
 	return 0;
 }
 
 long bl8000_nv_md_ioctl(struct bl_nv_session **session, unsigned int cmd,
-			unsigned long arg)
+			unsigned long arg, struct bl_nv_failure *index_error)
 {
 	struct bl_nv_session *md = *session;
 	struct bl_nv_copy request;
@@ -594,7 +769,7 @@ long bl8000_nv_md_ioctl(struct bl_nv_session **session, unsigned int cmd,
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
 	if (cmd == BL_NV_INDEX)
-		return start_index(session, uarg);
+		return start_index(session, uarg, index_error);
 	if (cmd == BL_NV_FINISH) {
 		if (!md || md->reader != task_pid(current) || arg ||
 		    bl8000_md_is_running())
@@ -631,15 +806,21 @@ long bl8000_nv_md_ioctl(struct bl_nv_session **session, unsigned int cmd,
 	return ret;
 }
 
-int bl8000_nv_wifi_read(void *out, size_t bytes)
+int bl8000_nv_wifi_read_status(void *out, size_t bytes, struct bl_nv_failure *first)
 {
 	struct nv_job job = { .action = NV_WIFI, .buf = out };
 	int ret;
 
-	if (!out || bytes != BL8000_WIFI_CAL_SIZE)
+	if (!first)
 		return -EINVAL;
+	*first = (struct bl_nv_failure){};
+	if (!out || bytes != BL8000_WIFI_CAL_SIZE)
+		return bl_nv_fail(first, "wifi", "wifi_buffer", -EINVAL);
 	ret = run(&job);
-	if (ret)
+	if (ret) {
 		memzero_explicit(out, bytes);
+		*first = job.first;
+		bl_nv_fail(first, "wifi", "worker", ret);
+	}
 	return ret;
 }

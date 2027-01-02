@@ -1,0 +1,567 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Host-only synchronous model. No system device files, MMIO, DMA or real IRQ. */
+#include <assert.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/types.h>
+
+#ifdef NDEBUG
+#error test needs assertions
+#endif
+#ifndef EHOSTDOWN
+#define EHOSTDOWN 112
+#endif
+
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef uint64_t __le64;
+typedef uint64_t phys_addr_t;
+typedef uint64_t dma_addr_t;
+typedef int irqreturn_t;
+typedef int atomic_t;
+#define __iomem
+#define PAGE_SIZE 4096U
+#define SZ_16K 16384U
+#define U32_MAX UINT32_MAX
+#define BIT(n) (1U << (n))
+#define GENMASK(h, l) (((1U << ((h) + 1)) - 1U) & ~(BIT(l) - 1U))
+#define ALIGN(n, a) (((n) + (a) - 1U) & ~((a) - 1U))
+#define cpu_to_le64(v) ((u64)(v))
+#define ARRAY_SIZE(a) ((int)(sizeof(a) / sizeof(*(a))))
+#define READ_ONCE(v) (v)
+#define WRITE_ONCE(v,w) ((v)=(w))
+#define smp_store_release(p,v) (*(p)=(v))
+#define smp_load_acquire(p) (*(p))
+#define IRQ_HANDLED 1
+#define IRQ_NONE 0
+#define IRQF_NO_THREAD 1
+#define GFP_KERNEL 0
+#define IS_ERR(p) ((p)==(void *)(intptr_t)-EBUSY)
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+#define scnprintf snprintf
+#define msecs_to_jiffies(ms) (ms)
+#define DEFINE_MUTEX(n) int n
+#define mutex_lock(p) do {assert(!*(p)); *(p)=1;} while (0)
+#define mutex_unlock(p) do {assert(*(p)); *(p)=0;} while (0)
+#define lockdep_assert_held(p) assert(*(p))
+#define atomic_set(p,v) (*(p)=(v))
+static int atomic_xchg(int *v,int n) { int saved=*v; *v=n; return saved; }
+
+struct clk { int refs; };
+struct clk_bulk_data { const char *id; struct clk *clk; };
+struct device { void *of_node; };
+struct completion { int done; };
+static void init_completion(struct completion *c) { c->done=0; }
+#define reinit_completion init_completion
+static void complete(struct completion *c) { assert(!c->done); c->done=1; }
+
+/* NATIVE_CONSTANTS */
+#include "bl8000-gce-packet.h"
+/* STATE */
+
+enum fault {
+	NONE, DISABLED, BAD_LAYOUT, BAD_DT, MAP_BUSY, NO_CLOCK, PREP_FAIL,
+	ALLOC_FAIL, HIGH_DMA, DISPLAY_ERROR, GATES_FAIL, GATES_OFF, OWNED_CLK, EARLY_CLK,
+	FOREIGN_LOAD, FOREIGN_IRQ, OCCUPIED, PENDING, BAD_RESOURCE, IRQ_BUSY,
+	RESET_STUCK, BAD_PC_PRIME, BAD_END_PRIME, BAD_MASK_PRIME, BAD_STATUS_PRIME,
+	HW_DONE_SHORT, TIMEOUT, LATE_IRQ, WRONG_PC, WRONG_END, STOP_FAILED,
+	ENABLE_STUCK, INVALID_IRQ, WRONG_LINE, IRQ_ERROR, IRQ_COMBINED, NO_SUSPEND,
+	ALL_ONES, DUPLICATE_IRQ
+};
+static struct device mock;
+static struct clk clocks[2];
+static struct {
+	u32 regs[0x480 / 4];
+	bool dsi, bad_dsi, bad_prio;
+	__le64 packet[PAGE_SIZE / 8];
+	enum fault inject;
+	int mapped, allocated, clock_refs, prepared, voted, requested;
+	int masked, program, executed, reset, barrier, saw_eoc, write_count;
+	int stop_in_progress;
+	u32 target;
+} hw;
+
+static bool bl8000_native_requested(void) { return hw.inject!=DISABLED; }
+static bool gce_layout(phys_addr_t base, u32 step)
+{
+	return hw.inject!=BAD_LAYOUT && gce_known_bank(base,step);
+}
+static bool gce_wiring(void *unused) { (void)unused; return hw.inject!=BAD_DT; }
+static bool gce_vfp_wiring(void *n) { (void)n; return !hw.bad_dsi; }
+static int bl8000_display_clocked(void)
+{
+	return hw.inject==DISPLAY_ERROR?-EHOSTDOWN:0;
+}
+static int clk_bulk_get(int n, struct clk_bulk_data *a)
+{
+	assert(!hw.clock_refs && n==2 && !strcmp(a[0].id,"gce") && !strcmp(a[1].id,"gce-timer"));
+	if (hw.inject==NO_CLOCK) return -ENODEV;
+	a[0].clk=clocks;
+	a[1].clk=clocks+1;
+	hw.clock_refs=1;
+	return 0;
+}
+#define clk_bulk_get(dev,n,a) clk_bulk_get((n),(a))
+static void clk_bulk_put(int n,struct clk_bulk_data *a)
+{
+	assert(n==2 && hw.clock_refs && !hw.prepared);
+	a[0].clk=a[1].clk=NULL; hw.clock_refs=0;
+}
+static int clk_bulk_prepare(int n,struct clk_bulk_data *a)
+{
+	assert(hw.clock_refs && !hw.prepared && n==2 && a==gce.clocks);
+	if (hw.inject==PREP_FAIL) return -EIO;
+	hw.prepared=1;return 0;
+}
+static void clk_bulk_unprepare(int n,struct clk_bulk_data *a)
+{
+	assert(hw.clock_refs && hw.prepared && !hw.voted && n==2 && a==gce.clocks);
+	hw.prepared=0;
+}
+static int clk_bulk_enable(int n,struct clk_bulk_data *a)
+{
+	assert(n==2 && a==gce.clocks && hw.prepared && !hw.voted);
+	if (hw.inject==GATES_FAIL) return -EIO;
+	clocks[0].refs++; clocks[1].refs++; hw.voted=1;
+	return 0;
+}
+static void clk_bulk_disable(int n,struct clk_bulk_data *a)
+{
+	assert(n==2 && a==gce.clocks && hw.prepared && hw.voted);
+	assert(clocks[0].refs==1 && clocks[1].refs==1);
+	clocks[0].refs--; clocks[1].refs--; hw.voted=0;
+}
+static bool __clk_is_enabled(struct clk *c) { return (c->refs && hw.inject!=GATES_OFF) || hw.inject==EARLY_CLK; }
+static unsigned __clk_get_enable_count(struct clk *c)
+{
+	return c->refs+(hw.inject==OWNED_CLK);
+}
+static int dma_alloc_err;
+static void *dma_alloc_coherent(struct device *d, unsigned long len, dma_addr_t *a,int flags)
+{
+	assert(d==&mock && len==PAGE_SIZE && !flags && !hw.allocated);
+	if (dma_alloc_err || hw.inject==ALLOC_FAIL) return NULL;
+	*a=hw.inject==HIGH_DMA?0x100000000ULL:0x60000000ULL;
+	hw.allocated=1;
+	return hw.packet;
+}
+static void dma_free_coherent(struct device *d,unsigned long len,void *ptr,dma_addr_t dma)
+{
+	assert(d==&mock && len==PAGE_SIZE && ptr==hw.packet && hw.allocated && dma==gce.dma);
+	assert(!gce.busy);
+	hw.allocated=0;
+}
+static void dma_wmb(void) { assert(hw.allocated && !hw.program); hw.barrier++; }
+static void *of_io_request_and_map(void *node,int i,const char *name)
+{
+	assert(!node && !i && !strcmp(name,"bl8000-gce") && !hw.mapped);
+	if (hw.inject==MAP_BUSY) return (void *)(intptr_t)-EBUSY;
+	hw.mapped=1; return hw.regs;
+}
+static void iounmap(void *r) { assert(r==hw.regs && hw.mapped && !hw.requested); }
+static void release_mem_region(unsigned a,unsigned n)
+{
+	assert(a==0x10228000 && n==16384 && hw.mapped);
+	hw.mapped=0;
+}
+static unsigned regno(const void *ptr)
+{
+	uintptr_t n=(uintptr_t)ptr-(uintptr_t)hw.regs;
+	assert(hw.mapped && hw.voted && !(n%4) && n<sizeof(hw.regs));
+	if(n>=0x100) {
+		/* Only 0x100..0x17f and 0x400..0x47f are admitted. The
+		 * expected window is set by the caller, not by the driver. */
+		unsigned int base=hw.dsi?0x400:0x100;
+		assert(n>=base && n<base+0x80);
+		n-=base-0x100;
+	}
+	return (unsigned)n;
+}
+#define R(o) (hw.regs[(o)/4])
+static u32 readl(const void *ptr)
+{
+	unsigned off=regno(ptr);
+	switch(off) {
+	case GCE_IRQ_STATUS:
+		if (hw.inject==FOREIGN_IRQ || (hw.inject==WRONG_LINE && hw.executed))
+			return 0x00fffffd;
+		return R(THR_IRQ_STATUS)?(hw.dsi?0x00ffffbf:0x00fffffe):0x00ffffff;
+	case GCE_LOADED:
+		return hw.inject==FOREIGN_LOAD ? 2 : 0;
+	case THR_ENABLE:
+		if (hw.inject==OCCUPIED || (hw.inject==ENABLE_STUCK && hw.reset>1))
+			return 1;
+		break;
+	case THR_IRQ_STATUS:
+		if (hw.inject==PENDING) return 1;
+		if (hw.inject==BAD_STATUS_PRIME && hw.barrier && !hw.program && !hw.stop_in_progress)
+			return 1;
+		break;
+	case THR_PRIORITY:
+		if(hw.bad_prio)return 0;
+		break;
+	case THR_PC:
+		if (hw.inject==BAD_PC_PRIME && !hw.program) return R(off)+1;
+		break;
+	case THR_END:
+		if (hw.inject==BAD_END_PRIME && !hw.program) return R(off)-1;
+		break;
+	case THR_IRQ_ENABLE:
+		if (hw.inject==BAD_MASK_PRIME && R(off)) return 0;
+		break;
+	case THR_SUSPEND:
+		if (hw.inject==BAD_RESOURCE) return U32_MAX;
+		break;
+	default:break;
+	}
+	return R(off);
+}
+static void writel(u32 value,void *ptr)
+{
+	unsigned off=regno(ptr);
+	assert(gce.busy);
+	assert(off>=0x100 && off<0x180);
+	hw.write_count++;
+	switch(off) {
+	case THR_RESET:
+		assert(value==1);
+		hw.reset++;
+		if (hw.inject==RESET_STUCK || (hw.inject==STOP_FAILED&&hw.reset==2))
+			R(off)=1;
+		else {
+			R(off)=0;R(THR_ENABLE)=0;R(THR_IRQ_STATUS)=0;
+			hw.program=0; hw.stop_in_progress=0;
+		}
+		return;
+	case THR_ENABLE:
+		assert(value<=1);
+		if (value) {
+			assert(R(THR_PC)==0x0c000000 && R(THR_IRQ_ENABLE)==0x13);
+			assert(R(THR_CONFIG)==0 && R(THR_PRIORITY)==(hw.dsi?3U:4U));
+			assert(hw.barrier>hw.executed && !hw.program && hw.masked==1);
+			hw.program=1;
+		}
+		break;
+	case THR_SUSPEND:
+		assert(value<=1);
+		R(THR_STATUS)=value && hw.inject!=NO_SUSPEND ? 2:0;
+		break;
+	case THR_IRQ_STATUS:
+		assert((~value & ~GCE_IRQ_MASK)==0);
+		R(off)&=value;
+		return;
+	case THR_IRQ_ENABLE:
+		assert(value==0 || value==0x13);
+		if (value==0) hw.stop_in_progress=1;
+		break;
+	case THR_PC:case THR_END:case THR_PRIORITY:case THR_CONFIG:break;
+	default:assert(0);
+	}
+	R(off)=value;
+}
+#define readl_poll_timeout_atomic(addr,v,condition,step,us) ({ \
+	int tries=(us)/(step); bool ok; \
+	do { (v)=readl(addr);ok=!!(condition); } while (!ok && --tries); \
+	ok?0:-ETIMEDOUT; })
+static irqreturn_t (*hook)(int,void *);
+static int request_irq(int irq,irqreturn_t (*fn)(int,void *),int flags,const char *name,void *arg)
+{
+	assert(irq==279 && flags==IRQF_NO_THREAD && !strcmp(name,"bl8000-gce"));
+	assert(!hw.requested && arg==&gce && hw.voted);
+	if(hw.inject==IRQ_BUSY) return -EBUSY;
+	hw.masked=0;hw.requested=1;hook=fn;
+	return 0;
+}
+static void free_irq(int irq,void *arg)
+{
+	assert(hw.requested && hw.masked==1 && irq==279 && arg==&gce && !gce.busy);
+	hw.requested=0;hook=NULL;
+}
+static void enable_irq(int irq)
+{
+	assert(hw.masked==1 && hw.requested && irq==279 && gce.armed && hw.program);
+	hw.masked=0;
+}
+static void disable_irq(int irq)
+{
+	assert(hw.requested && !hw.masked && irq==279);
+	hw.masked=1;
+}
+static void synchronize_irq(int irq)
+{
+	assert(hw.requested && hw.masked && irq==279 && !gce.armed);
+}
+#define disable_irq_nosync(irq) disable_irq(irq)
+static unsigned long wait_for_completion_timeout(struct completion *c, unsigned long ms)
+{
+	assert(ms==70 && !hw.masked && hw.requested && hw.program && hook);
+	assert(!c->done && gce.armed);
+	hw.executed++;
+	if (hw.inject==TIMEOUT || hw.inject==NO_SUSPEND) return 0;
+	R(THR_PC)=R(THR_END);
+	if (hw.inject==HW_DONE_SHORT) --R(THR_PC);
+	if (hw.inject==WRONG_PC) R(THR_PC)-=2;
+	if (hw.inject==WRONG_END) --R(THR_END);
+	R(THR_IRQ_STATUS)=1;
+	if(hw.inject==IRQ_ERROR)R(THR_IRQ_STATUS)=2;
+	if(hw.inject==IRQ_COMBINED)R(THR_IRQ_STATUS)=0x11;
+	if(hw.inject==INVALID_IRQ)R(THR_IRQ_STATUS)=4;
+	if(hw.inject==ALL_ONES)R(THR_IRQ_STATUS)=U32_MAX;
+	assert(hook(279,&gce)==IRQ_HANDLED && c->done);
+	if (hw.inject==DUPLICATE_IRQ)assert(hook(279,&gce)==IRQ_NONE);
+	return hw.inject!=LATE_IRQ;
+}
+
+/* DRIVER */
+
+#define BANK 0x40000000ULL
+static void cold(void)
+{
+	/* A new simulation discards all state; never a recovery primitive. */
+	hw=(__typeof__(hw)){0};
+	clocks[0].refs=clocks[1].refs=0;
+	gce=(struct display_gce){
+		.dev=&mock, .irq=279, .phase="off",
+		.clocks={{.id="gce"},{.id="gce-timer"}},
+	};
+}
+static void released(void)
+{
+	assert(!hw.requested && !hw.voted && !hw.clock_refs && !hw.allocated &&
+	       !hw.prepared && !hw.mapped && !gce.busy && !gce.ready);
+}
+static void packets(void)
+{
+	static const u64 probe[6]={
+		0x2000019a80000000ULL,0x2000019a80008001ULL,
+		0x2000018e80000000ULL,0x2000018e00008001ULL,
+		0x4000000000000001ULL,0x1000000000000001ULL,
+	};
+	u64 input[11]={};
+	const unsigned int step=4352U*2464U;
+	assert(BL_NATIVE_FRAME==step && BL_NATIVE_SLOTS==3);
+	assert(gce_packet(input,10,BANK,step,3,3,0)==6);
+	assert(!memcmp(input,probe,sizeof(probe)));
+	for(unsigned int home=0;home<=2;home+=2)
+	for(unsigned int from=0;from<3;from++)
+	for(unsigned int s=0; s<3; s++) {
+		if(from==s)continue;
+		for (u64 base=0x40000000ULL; base<=0x80000000ULL-0x1eb0000; base+=65536) {
+			unsigned int a=from==home?4:2, n=(from==home || s==home)?10:8;
+			memset(input,0,sizeof(input));
+			assert(gce_packet(input,10,base,step,s,from,home)==(int)n);
+			assert(input[0]==probe[0]&&input[1]==probe[1]&&!input[n]);
+			assert(input[a]==0xa080000000001400ULL);
+			assert(input[a+1]==(0x90006f4200000000ULL | (base+s*step)));
+			assert(((input[a]&0xffff)<<16 | (input[a+1]>>32&0xfffc))==0x14006f40);
+			if (n==10) {
+				unsigned int c=from==home?2:4;
+				assert(input[c]==0xa080000000001400ULL);
+				assert(input[c+1]==(from==home?0x90006032000020ffULL:0x90006032000021ffULL));
+				assert(((input[c]&0xffff)<<16 | (input[c+1]>>32&0xfffc))==0x14006030);
+			}
+			assert(!memcmp(&input[n-4],&probe[2],sizeof(probe)-16));
+		}
+	}
+	assert(gce_packet(input,10,BANK,step,4,1,0)==-EINVAL);
+	assert(gce_packet(input,10,BANK,step,0,1,1)==-EINVAL);
+	assert(gce_packet(input,10,BANK,step,0,0,0)==-EINVAL);
+	assert(gce_packet(input,10,BANK,step,3,0,2)==-EINVAL);
+	assert(gce_packet(input,10,BANK,step,0,3,2)==-EINVAL);
+	assert(gce_packet(NULL,10,BANK,step,0,1,0)==-EINVAL);
+	assert(gce_packet(input,9,BANK,step,0,1,0)==-EINVAL);
+	assert(gce_packet(input,10,BANK+4096,step,0,1,0)==-EINVAL);
+	assert(gce_packet(input,10,BANK-65536,step,0,1,0)==-EINVAL);
+	assert(gce_packet(input,10,BANK,4320*2460,0,1,0)==-EINVAL);
+	assert(gce_packet(input,10,0x7e160000,step,0,1,0)==-EINVAL);
+	assert(gce_packet(input,10,0x140000000ULL,step,0,1,0)==-EINVAL);
+	assert(!gce_known_dma(BANK,BANK) && !gce_known_dma(BANK+step*3,BANK));
+	assert(!gce_known_dma(BANK-4096,BANK) && !gce_known_dma(0x60000011,BANK));
+	assert(gce_known_dma(0x60000000,BANK) && gce_known_dma(0xfffff000,BANK));
+	assert(!gce_known_dma(0x100000000ULL,BANK));
+	assert(!gce_verdict(1,9,10,10) && !gce_verdict(1,10,10,10));
+	assert(gce_verdict(1,8,10,10) && gce_verdict(1,10,11,10));
+	for (unsigned int i=0;i<256;i++)
+		assert((gce_verdict(i,10,10,10)==0)==(i==1));
+}
+static void basic(void)
+{
+	char msg[256];
+	cold();
+	assert(bl8000_gce_test()==-ENODEV && bl8000_gce_idle());
+	assert(!bl8000_gce_init(BANK,BL_NATIVE_FRAME));
+	assert(!bl8000_gce_init(BANK,BL_NATIVE_FRAME));
+	assert(bl8000_gce_init(BANK+65536,BL_NATIVE_FRAME)==-ESTALE);
+	assert(!hw.write_count && !hw.voted && !hw.executed);
+	assert(bl8000_gce_switch(1,2,0)==-EAGAIN);
+	assert(bl8000_gce_switch(3,1,0)==-EINVAL && bl8000_gce_switch(0,0,0)==-EINVAL);
+	assert(bl8000_gce_switch(1,3,0)==-EINVAL);
+	assert(!bl8000_gce_test());
+	assert(gce.tested && gce.tests==1 && gce.done==1 && !gce.busy);
+	assert(R(THR_END)==0x0c000006 && !hw.voted && hw.masked);
+	assert(hw.packet[2]==0x2000018e80000000ULL);
+	for (unsigned int i=0;i<6;i++) {
+		unsigned int dst=(i+1)%3;
+		hw.inject=i==1?HW_DONE_SHORT:i==3?DUPLICATE_IRQ:NONE;
+		assert(!bl8000_gce_switch(i%3,dst,0));
+		assert(hw.packet[2]==0xa080000000001400ULL);
+		assert(hw.packet[i%3?3:5]==(0x90006f4240000000ULL + (u64)dst*BL_NATIVE_FRAME));
+		assert(R(THR_END)==(i%3==1?0x0c000008:0x0c00000a) && gce.done==2+i);
+		assert(!hw.voted && hw.masked && bl8000_gce_idle());
+	}
+	assert(bl8000_gce_format(msg,sizeof(msg))>0);
+	assert(strstr(msg,"gce=tested") && strstr(msg,"tests=1 submits=7 done=7"));
+	assert(!strstr(msg,"0x") && msg[strlen(msg)-1]=='\n');
+	assert(!bl8000_gce_exit() && !bl8000_gce_exit());
+	released();
+}
+static void vfp_packets(void)
+{
+	static const u64 probe[4]={
+		0x2000018e80000000ULL,0x2000018e00008001ULL,
+		0x4000000000000001ULL,0x1000000000000001ULL
+	};
+	static const unsigned int hz[]={60,90,120},porch[]={2584,889,40};
+	u64 input[11]={0};
+	bool sent=false;
+	char msg[384];
+
+	assert(gce_vfp_packet(input,10,0)==4 && !memcmp(input,probe,sizeof(probe)));
+	assert(gce_vfp_packet(NULL,10,60)<0 && gce_vfp_packet(input,9,90)<0);
+	for(unsigned int val=1;val<=65536;val++) {
+		if(val==60 || val==90 || val==120)continue;
+		assert(gce_vfp_packet(input,10,val)==-EINVAL);
+	}
+	assert(gce_vfp_packet(input,10,UINT_MAX)==-EINVAL);
+	cold();hw.dsi=true;hw.bad_dsi=true;
+	assert(bl8000_gce_vfp_begin(BANK)==-ENODEV);
+	assert(!hw.write_count && !hw.executed);released();
+	cold();hw.dsi=true;hw.bad_prio=true;
+	assert(bl8000_gce_vfp_begin(BANK)==-EIO);
+	assert(!hw.executed);released();
+	cold();
+	assert(!bl8000_gce_init(BANK,BL_NATIVE_FRAME));
+	assert(!bl8000_gce_test() && bl8000_gce_vfp_begin(BANK)==-EBUSY);
+	assert(bl8000_gce_vfp_write(60,&sent)==-EBUSY && !sent);
+	assert(!bl8000_gce_exit());released();
+	for(unsigned int i=0;i<ARRAY_SIZE(hz);++i){
+		cold();hw.dsi=true;
+		assert(bl8000_gce_vfp_write(hz[i],&sent)<0 && !sent);
+		assert(!bl8000_gce_vfp_begin(BANK));
+		assert(!memcmp(hw.packet,probe,sizeof(probe)));
+		assert(R(THR_END)==0x0c000004 && R(THR_PRIORITY)==3);
+		assert(bl8000_gce_vfp_begin(BANK)==-EBUSY);
+		assert(bl8000_gce_init(BANK,BL_NATIVE_FRAME)==-EBUSY);
+		assert(bl8000_gce_test()==-EBUSY && bl8000_gce_switch(0,1,0)==-EBUSY);
+		assert(bl8000_gce_vfp_write(90,NULL)==-EINVAL);
+		assert(bl8000_gce_vfp_write(89,&sent)==-EINVAL && !sent);
+		assert(bl8000_gce_vfp_write(0,&sent)==-EINVAL && !sent);
+		assert(hw.executed==1 && gce.vfp_tests==1 && !gce.vfp_submits && !gce.vfp_done);
+		assert(!bl8000_gce_vfp_write(hz[i],&sent) && sent);
+		assert(hw.executed==2 && R(THR_END)==0x0c000006);
+		assert(hw.packet[0]==probe[0] && hw.packet[1]==probe[1]);
+		assert(hw.packet[2]==0xa080000000001401ULL);
+		assert(hw.packet[3]==(0x9000302a00000000ULL|porch[i]));
+		assert(((hw.packet[2]&0xffff)<<16 | (hw.packet[3]>>32&0xfffc))==0x14013028);
+		assert(hw.packet[4]==probe[2] && hw.packet[5]==probe[3]);
+		assert(gce.vfp_submits==1 && gce.vfp_done==1 && !gce.busy && !gce.tested);
+		assert(bl8000_gce_vfp_write(60,&sent)==-EBUSY && !sent);
+		assert(hw.executed==2 && !bl8000_gce_exit());released();
+		assert(bl8000_gce_format(msg,sizeof(msg))>0);
+		assert(strstr(msg,"thread=6 vfp_tests=1 vfp_submits=1 vfp_done=1"));
+		hw.dsi=false;
+		assert(!bl8000_gce_init(BANK,BL_NATIVE_FRAME));
+		assert(!bl8000_gce_test() && R(THR_PRIORITY)==4);
+		assert(!bl8000_gce_exit());released();
+	}
+}
+static void vfp_faults(void)
+{
+	unsigned int count=0;
+	for(int pass=0;pass<2;pass++) {
+		for(int i=DISPLAY_ERROR; i<=ALL_ONES; i++) {
+			int err;
+			bool sent=false;
+			if(i==HW_DONE_SHORT || (pass && i==IRQ_BUSY))continue;
+			cold();hw.dsi=true;
+			if(pass)assert(!bl8000_gce_vfp_begin(BANK));
+			hw.reset=0;hw.executed=0;hw.barrier=0;hw.inject=i;
+			err=pass?bl8000_gce_vfp_write(90,&sent):bl8000_gce_vfp_begin(BANK);
+			assert(err<0 && !gce.vfp_done);
+			assert((!!hw.executed && pass)==sent && (bool)gce.vfp_submits==sent);
+			assert(bl8000_gce_vfp_write(120,&sent)<0 && !sent);
+			if(!bl8000_gce_idle()) {
+				assert(gce.stop_error && bl8000_gce_exit()==-EBUSY);
+				assert(hw.voted && hw.allocated && hw.masked && hw.requested);
+			} else {
+				assert(!bl8000_gce_exit());released();
+			}
+			count++;
+		}
+	}
+	printf("GCE DSI_CFG0: %u fault cases, SOF ordering, channel/priority and three fixed VFP packets verified\n",count);
+}
+
+static void faults(void)
+{
+	unsigned int count=0;
+	for (int i=DISABLED; i<=IRQ_BUSY; i++) {
+		cold();
+		hw.inject=i;
+		assert(bl8000_gce_init(BANK,BL_NATIVE_FRAME)<0);
+		assert(!hw.write_count && !hw.executed && !bl8000_gce_exit());
+		released();
+		count++;
+	}
+	for (int phase=0;phase<2;phase++) {
+		for(int i=DISPLAY_ERROR; i<=ALL_ONES; i++) {
+			char msg[256];
+			bool held=i==STOP_FAILED || i==ENABLE_STUCK ||
+				  i==NO_SUSPEND || i==RESET_STUCK ||
+				  i==BAD_STATUS_PRIME || i==WRONG_LINE;
+			if (i==HW_DONE_SHORT || i==IRQ_BUSY)continue;
+			cold();
+			assert(!bl8000_gce_init(BANK,BL_NATIVE_FRAME));
+			if(phase)assert(!bl8000_gce_test());
+			hw.reset=0;hw.barrier=hw.executed=0;
+			hw.inject=i;
+			int err=phase?bl8000_gce_switch(0,1,0):bl8000_gce_test();
+			if(err>=0)fprintf(stderr,"unexpected acceptance %d/%d\n",phase,i);
+			assert(err<0 && gce.blocked && gce.faults==1);
+			if (i==TIMEOUT || i==LATE_IRQ || i==NO_SUSPEND)
+				assert(err==-ETIMEDOUT && gce.timeouts==1);
+			assert(bl8000_gce_switch(0,2,0)==-EBUSY);
+			assert(bl8000_gce_test()==-EBUSY);
+			assert(bl8000_gce_format(msg,sizeof(msg))>0);
+			if(!!gce.busy!=held || !!gce.stop_error!=held)
+				fprintf(stderr,"unexpected release %d/%d %s",phase,i,msg);
+			assert(!!gce.busy==held && !!gce.stop_error==held);
+			if (held) {
+				assert(strstr(msg,"gce=held") && !bl8000_gce_idle());
+				assert(bl8000_gce_exit()==-EBUSY && hw.voted && hw.allocated &&
+				       hw.masked && hw.requested && hw.mapped);
+			} else {
+				assert(strstr(msg,"gce=blocked") && bl8000_gce_idle());
+				assert(!hw.voted && !bl8000_gce_exit());
+				released();
+			}
+			count++;
+		}
+	}
+	printf("GCE: %u injected failures rejected, uncertain DMA retained\n",count);
+}
+int main(void)
+{
+	packets();
+	vfp_packets();
+	vfp_faults();
+	basic();
+	faults();
+	puts("GCE: fixed no-write probe, all LK slots, EOC, IRQ, suspend and release verified in memory");
+	return 0;
+}

@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* For the Linux bench host. Exercise only byte parsers and builders.
+ * No sockets, interface lookup, capabilities or device are required.
+ */
+#define _GNU_SOURCE
+#include <assert.h>
+#include "dhcp.c"
+#include "nft.c"
+#include "filter.c"
+
+/* The owner functions must not be reached by these checks. */
+int wl_identify(const char *name, int index)
+{
+	(void)name;
+	(void)index;
+	abort();
+}
+
+void wl_wipe(void *p, size_t n)
+{
+	(void)p;
+	(void)n;
+	abort();
+}
+
+static size_t request(unsigned char *p, unsigned int mac, unsigned char kind,
+		      uint32_t current, uint32_t wanted, uint32_t server)
+{
+	const unsigned char cookie[] = { 99, 130, 83, 99 };
+	uint32_t ciaddr = htonl(current);
+	size_t pos = OPTIONS;
+
+	memset(p, 0, MAX_REPLY);
+	p[0] = p[1] = 1;
+	p[2] = 6;
+	p[4] = 123;
+	p[28] = 2;
+	p[33] = mac;
+	memcpy(p + 12, &ciaddr, 4);
+	memcpy(p + 236, cookie, sizeof(cookie));
+	option(p, &pos, MESSAGE, &kind, 1);
+	if (wanted)
+		option32(p, &pos, REQUESTED, wanted);
+	if (server)
+		option32(p, &pos, SERVER_ID, server);
+	p[pos++] = END;
+	return pos;
+}
+
+static const unsigned char *opt(const struct dhcp_reply *r, size_t n, unsigned int name,
+				unsigned int length)
+{
+	size_t pos = OPTIONS;
+
+	while (pos < n && r->bytes[pos] != END) {
+		unsigned int key = r->bytes[pos++], size;
+
+		assert(pos < n);
+		size = r->bytes[pos++];
+		assert(size <= n - pos);
+		if (key == name) {
+			assert(size == length);
+			return r->bytes + pos;
+		}
+		pos += size;
+	}
+	assert(pos < n && r->bytes[pos] == END);
+	return NULL;
+}
+
+static void leases(void)
+{
+	struct lan_state s = { 0 };
+	struct dhcp_reply reply;
+	unsigned char p[MAX_REPLY];
+	size_t n, len;
+	unsigned int i;
+
+	n = request(p, 1, DISCOVER, 0, 0, 0);
+	for (i = 0; i < n; i++)
+		assert(!dispatch(&s, p, i, 0, 1, &reply));
+	p[24] = 1; /* relay */
+	assert(!dispatch(&s, p, n, 0, 1, &reply));
+	p[24] = 0;
+	p[28] |= 1;
+	assert(!dispatch(&s, p, n, 0, 1, &reply));
+	p[28] = 2;
+	p[n - 1] = MESSAGE;
+	p[n] = 1;
+	p[n + 1] = REQUEST;
+	p[n + 2] = END;
+	assert(!dispatch(&s, p, n + 3, 0, 1, &reply));
+	n = request(p, 1, DISCOVER, 0, 0, 0);
+	len = dispatch(&s, p, n, 0, 2, &reply);
+	assert(len == 300 && *opt(&reply, len, MESSAGE, 1) == OFFER);
+	assert(word(reply.bytes + 16) == LAN_FIRST && reply.dest == INADDR_BROADCAST);
+	assert(!opt(&reply, len, ROUTER, 4) && !opt(&reply, len, DNS, 4));
+	assert(!s.leases[0].bound && s.leases[0].expires == 32);
+	n = request(p, 1, REQUEST, 0, LAN_FIRST, LAN_HOST + 1);
+	assert(!dispatch(&s, p, n, 0, 3, &reply));
+	n = request(p, 1, REQUEST, 0, LAN_FIRST, LAN_HOST);
+	len = dispatch(&s, p, n, 0, 3, &reply);
+	assert(len == 300 && *opt(&reply, len, MESSAGE, 1) == ACK);
+	assert(word(opt(&reply, len, LEASE, 4)) == LAN_LEASE);
+	assert(s.leases[0].bound && s.leases[0].expires == 3 + LAN_LEASE);
+	n = request(p, 2, DISCOVER, 0, LAN_FIRST, 0);
+	assert(dispatch(&s, p, n, 0, 4, &reply) && word(reply.bytes + 16) == LAN_FIRST + 1);
+	n = request(p, 2, DECLINE, 0, LAN_FIRST + 1, LAN_HOST);
+	assert(!dispatch(&s, p, n, 0, 5, &reply) && s.leases[1].expires == 65);
+	n = request(p, 1, REQUEST, LAN_FIRST, 0, 0);
+	assert(!dispatch(&s, p, n, LAN_USB + 1, 6, &reply));
+	assert(dispatch(&s, p, n, LAN_FIRST, 6, &reply) && reply.dest == LAN_FIRST);
+	n = request(p, 1, RELEASE, LAN_FIRST, 0, LAN_HOST);
+	assert(!dispatch(&s, p, n, LAN_FIRST, 7, &reply) && !s.leases[0].bound);
+	n = request(p, 1, REQUEST, 0, LAN_USB + 1, 0);
+	len = dispatch(&s, p, n, 0, 8, &reply);
+	assert(len && *opt(&reply, len, MESSAGE, 1) == NAK && !word(reply.bytes + 16));
+	for (i = 0; i < LAN_COUNT; i++) {
+		n = request(p, i + 1, DISCOVER, 0, 0, 0);
+		assert(dispatch(&s, p, n, 0, 100, &reply));
+		assert(word(reply.bytes + 16) == LAN_FIRST + i);
+	}
+	n = request(p, 99, DISCOVER, 0, 0, 0);
+	assert(!dispatch(&s, p, n, 0, 101, &reply));
+	assert(dispatch(&s, p, n, 0, 130, &reply));
+}
+
+static void sharing_options(void)
+{
+	struct lan_state s = { .mobile = { .ifindex = 32, .mtu = 1440, .count = 3 } };
+	unsigned char p[MAX_REPLY], id[255] = { 1, 2, 3 };
+	struct dhcp_reply reply;
+	size_t n, len;
+
+	s.mobile.nameservers[0].s_addr = htonl(0xc0000201U); /* documentation prefix */
+	n = request(p, 1, DISCOVER, 0, 0, 0) - 1;
+	option(p, &n, CLIENT_ID, id, sizeof(id));
+	p[n++] = END;
+	len = dispatch(&s, p, n, 0, 1, &reply);
+	assert(len && len <= sizeof(reply.bytes));
+	assert(word(opt(&reply, len, ROUTER, 4)) == LAN_HOST);
+	assert(word(opt(&reply, len, DNS, 12)) == 0xc0000201U);
+	assert(!memcmp(opt(&reply, len, CLIENT_ID, sizeof(id)), id, sizeof(id)));
+	assert(opt(&reply, len, MTU, 2));
+}
+
+static void policy(bool internet)
+{
+	struct wl_link link = { .ifindex = 27 };
+	struct lan_state s = { .link = &link };
+	struct lan_batch b = { .name = "bl8_check" };
+	unsigned int chains = 0, rules = 0, translations = 0;
+	size_t offset = 0;
+
+	s.filter.mark = 123;
+	if (internet) {
+		s.mobile.ifindex = 32;
+		s.mobile.address = 0xc0000202U;
+	}
+	lan_nft_policy(&b, &s);
+	assert(!b.error && !b.depth && b.length < sizeof(b.bytes));
+	while (offset < b.length) {
+		const struct nlmsghdr *h = (const struct nlmsghdr *)(b.bytes + offset);
+
+		assert(h->nlmsg_len >= ATTR_OFFSET && h->nlmsg_len <= b.length - offset);
+		assert((h->nlmsg_flags & LAN_NFT_CREATE) == LAN_NFT_CREATE);
+		if (h->nlmsg_type == LAN_NFT_TYPE(NFT_MSG_NEWCHAIN)) {
+			uint32_t policy_value;
+			assert(number(top(h, NFTA_CHAIN_POLICY), &policy_value));
+			assert(policy_value == NF_ACCEPT && top(h, NFTA_CHAIN_HOOK));
+			chains++;
+		} else {
+			const char *name;
+
+			assert(h->nlmsg_type == LAN_NFT_TYPE(NFT_MSG_NEWRULE));
+			assert((h->nlmsg_flags & NLM_F_APPEND) && top(h, NFTA_RULE_EXPRESSIONS));
+			name = field(h, NFTA_RULE_CHAIN, sizeof("source"));
+			if (name && !strcmp(name, "source"))
+				translations++;
+			rules++;
+		}
+		offset += NLMSG_ALIGN(h->nlmsg_len);
+	}
+	assert(offset == b.length && rules == b.rules);
+	assert(chains == (internet ? 6U : 4U) && rules == (internet ? 22U : 13U));
+	assert(translations == (internet ? 1U : 0U));
+}
+
+int main(void)
+{
+	leases();
+	sharing_options();
+	policy(false);
+	policy(true);
+	puts("BL8000 AP/GO DHCP and netlink policy encoding checks passed");
+	return 0;
+}

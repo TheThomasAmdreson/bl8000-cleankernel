@@ -87,6 +87,11 @@ int bl_pdn_parse(enum bl_pdn_op op, const char *line, size_t len,
  * addresses and marks the context released. It returns 0.
  */
 int bl_pdn_merge(struct bl_pdn_context *ctx, const struct bl_pdn_reply *r);
+/* Two default contexts with distinct AIDs may describe the same
+ * interface. Join only complementary families with one full trans_id.
+ * The result identifies a link for netlink, never an AID for release. */
+int bl_pdn_shared_link(struct bl_pdn_context *out, const struct bl_pdn_context *first,
+		       const struct bl_pdn_context *second);
 int bl_pdn_ready(const struct bl_pdn_context *ctx, enum bl_pdn_family wanted);
 
 /* Shared netagent channels. Unlike c_id, these are fixed CMUX DLCIs. */

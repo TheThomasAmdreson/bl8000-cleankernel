@@ -662,6 +662,7 @@ static void cnmStaRoutinesForAbort(struct ADAPTER *prAdapter,
 void cnmStaFreeAllStaByNetwork(struct ADAPTER *prAdapter, uint8_t ucBssIndex,
 	uint8_t ucStaRecIndexExcluded)
 {
+	struct BSS_INFO *prBssInfo;
 	struct STA_RECORD *prStaRec;
 	uint16_t i;
 	enum ENUM_STA_REC_CMD_ACTION eAction;
@@ -677,6 +678,8 @@ void cnmStaFreeAllStaByNetwork(struct ADAPTER *prAdapter, uint8_t ucBssIndex,
 			cnmStaRoutinesForAbort(prAdapter, prStaRec);
 	}	/* end of for loop */
 
+	if (test_bit(GLUE_FLAG_HALT_BIT, &prAdapter->prGlueInfo->ulFlag))
+		return;
 	if (ucStaRecIndexExcluded < CFG_STA_REC_NUM)
 		eAction = STA_REC_CMD_ACTION_BSS_EXCLUDE_STA;
 	else
@@ -686,6 +689,15 @@ void cnmStaFreeAllStaByNetwork(struct ADAPTER *prAdapter, uint8_t ucBssIndex,
 		eAction,
 		ucStaRecIndexExcluded, ucBssIndex);
 
+	/* To do: Confirm if it is invoked here or other location, but it should
+	 *        be invoked after state sync of STA_REC
+	 * Update system operation parameters for AP mode
+	 */
+	prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter, ucBssIndex);
+	if (prAdapter->fgIsP2PRegistered
+		&& prBssInfo->eCurrentOPMode == OP_MODE_ACCESS_POINT) {
+		rlmUpdateParamsForAP(prAdapter, prBssInfo, FALSE);
+	}
 }
 
 struct STA_RECORD *cnmGetStaRecByIndexWithoutInUseCheck(
@@ -816,6 +828,19 @@ void cnmStaRecChangeState(struct ADAPTER *prAdapter, struct STA_RECORD *prStaRec
 
 	cnmStaSendUpdateCmd(prAdapter, prStaRec, NULL, fgNeedResp);
 
+	/* To do: Confirm if it is invoked here or other location, but it should
+	 *        be invoked after state sync of STA_REC
+	 * Update system operation parameters for AP mode
+	 */
+	if (prAdapter->fgIsP2PRegistered && (IS_STA_IN_P2P(prStaRec))) {
+		struct BSS_INFO *prBssInfo;
+
+		prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter,
+			prStaRec->ucBssIndex);
+
+		if (prBssInfo->eCurrentOPMode == OP_MODE_ACCESS_POINT)
+			rlmUpdateParamsForAP(prAdapter, prBssInfo, FALSE);
+	}
 }
 
 /*----------------------------------------------------------------------------*/

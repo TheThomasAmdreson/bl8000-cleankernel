@@ -2,17 +2,19 @@
 #ifndef BL8000_NV_DISK_H
 #define BL8000_NV_DISK_H
 
+#include <linux/soc/mediatek/bl8000-nvdata.h>
+
 struct block_device;
 struct bl_nv_disk_private;
 
 /*
  * Zero-initialised, stable object, one built-in kernel owner. No opener
  * except the task that invokes bl_nv_disk_open can acquire this disk.
- * error retains the first transport or policy failure after close.
+ * first retains the first transport or policy failure after close.
  */
 struct bl_nv_disk {
 	struct bl_nv_disk_private *private;
-	int error;
+	struct bl_nv_failure first;
 };
 
 /*
@@ -27,5 +29,6 @@ struct bl_nv_disk {
  */
 int bl_nv_disk_open(struct bl_nv_disk *d, void *holder, struct block_device **out);
 void bl_nv_disk_close(struct bl_nv_disk *d);
+int bl_nv_disk_status(struct bl_nv_disk *d, struct bl_nv_failure *first);
 
 #endif

@@ -151,6 +151,13 @@ struct CNM_INFO {
 	uint8_t ucTokenID;
 };
 
+/* Moved from p2p_fsm.h */
+struct DEVICE_TYPE {
+	uint16_t u2CategoryId;		/* Category ID */
+	uint8_t aucOui[4];		/* OUI */
+	uint16_t u2SubCategoryId;	/* Sub Category ID */
+} __KAL_ATTRIB_PACKED__;
+
 enum ENUM_CNM_DBDC_MODE {
 	/* A/G traffic separate by WMM, but both
 	 * TRX on band 0, CANNOT enable DBDC

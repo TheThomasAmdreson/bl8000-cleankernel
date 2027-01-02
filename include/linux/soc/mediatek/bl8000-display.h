@@ -23,13 +23,14 @@ void bl8000_touch_screen(bool lit);
 #endif
 int bl8000_display_clocked(void);
 int bl8000_dsi_screen(bool on);
+bool bl8000_dsi_screen_off_safe(void);
 int bl8000_display_mode(struct drm_display_mode *mode);
 int bl8000_display_present(const void *src, size_t size, u32 pitch);
 void bl8000_display_restore(void);
 int bl8000_kms_register(struct device *parent);
 #ifdef CONFIG_DRM_BL8000_LK
 int bl8000_kms_rate_begin(void);
-void bl8000_kms_rate_end(bool changed, bool blocked);
+int bl8000_kms_rate_end(bool changed, bool blocked);
 #endif
 
 #ifdef CONFIG_BL8000_SYSTEM_SLEEP

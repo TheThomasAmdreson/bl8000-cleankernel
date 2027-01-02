@@ -73,4 +73,9 @@ int bl_sms_decode(const char *hex, size_t hex_len, size_t expected_tpdu_len,
 int bl_sms_join(const struct bl_sms_message *parts, size_t count,
 		char *dst, size_t cap, size_t *len);
 
+/* The MediaTek +CUSD field contains hex octets, unlike a packed
+ * SMS TP-UD. The output is single-line, free of terminal controls. */
+#define BL_USSD_TEXT 768U
+int bl_ussd_decode(const char *hex, size_t n, int dcs, char text[BL_USSD_TEXT]);
+
 #endif /* BL8000_NATIVE_SMS_H */

@@ -314,6 +314,7 @@ void scnFsmSteps(IN struct ADAPTER *prAdapter,
 					eNextState = SCAN_STATE_SCANNING;
 					fgIsTransition = TRUE;
 				} else if (__MSG_ID__ == MID_AIS_SCN_SCAN_REQ_V2
+					|| __MSG_ID__ == MID_P2P_SCN_SCAN_REQ_V2
 					|| __MSG_ID__ == MID_RLM_SCN_SCAN_REQ_V2
 					) {
 					scnFsmHandleScanMsgV2(prAdapter,
@@ -379,6 +380,7 @@ void scnFsmMsgStart(IN struct ADAPTER *prAdapter, IN struct MSG_HDR *prMsgHdr)
 			scnFsmHandleScanMsg(prAdapter,
 				(struct MSG_SCN_SCAN_REQ *) prMsgHdr);
 		} else if (prMsgHdr->eMsgId == MID_AIS_SCN_SCAN_REQ_V2
+			|| prMsgHdr->eMsgId == MID_P2P_SCN_SCAN_REQ_V2
 			|| prMsgHdr->eMsgId == MID_RLM_SCN_SCAN_REQ_V2) {
 			scnFsmHandleScanMsgV2(prAdapter,
 				(struct MSG_SCN_SCAN_REQ_V2 *) prMsgHdr);
@@ -409,6 +411,8 @@ static bool bl_scan_origin(enum ENUM_MSG_ID cancel, enum ENUM_MSG_ID request)
 	if (cancel == MID_AIS_SCN_SCAN_CANCEL)
 		return request == MID_AIS_SCN_SCAN_REQ ||
 		       request == MID_AIS_SCN_SCAN_REQ_V2;
+	if (cancel == MID_P2P_SCN_SCAN_CANCEL)
+		return request == MID_P2P_SCN_SCAN_REQ_V2;
 	if (cancel == MID_RLM_SCN_SCAN_CANCEL)
 		return request == MID_RLM_SCN_SCAN_REQ ||
 		       request == MID_RLM_SCN_SCAN_REQ_V2;
@@ -711,6 +715,7 @@ void scnFsmRemovePendingMsg(IN struct ADAPTER *prAdapter, IN uint8_t ucSeqNum,
 				fgIsRemovingScan = TRUE;
 			}
 		} else if (__MSG_ID__ == MID_AIS_SCN_SCAN_REQ_V2
+			   || __MSG_ID__ == MID_P2P_SCN_SCAN_REQ_V2
 			   || __MSG_ID__ == MID_RLM_SCN_SCAN_REQ_V2) {
 			struct MSG_SCN_SCAN_REQ_V2 *prScanReqMsgV2
 				= (struct MSG_SCN_SCAN_REQ_V2 *)
@@ -871,13 +876,23 @@ scnFsmGenerateScanDoneMsg(IN struct ADAPTER *prAdapter,
 	/* An unrelated internal notification never consumes the STA
 	 * request, even if its own allocation failed.
 	 */
-	if (!prScanDoneMsg)
+	if (!prScanDoneMsg) {
+		if (eMsgId == MID_P2P_SCN_SCAN_REQ_V2 &&
+		    ucBssIndex == prAdapter->ucP2PDevBssIdx &&
+		    prAdapter->rWifiVar.prP2pDevFsmInfo &&
+		    prAdapter->rWifiVar.prP2pDevFsmInfo->rScanReqInfo.ucSeqNumOfScnMsg ==
+		    ucSeqNum)
+			kalP2PIndicateScanDone(glue, 0xff, true);
 		return;
+	}
 
 	switch (eMsgId) {
 	case MID_AIS_SCN_SCAN_REQ:
 	case MID_AIS_SCN_SCAN_REQ_V2:
 		prScanDoneMsg->rMsgHdr.eMsgId = MID_SCN_AIS_SCAN_DONE;
+		break;
+	case MID_P2P_SCN_SCAN_REQ_V2:
+		prScanDoneMsg->rMsgHdr.eMsgId = MID_SCN_P2P_SCAN_DONE;
 		break;
 	case MID_RLM_SCN_SCAN_REQ:
 	case MID_RLM_SCN_SCAN_REQ_V2:

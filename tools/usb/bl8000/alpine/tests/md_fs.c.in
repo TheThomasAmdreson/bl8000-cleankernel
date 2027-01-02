@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Linux HOSTCC. Synthetic CCCI messages, anonymous memory and a pipe only.
+ * Do not open a phone, block device, /run source directory or calibration FD.
+ */
+#include "../mobile/bl_fs.c"
+#include <assert.h>
+#include <sys/mman.h>
+
+static struct bl_fs service = BL_FS_INIT;
+static struct bl_fs_private store;
+static struct reply args;
+static int response;
+
+static void path_arg(const char *name)
+{
+	unsigned char b[512] = { 0 };
+	size_t i, n = strlen(name);
+
+	assert(n < sizeof(b) / 2);
+	for (i = 0; i < n; ++i)
+		b[i * 2] = (unsigned char)name[i];
+	assert(!append(&args, b, (uint32_t)(2 * (n + 1))));
+}
+
+/* Reassemble real input fragments and inspect the actual reply on a pipe.
+ * All responses here are shorter than 512 bytes.
+ */
+static int run(uint32_t op)
+{
+	unsigned char frame[FS_HEADER + FS_FRAGMENT], result[512];
+	uint32_t pos = 0;
+	ssize_t n;
+
+	while (pos < args.used) {
+		uint32_t part = args.used - pos;
+		bool more = part > FS_FRAGMENT;
+
+		if (more)
+			part = FS_FRAGMENT;
+		store32(frame, (more ? FS_MORE : 0) | (!pos ? FS_FIRST : 0) | 7U);
+		store32(frame + 4, FS_HEADER + part);
+		store32(frame + 8, FS_RX);
+		store32(frame + 12, 2);
+		store32(frame + 16, op);
+		memcpy(frame + FS_HEADER, args.data + pos, part);
+		assert(consume(&service, frame, FS_HEADER + part, milliseconds()) == !more);
+		pos += part;
+	}
+	n = read(response, result, sizeof(result));
+	assert(n >= (ssize_t)(FS_HEADER + 12) && n == le32(result + 4));
+	assert(le32(result) == 7 && le32(result + 8) == FS_TX);
+	assert(le32(result + 12) == 2 && le32(result + 16) == (op | 0xffff0000U));
+	assert(le32(result + FS_HEADER) > 0);
+	assert(le32(result + FS_HEADER + 4) == (op == 0x1024 ? 8U : 4U));
+	assert(le32(result + FS_HEADER + (op == 0x1024 ? 12 : 8)) ==
+	       (uint32_t)service.last_result);
+	init_reply(&args);
+	return service.last_result;
+}
+
+static int entry(uint32_t op, const char *name, const char *other, uint32_t flags)
+{
+	path_arg(name);
+	if (other)
+		path_arg(other);
+	if (op == 0x1001 || op == 0x100c || op == 0x1018)
+		assert(!value(&args, flags));
+	return run(op);
+}
+
+static int close_ref(int ref)
+{
+	assert(!value(&args, (uint32_t)ref));
+	return run(0x1005);
+}
+
+static int put(const char *name, const void *data, uint32_t length)
+{
+	int ref = entry(0x1001, name, NULL, FS_TRUNCATE);
+
+	assert(ref > 0);
+	assert(!value(&args, (uint32_t)ref));
+	assert(!append(&args, data, length));
+	assert(!value(&args, length));
+	assert(!run(0x1004));
+	return ref;
+}
+
+static void verify(int id, const unsigned char *data, size_t n)
+{
+	unsigned char copy[24576];
+
+	assert(id >= 0 && n <= sizeof(copy) && store.files[id].size == n);
+	assert(pread(store.store, copy, n, where(id, 0)) == (ssize_t)n);
+	assert(!memcmp(copy, data, n));
+}
+
+int main(void)
+{
+	static unsigned char data[12000], both[2 * sizeof(data)];
+	static const unsigned char tiny[] = { 0x12, 0x34 };
+	unsigned char record[36] = { 0 };
+	int pair[2], z, v, d, nested, ref, lazy;
+	uint64_t before;
+	size_t i;
+
+	store.store = memfd_create("ccci-test", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	store.calibration_fd = -1;
+	assert(store.store >= 0 && !pipe2(pair, O_NONBLOCK | O_CLOEXEC));
+	service.private_data = &store;
+	service.fd = pair[1];
+	response = pair[0];
+	init_reply(&args);
+	z = add_object(&store, -1, "Z", true);
+	v = add_object(&store, -1, "V", true);
+	assert(z >= 0 && v >= 0);
+
+	assert(entry(0x1001, "X:\\missing", NULL, FS_READ_ONLY) == FS_DENIED);
+	assert(service.first_failed_op == 0x1001 && service.first_failed_result == FS_DENIED);
+	assert(service.protect_ops == 1 && !service.protect_write_ops);
+	assert(entry(0x1001, "Y:\\new", NULL, FS_CREATE) == FS_DENIED);
+	assert(service.protect_ops == 2 && service.protect_write_ops == 1);
+	assert(entry(0x1007, "Z:\\..\\new", NULL, 0) == FS_DENIED);
+	assert(entry(0x1001, "V:\\missing", NULL, FS_READ_ONLY) == FS_NO_FILE);
+	assert(!entry(0x1007, "Z:\\tmp", NULL, 0));
+	assert(entry(0x1007, "Z:\\tmp", NULL, 0) == FS_IO);
+	d = child(&store, z, "tmp");
+	assert(d >= 0 && !entry(0x1007, "Z:\\tmp\\nested", NULL, 0));
+	nested = child(&store, d, "nested");
+	assert(nested >= 0);
+	for (i = 0; i < sizeof(data); ++i)
+		data[i] = (unsigned char)i;
+	memcpy(both, data, sizeof(data));
+	memcpy(both + sizeof(data), data, sizeof(data));
+	before = service.nv_write_ops;
+	ref = put("Z:\\tmp\\new", data, sizeof(data));
+	assert(service.nv_write_ops == before + 2);
+	/* Existing handle wins over the irrelevant X: path in a compact write. */
+	path_arg("X:\\ignored");
+	store32(record, 32);
+	store32(record + 28, sizeof(data));
+	store32(record + 32, (uint32_t)ref);
+	assert(!append(&args, record, sizeof(record)));
+	assert(!append(&args, data, sizeof(data)));
+	assert(!run(0x1024));
+	assert(service.nv_write_ops == before + 3 && service.protect_ops == 2);
+	assert(!close_ref(ref));
+	assert(store.bytes == sizeof(both));
+	ref = put("Z:\\tmp\\old", tiny, sizeof(tiny));
+	assert(entry(0x100b, "Z:\\tmp\\new", "Z:\\tmp\\old", 0) == FS_DENIED);
+	verify(child(&store, d, "old"), tiny, sizeof(tiny));
+	assert(!close_ref(ref));
+	assert(!entry(0x100b, "Z:\\tmp\\new", "Z:\\tmp\\old", 0));
+	assert(child(&store, d, "new") < 0 && store.bytes == sizeof(both));
+	assert(entry(0x100c, "Z:\\tmp\\old", "V:\\copy", FS_COPY) == FS_DENIED);
+	assert(entry(0x100c, "Z:\\tmp\\old", "Z:\\tmp\\old", FS_COPY) == FS_BAD_OP);
+	assert(entry(0x100c, "Z:\\tmp\\old", "Z:\\tmp\\copy", 4) == FS_BAD_OP);
+	assert(entry(0x100c, "Z:\\tmp\\old", "Z:\\tmp\\copy", FS_KILL) == FS_IO);
+	assert(!close_ref(put("Z:\\tmp\\nested\\copy", tiny, sizeof(tiny))));
+	assert(!entry(0x100c, "Z:\\tmp\\old", "Z:\\tmp\\nested\\copy",
+		      FS_COPY | FS_KILL | FS_OVERWRITE));
+	assert(store.bytes == 2 * sizeof(both));
+	/* The copied file extends beyond a single transfer buffer. */
+	verify(child(&store, d, "old"), both, sizeof(both));
+	verify(child(&store, nested, "copy"), both, sizeof(both));
+	assert(entry(0x1018, "Z:\\", NULL, 28) == FS_DENIED);
+	assert(entry(0x1018, "Z:\\tmp", NULL, 1) == FS_BAD_OP);
+	assert(entry(0x1018, "Z:\\tmp\\old", NULL, 28) == FS_BAD_OP);
+	assert(entry(0x1018, "Z:\\tmp", NULL, FS_DIRS) == FS_IO);
+	ref = entry(0x1001, "Z:\\tmp\\nested\\copy", NULL, FS_READ_ONLY);
+	assert(ref > 0 && entry(0x1018, "Z:\\tmp", NULL, 28) == FS_DENIED);
+	assert(store.bytes == 2 * sizeof(both) && !close_ref(ref));
+	assert(entry(0x1018, "Z:\\tmp", NULL, FS_FILES) == 1);
+	assert(store.bytes == sizeof(both) && child(&store, d, "old") < 0);
+	assert(entry(0x1018, "Z:\\tmp", NULL, 28) == 3);
+	assert(!store.bytes && child(&store, z, "tmp") < 0);
+
+	/* A non-open operation must not fetch, relocate or erase a lazy record. */
+	assert(!entry(0x1007, "Z:\\a", NULL, 0));
+	d = child(&store, z, "a");
+	lazy = add_object(&store, d, "test", false);
+	assert(lazy >= 0);
+	store.files[lazy].source = 1;
+	assert(entry(0x100c, "Z:\\a\\test", "Z:\\a\\copy", FS_COPY) == FS_DENIED);
+	assert(entry(0x1018, "Z:\\a", NULL, 28) == FS_DENIED);
+	assert(!store.fetched && !store.calibration_error && store.files[lazy].source);
+	assert(entry(0x1021, "Y:\\test", NULL, 0) == FS_BAD_OP);
+	assert(!value(&args, 1) && run(0x1023) == FS_BAD_OP);
+	assert(service.protect_ops == 3 && service.protect_write_ops == 2);
+	assert(service.unsupported == 2);
+	assert(service.first_failed_op == 0x1001 && service.first_failed_result == FS_DENIED);
+
+	/* A failed staging write leaves the original name, size and bytes intact. */
+	assert(!close_ref(put("V:\\source", data, sizeof(data))));
+	assert(!close_ref(put("V:\\target", tiny, sizeof(tiny))));
+	assert(!fcntl(store.store, F_ADD_SEALS, F_SEAL_WRITE));
+	assert(entry(0x100c, "V:\\source", "V:\\target", FS_COPY) < 0);
+	verify(child(&store, v, "target"), tiny, sizeof(tiny));
+	assert(store.bytes == sizeof(data) + sizeof(tiny));
+	assert(service.requests == service.responses && service.packets > service.requests);
+	assert(!close(response) && !close(service.fd) && !close(store.store));
+	puts("CCCI FS framing, RAM mutations and redacted counters passed");
+	return 0;
+}

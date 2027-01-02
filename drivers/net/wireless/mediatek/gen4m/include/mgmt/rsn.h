@@ -249,6 +249,11 @@ rsnParseCheckForWFAInfoElem(IN struct ADAPTER *prAdapter,
 			    IN uint8_t *pucBuf, OUT uint8_t *pucOuiType,
 			    OUT uint16_t *pu2SubTypeVersion);
 
+void rsnParserCheckForRSNCCMPPSK(struct ADAPTER *prAdapter,
+				 struct RSN_INFO_ELEM *prIe,
+				 struct STA_RECORD *prStaRec,
+				 uint16_t *pu2StatusCode);
+
 void rsnTkipHandleMICFailure(IN struct ADAPTER *prAdapter,
 			     IN struct STA_RECORD *prSta,
 			     IN u_int8_t fgErrorKeyType);
@@ -307,6 +312,9 @@ void rsnApStartSaQuery(IN struct ADAPTER *prAdapter,
 
 void rsnApSaQueryAction(IN struct ADAPTER *prAdapter,
 			IN struct SW_RFB *prSwRfb);
+
+void rsnGenerateWSCIEForAssocRsp(struct ADAPTER *prAdapter,
+				 struct MSDU_INFO *prMsduInfo);
 
 u_int8_t rsnParseOsenIE(struct ADAPTER *prAdapter,
 			struct IE_WFA_OSEN *prInfoElem,

@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Host-only model. All RF inputs are artificial and all submissions stop in RAM. */
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint8_t u_int8_t;
+typedef uint16_t u16;
+typedef uint32_t u32;
+#define TRUE 1
+#define FALSE 0
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define BUILD_BUG_ON(x) _Static_assert(!(x), #x)
+#define min(a,b) ((a)<(b)?(a):(b))
+#define min_t(t,a,b) min((t)(a),(t)(b))
+#define U8_MAX UINT8_MAX
+#define MAX_SUBBAND_NUM 6
+#define MAX_CMD_SUPPORT_CHANNEL_NUM 61
+#define MAX_SUPPORTED_CH_COUNT 39
+#define MAX_BW_80MHZ 2
+#define CMD_ID_SET_DOMAIN_INFO 0x0f
+#define CMD_ID_SET_COUNTRY_POWER_LIMIT 0x49
+#define WLAN_STATUS_PENDING 0x103
+#define NVRAM_STATE_READY 1
+#define REG_CH_MAP_COUNTRY_CODE 0
+#define REGD_STATE_INIT 1
+#define READ_ONCE(v) (v)
+#define WRITE_ONCE(a,b) ((a)=(b))
+#define IEEE80211_CHAN_DISABLED 1
+#define IEEE80211_CHAN_NO_IR 2
+#define IEEE80211_CHAN_RADAR 8
+#define IEEE80211_CHAN_NO_20MHZ 0x80
+#define NL80211_DFS_UNAVAILABLE 1
+#define GFP_KERNEL 0
+#define kzalloc(n,mode) calloc(1,n)
+#define kfree free
+enum nl80211_band { KAL_BAND_2GHZ, KAL_BAND_5GHZ };
+enum ENUM_BAND { BAND_NULL, BAND_2G4, BAND_5G };
+struct wiphy { unsigned cookie; };
+struct ieee80211_channel {
+	enum nl80211_band band;
+	u16 hw_value;
+	u32 flags, orig_flags;
+	int dfs_state, max_power, orig_mpwr, max_reg_power;
+};
+struct WIFI_CFG_PARAM_STRUCT { u8 aucCountryCode[2]; };
+static struct WIFI_CFG_PARAM_STRUCT nv;
+#define g_aucNvram ((u8 *)&nv)
+struct REG_INFO {
+	struct WIFI_CFG_PARAM_STRUCT *prNvramSettings;
+	u16 au2CountryCode[4];
+	u8 eRegChannelListMap, ucRegChannelListIndex;
+};
+struct GLUE_INFO { bool fgNvramAvailable; struct REG_INFO rRegInfo; };
+struct ADAPTER {
+	struct GLUE_INFO *prGlueInfo;
+	struct { u16 u2CountryCode; u8 uc2G4BandwidthMode,uc5GBandwidthMode,ucSta5gBandwidth; } rWifiVar;
+};
+struct mock_control { struct GLUE_INFO *pGlueInfo; bool en; };
+static struct mock_control domain;
+static bool n9_domain;
+static u16 n9_country;
+static int wlanNvramGetState(void) { return NVRAM_STATE_READY; }
+static struct GLUE_INFO *rlmDomainGetGlueInfo(void) { return domain.pGlueInfo; }
+static bool regd_is_single_sku_en(void) { return domain.en; }
+static bool rlmDomainIsEfuseUsed(void) { return false; }
+static int rlmDomainGetCtrlState(void) { return REGD_STATE_INIT; }
+
+/* TYPES */
+/* SELECT */
+
+static struct wiphy phy;
+static struct ieee80211_channel channels[256];
+static unsigned int fail_at, sends, recorded;
+static enum bl8000_wlan_stage error_stage;
+static const char *outcome;
+static struct CMD_SET_DOMAIN_INFO domains[2];
+static struct CMD_SET_COUNTRY_CHANNEL_POWER_LIMIT limits[3];
+
+static int ieee80211_channel_to_frequency(u16 channel, enum nl80211_band band)
+{
+	assert(band == (channel <= 14 ? KAL_BAND_2GHZ : KAL_BAND_5GHZ));
+	return channel;
+}
+static struct ieee80211_channel *ieee80211_get_channel(struct wiphy *w, int i)
+{
+	assert(w == &phy && i > 0 && i <= 255);
+	return &channels[i];
+}
+static int bl8000_wlan_last_error(void) { return 0; }
+static int bl8000_wlan_cmd_error(void) { return 0; }
+static void bl8000_wlan_note_domain(const char *state, u8 n, u8 two, u8 five)
+{
+	assert(two + five <= MAX_SUPPORTED_CH_COUNT);
+	outcome = state;
+	recorded = n;
+}
+static int bl8000_wlan_fail(enum bl8000_wlan_stage stage, int error)
+{
+	assert(!error_stage && error < 0);
+	error_stage = stage;
+	return error;
+}
+static u32 wlanSendSetQueryCmd(struct ADAPTER *ad, u8 id, bool set, bool resp,
+		bool oid, void *done, void *timeout, u32 length,
+		u8 *data, void *out, u32 out_bytes)
+{
+	assert(ad && data && set && !resp && !oid && !done && !timeout && !out && !out_bytes);
+	assert(sends < 5);
+	if (sends < 2) {
+		assert(id == 0x0f && length == 56);
+		memcpy(&domains[sends], data, length);
+	} else {
+		assert(id == 0x49 && length == 1472);
+		memcpy(&limits[sends-2], data, length);
+	}
+	sends++;
+	return sends == fail_at ? 1U : WLAN_STATUS_PENDING;
+}
+
+/* NINE */
+
+static struct GLUE_INFO glue;
+static struct ADAPTER adapter;
+static struct CMD_DOMAIN_ACTIVE_CHANNEL_LIST *list;
+
+static void prepare(u16 code)
+{
+	struct REG_INFO *r = &glue.rRegInfo;
+
+	n9_domain = false;
+	n9_country = 0;
+	domain = (struct mock_control){0};
+	adapter.prGlueInfo = &glue;
+	adapter.rWifiVar.u2CountryCode = code;
+	adapter.rWifiVar.ucSta5gBandwidth = 2;
+	glue.fgNvramAvailable = true;
+	r->prNvramSettings = &nv;
+	r->au2CountryCode[0] = nv.aucCountryCode[0] = code >> 8;
+	r->au2CountryCode[1] = nv.aucCountryCode[1] = code & 255;
+	r->eRegChannelListMap = 0;
+	r->ucRegChannelListIndex = 0;
+	sends = recorded = fail_at = 0;
+	error_stage = BL_WLAN_IDLE;
+	outcome = NULL;
+	memset(channels, 0, sizeof(channels));
+	memset(domains, 0, sizeof(domains));
+	memset(limits, 0, sizeof(limits));
+	list->u1ActiveChNum2g = list->u1ActiveChNum5g = 0;
+}
+
+static void channel(u8 number, u32 flags)
+{
+	unsigned int i = list->u1ActiveChNum2g + list->u1ActiveChNum5g;
+	bool two = number <= 14;
+
+	assert(i < MAX_SUPPORTED_CH_COUNT);
+	list->arChannels[i].u2ChNum = number;
+	list->arChannels[i].eFlags = flags;
+	if (two)
+		list->u1ActiveChNum2g++;
+	else
+		list->u1ActiveChNum5g++;
+	channels[number] = (struct ieee80211_channel) {
+		.band = two ? KAL_BAND_2GHZ : KAL_BAND_5GHZ,
+		.hw_value = number, .flags = flags, .max_power = 20,
+		.max_reg_power = 20, .orig_mpwr = 30,
+	};
+}
+
+static int submit(void)
+{
+	assert(bl8000_wlan_domain_bound(&adapter) && !regd_is_single_sku_en());
+	return bl_n9_submit(&adapter, &phy, n9_country, list);
+}
+
+static void bind_world(void)
+{
+	prepare(0x3030);
+	assert(!bl8000_wlan_select_n9(&adapter));
+}
+
+int main(void)
+{
+	static const enum bl8000_wlan_stage steps[] = { BL_WLAN_N9_PASSIVE,
+		BL_WLAN_N9_DOMAIN, BL_WLAN_N9_AC, BL_WLAN_N9_HE, BL_WLAN_N9_ANT };
+	size_t countries = 0;
+
+	list = calloc(1, sizeof(*list) + MAX_SUPPORTED_CH_COUNT * sizeof(struct CMD_DOMAIN_CHANNEL));
+	assert(list);
+	prepare(0x3030);
+	glue.fgNvramAvailable = false;
+	assert(bl8000_wlan_select_n9(&adapter) == -ENODATA);
+	prepare(0x3030);
+	glue.rRegInfo.ucRegChannelListIndex = 1;
+	assert(bl8000_wlan_select_n9(&adapter) == -EINVAL);
+	prepare(0x3030);
+	nv.aucCountryCode[0] = 'A';
+	assert(bl8000_wlan_select_n9(&adapter) == -EINVAL);
+	prepare(0xffff);
+	assert(bl8000_wlan_select_n9(&adapter) == -EINVAL);
+	prepare(0);
+	assert(!bl8000_wlan_select_n9(&adapter));
+	assert(bl8000_wlan_select_n9(&adapter) == -ENODATA);
+	domain.en = true;
+	assert(!bl8000_wlan_domain_bound(&adapter));
+	for (size_t j = 0; j < ARRAY_SIZE(bl_n9_domains); j++) {
+		const char *p = bl_n9_domains[j].countries;
+		for (; p[0] && p[1]; p += 2) {
+			u16 id = bl_n9_code((const u8 *)p);
+			prepare(id);
+			assert(!bl8000_wlan_select_n9(&adapter) && n9_country == id);
+			assert(bl_n9_lookup(bl_n9_domains, ARRAY_SIZE(bl_n9_domains), id)
+			       == &bl_n9_domains[j]);
+			channel(1, 0);
+			assert(!submit() && recorded == 5 && sends == 5);
+			assert(domains[0].u2CountryCode == id && domains[1].u2CountryCode == id);
+			assert(domains[0].u2IsSetPassiveScan == 1 && !domains[1].u2IsSetPassiveScan);
+			assert(limits[0].ucNum == 61 && limits[1].ucNum == 61 && !limits[2].ucNum);
+			assert(!limits[0].ucLimitType && limits[1].ucLimitType == 2 &&
+			       limits[2].ucLimitType == 7 && limits[1].fgPwrTblKeep &&
+			       limits[2].fgPwrTblKeep && !limits[0].fgPwrTblKeep);
+			for (unsigned int k = 0; k < 61; ++k) {
+				const u8 *a = (void *)&limits[0].u.rChannelPowerLimit[k];
+				const u8 *h = (void *)&limits[1].u.rChPwrLimtHE[k];
+				assert(a[0] && a[0] == h[0]);
+				for (unsigned int n = 1; n <= 9; ++n)
+					assert(a[n] && a[n] <= 40);
+				for (unsigned int n = 1; n <= 18; ++n)
+					assert(h[n] && h[n] <= 40);
+			}
+			countries++;
+		}
+	}
+	assert(countries == 250);
+	bind_world();
+	channel(1, 0); channel(2, 0); channel(4, IEEE80211_CHAN_NO_IR);
+	channel(52, 0);
+	channels[2].max_reg_power = 8;
+	assert(!submit() && !strcmp(outcome, "queued") && recorded == 5);
+	assert(domains[1].rSubBand[0].ucFirstChannelNum == 1 &&
+	       domains[1].rSubBand[0].ucNumChannels == 2);
+	assert(domains[1].rSubBand[1].ucFirstChannelNum == 4);
+	assert(domains[0].rSubBand[0].ucFirstChannelNum == 4);
+	assert(domains[0].rSubBand[1].ucFirstChannelNum == 52);
+	assert(limits[0].u.rChannelPowerLimit[0].cPwrLimitCCK == 16);
+	assert(limits[1].u.rChPwrLimtHE[60].cPwrLimitRU996U == 16);
+	for (size_t i = 0; i < ARRAY_SIZE(steps); i++) {
+		bind_world();
+		channel(1, 0);
+		fail_at = i + 1;
+		assert(submit() == -EIO && error_stage == steps[i]);
+		assert(sends == fail_at && recorded == i && !strcmp(outcome, "error"));
+	}
+	bind_world(); channel(1, 0); channels[1].orig_flags = IEEE80211_CHAN_DISABLED;
+	assert(submit() == -EACCES && !sends);
+	bind_world(); channel(52, 0); channels[52].dfs_state = NL80211_DFS_UNAVAILABLE;
+	assert(submit() == -EACCES && !sends);
+	bind_world(); channel(1, 0); channels[1].max_reg_power = 0;
+	assert(submit() == -ERANGE && !sends);
+	bind_world(); channel(1, 0); channel(1, 0);
+	assert(submit() == -EINVAL && !sends);
+	bind_world();
+	for (u8 n = 1; n <= 13; n += 2) channel(n, 0);
+	assert(submit() == -E2BIG && !sends && error_stage == BL_WLAN_N9_PLAN);
+	prepare(0x5553);
+	assert(!bl8000_wlan_select_n9(&adapter));
+	channel(13, 0);
+	assert(submit() == -EACCES && !sends);
+	free(list);
+	puts("N9 table lookup, passive/allowed ranges, power ceilings and queue failures OK");
+	return 0;
+}

@@ -5,6 +5,12 @@ set -eu
 umask 077
 mode=${1:-display}
 case "$mode" in display|touch) ;; *) exit 2 ;; esac
+[ "$#" -le 2 ] || exit 2
+case "${2:-lk}" in
+    native) config=native.ini ;;
+    lk) config=weston.ini ;;
+    *) exit 2 ;;
+esac
 root=/run/bl8000-west
 cd "$root"
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
@@ -18,7 +24,7 @@ export XCURSOR_PATH="$root/icons" XCURSOR_THEME=default XCURSOR_SIZE=24
 export WESTON_DATA_DIR="$root/share/weston"
 export LIBSEAT_BACKEND=seatd SEATD_VTBOUND=0
 export WESTON_DISABLE_ATOMIC=1 WESTON_DISABLE_GBM_MODIFIERS=1
-unset DISPLAY WAYLAND_SOCKET WAYLAND_DISPLAY SEATD_SOCK LD_PRELOAD
+unset DISPLAY WAYLAND_SOCKET WAYLAND_DISPLAY WAYLAND_DEBUG SEATD_SOCK LD_PRELOAD
 mods=
 for f in "$root"/modules/* "$root"/bin/weston-desktop-shell "$root"/bin/weston-keyboard; do
     mods="$mods${f##*/}=$f;"
@@ -80,7 +86,7 @@ if [ "$mode" = touch ]; then
     echo "Touch session log $log"
 fi
 "$root/bin/weston" --backend=drm --renderer=pixman --drm-device=card0 \
-    --continue-without-input --socket="$WAYLAND_DISPLAY" --config="$root/weston.ini" \
+    --continue-without-input --socket="$WAYLAND_DISPLAY" --config="$root/$config" \
     --idle-time=0 --log="$log" >"$root/stdio.log" 2>&1 &
 west=$!
 i=0
@@ -94,9 +100,11 @@ kill -0 "$west"
 echo 'DESKTOP-START'
 pause_for 3
 if [ "$mode" = touch ]; then
-    grep -F 'BL8000 Ilitek main: device is a touch device' "$log" ||
+    grep -Fq 'BL8000 Ilitek main: device is a touch device' "$log" ||
         { echo 'No libinput main touch device.'; exit 1; }
-    "$root/bin/weston-simple-touch" >"$root/client.log" 2>&1 &
+    echo 'TOUCH-SEAT-READY'
+    . ./touch-proof.sh
+    "$root/bin/bl8000-touch" >"$root/client.log" 2>/dev/null &
     client=$!
 else
     "$root/bin/weston-image" "$root/art/BL8000.png" >"$root/client.log" 2>&1 &
@@ -105,11 +113,25 @@ fi
 sleep 1
 kill -0 "$client" || { cat client.log;exit 1; }
 echo 'CLIENT-START'
-if [ "$mode" = touch ]; then pause_for 10; else pause_for 6; fi
-kill -0 "$client"
+if [ "$mode" = touch ]; then
+    # The touch program owns a bounded window and reports only aggregate
+    # Wayland counters. SIGTERM is a failed trial, never a synthetic lift.
+    result=0
+    wait "$client" || result=$?
+    client=
+    aggregate=$(touch_client_record) || { echo 'No complete touch receipt.'; exit 1; }
+    echo "$aggregate"
+    if [ "$result" != 0 ]; then
+        echo 'CLIENT-INCOMPLETE'
+        exit 1
+    fi
+else
+    pause_for 6
+    kill -0 "$client"
+    stop_process "$client"
+    client=
+fi
 kill -0 "$west"
 echo 'CLIENT-END'
-stop_process "$client"
-client=
 pause_for 2
 echo 'DESKTOP-END'

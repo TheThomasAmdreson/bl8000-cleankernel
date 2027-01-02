@@ -75,6 +75,7 @@
  * Adapted under GPLv2. Factory symbol matches are in the NIC review table.
  */
 #include "precomp.h"
+#include "bl8000_wlan.h"
 #include <asm/unaligned.h>
 
 /*******************************************************************************
@@ -642,6 +643,9 @@ uint32_t nicCfgChipCapPhyCap(IN struct ADAPTER *prAdapter,
 	if (!prPhyCap->ucNss || !prAdapter->rWifiVar.ucNSS)
 		return WLAN_STATUS_FAILURE;
 	prAdapter->rWifiVar.ucStaVht &= prPhyCap->ucVht;
+	prAdapter->rWifiVar.ucApVht &= prPhyCap->ucVht;
+	prAdapter->rWifiVar.ucP2pGoVht &= prPhyCap->ucVht;
+	prAdapter->rWifiVar.ucP2pGcVht &= prPhyCap->ucVht;
 
 	prAdapter->fgIsHw5GBandDisabled = !prPhyCap->uc5gBand;
 	prAdapter->rWifiVar.ucNSS = (prPhyCap->ucNss >
@@ -676,6 +680,15 @@ uint32_t nicCfgChipCapPhyCap(IN struct ADAPTER *prAdapter,
 	prAdapter->rWifiFemCfg.u2WifiPath = prPhyCap->ucWifiPath;
 
 	prAdapter->rWifiVar.ucStaHe &= prPhyCap->ucHe;
+	prAdapter->rWifiVar.ucApHe &= prPhyCap->ucHe;
+	prAdapter->rWifiVar.ucP2pGoHe &= prPhyCap->ucHe;
+	prAdapter->rWifiVar.ucP2pGcHe &= prPhyCap->ucHe;
+	prAdapter->rWifiVar.ucApBandwidth = min_t(u8,
+		prAdapter->rWifiVar.ucApBandwidth, prPhyCap->ucMaxBandwidth);
+	prAdapter->rWifiVar.ucAp5gBandwidth = min_t(u8,
+		prAdapter->rWifiVar.ucAp5gBandwidth, prPhyCap->ucMaxBandwidth);
+	prAdapter->rWifiVar.ucP2p5gBandwidth = min_t(u8,
+		prAdapter->rWifiVar.ucP2p5gBandwidth, prPhyCap->ucMaxBandwidth);
 
 	fgEfuseCtrlAxOn = !!(prAdapter->rWifiVar.ucStaHe & BIT(0));
 	/* Overwrite bandwidth settings by phy capability */
@@ -781,7 +794,7 @@ uint32_t nicCfgChipCapMacCap(IN struct ADAPTER *prAdapter,
 		return WLAN_STATUS_FAILURE;
 
 	/* Preserve the reserved last BSS slot in the Gen4m command ABI.
-	 * No P2P device, callbacks or radio interface are created.
+	 * Allocate the device context only on explicit AP or Direct use.
 	 */
 	if (prMacCap->ucHwBssIdNum > 0
 	    && prMacCap->ucHwBssIdNum <= MAX_BSSID_NUM) {
@@ -914,62 +927,152 @@ static unsigned int bl_cap_size(uint32_t tag)
 	}
 }
 
+/* Both pinned N9 variants answer 0x8a with a fixed 20-element layout.
+ * V10 file +0x1b70c -> +0xa2378, EEA +0x1b84c -> +0xa4e0c.
+ * The 12-byte firmware records hold tag, body size and writer address.
+ * Only the first two fields are part of the event header. */
+static const struct {
+	uint8_t tag;
+	uint8_t bytes;
+} bl_n9_v2[] = {
+	{ 0, 28 }, { 4, 4 }, { 5, 20 }, { 6, 24 }, { 7, 8 },
+	{ 8, 12 }, { 9, 4 }, { 10, 12 }, { 11, 12 }, { 12, 4 },
+	{ 13, 4 }, { 14, 44 }, { 16, 36 }, { 17, 36 }, { 18, 8 },
+	{ 20, 20 }, { 21, 12 }, { 25, 4 }, { 29, 4 }, { 30, 4 },
+};
+
 uint32_t nicCmdEventQueryNicCapabilityV2(struct ADAPTER *ad,
 					struct WIFI_EVENT *event, uint32_t bytes)
 {
 	struct EVENT_NIC_CAPABILITY_V2 *caps;
+	struct bl8000_wlan_caps report = {
+		.firmware = bl8000_wlan_n9_profile(),
+	};
+	int board;
 	uint8_t *payload[TAG_CAP_TOTAL] = {};
+	uint8_t order[ARRAY_SIZE(gNicCapabilityV2InfoTable)] = {};
+	struct mt66xx_chip_info *chip;
+	uint32_t config, version;
+	uint16_t adie;
+	uint8_t ax;
 	uint8_t *p;
-	uint32_t i, left, size, tag, len, ret;
+	uint32_t i, j, left, size, tag, len, ret, count = 0;
 
 	BUILD_BUG_ON(sizeof(struct WIFI_EVENT) != 12);
 	BUILD_BUG_ON(sizeof(struct EVENT_NIC_CAPABILITY_V2) != 4);
 	BUILD_BUG_ON(sizeof(struct NIC_CAPABILITY_V2_ELEMENT) != 8);
 	BUILD_BUG_ON(EVENT_ID_NIC_CAPABILITY_V2 != 0xec);
 	BUILD_BUG_ON(TAG_CAP_SINGLE_SKU != 3 || TAG_CAP_PHY_CAP != 8);
-	if (!ad || !event || bytes < sizeof(*event) ||
+	BUILD_BUG_ON(TAG_CAP_MAC_CAP != 9 || ARRAY_SIZE(bl_n9_v2) != 20);
+	BUILD_BUG_ON(ARRAY_SIZE(gNicCapabilityV2InfoTable) > 255);
+	if (!ad || !ad->chip_info || !ad->prGlueInfo || !event || bytes < sizeof(*event) ||
 	    event->ucEID != EVENT_ID_NIC_CAPABILITY_V2 ||
 	    event->u2PacketLength > bytes ||
 	    event->u2PacketLength < sizeof(*event) + sizeof(*caps))
-		return WLAN_STATUS_FAILURE;
+		goto malformed;
 	caps = (void *)event->aucBuffer;
+	report.count = caps->u2TotalElementNum;
+	report.bytes = event->u2PacketLength;
 	p = caps->aucBuffer;
 	left = event->u2PacketLength - sizeof(*event) - sizeof(*caps);
 	for (i = 0; i < caps->u2TotalElementNum; ++i) {
 		if (left < 8)
-			return WLAN_STATUS_FAILURE;
+			goto malformed;
 		tag = get_unaligned_le32(p);
 		len = get_unaligned_le32(p + 4);
 		left -= 8;
 		p += 8;
+		if (!report.mismatch && (i >= ARRAY_SIZE(bl_n9_v2) ||
+		    tag != bl_n9_v2[i].tag || len != bl_n9_v2[i].bytes))
+			report.mismatch = i + 1;
+		report.sku |= tag == TAG_CAP_SINGLE_SKU;
+		report.phy |= tag == TAG_CAP_PHY_CAP;
+		report.mac |= tag == TAG_CAP_MAC_CAP;
 		if (len > left)
-			return WLAN_STATUS_FAILURE;
+			goto malformed;
 		size = bl_cap_size(tag);
 		if (size) {
 			if (tag >= ARRAY_SIZE(payload) || len < size || payload[tag] ||
-			    !IS_ALIGNED((unsigned long)p, sizeof(uint32_t)))
-				return WLAN_STATUS_FAILURE;
+			    !IS_ALIGNED((unsigned long)p, sizeof(uint32_t)) ||
+			    count >= ARRAY_SIZE(order))
+				goto malformed;
+			for (j = 0; j < ARRAY_SIZE(gNicCapabilityV2InfoTable); j++)
+				if (gNicCapabilityV2InfoTable[j].tag_type == tag)
+					break;
+			if (j == ARRAY_SIZE(gNicCapabilityV2InfoTable) ||
+			    !gNicCapabilityV2InfoTable[j].hdlr)
+				goto malformed;
+			order[count++] = j;
 			payload[tag] = p;
 		}
 		left -= len;
 		p += len;
 	}
-	/* The enabled band mask and the factory regulatory result must
-	 * both be available. The common code checks this return before
-	 * registering the netdev.
-	 */
-	if (!payload[TAG_CAP_SINGLE_SKU] || !payload[TAG_CAP_PHY_CAP] ||
-	    !payload[TAG_CAP_MAC_CAP])
+	if (!report.mismatch && (report.count != ARRAY_SIZE(bl_n9_v2) || left))
+		report.mismatch = i + 1;
+	if (!payload[TAG_CAP_PHY_CAP] || !payload[TAG_CAP_MAC_CAP]) {
+		report.result = "required";
+		bl8000_wlan_note_caps(&report);
+		bl8000_wlan_fail(BL_WLAN_CAP_REQUIRED, -ENODATA);
 		return WLAN_STATUS_FAILURE;
-	for (i = 0; i < ARRAY_SIZE(gNicCapabilityV2InfoTable); ++i) {
-		tag = gNicCapabilityV2InfoTable[i].tag_type;
-		if (tag >= ARRAY_SIZE(payload) || !payload[tag])
-			continue;
-		ret = gNicCapabilityV2InfoTable[i].hdlr(ad, payload[tag]);
-		if (ret != WLAN_STATUS_SUCCESS)
-			return ret;
 	}
+	/* Never reinterpret a malformed Single SKU or an arbitrary shorter
+	 * response as the other protocol. Only the two pinned files and
+	 * the exact, unpadded N9 payload can select the subband path. */
+	if (!report.sku && (!report.firmware || report.mismatch ||
+	    report.bytes != 476 || report.count != ARRAY_SIZE(bl_n9_v2))) {
+		report.result = "unsupported";
+		bl8000_wlan_note_caps(&report);
+		bl8000_wlan_fail(BL_WLAN_CAP_PROFILE, -EPROTO);
+		return WLAN_STATUS_FAILURE;
+	}
+	report.profile = report.sku ? "sku" : "n9";
+
+	/* +602e8..+60344 dispatches in event order. Complete all layout
+	 * validation first. On failure this private adapter is destroyed
+	 * before registration. Undo the fields shared with the next one.
+	 */
+	chip = ad->chip_info;
+	config = chip->u4ChipIpConfig;
+	version = chip->u4ChipIpVersion;
+	adie = chip->u2ADieChipVersion;
+	ax = fgEfuseCtrlAxOn;
+	for (i = 0; i < count; i++) {
+		j = order[i];
+		tag = gNicCapabilityV2InfoTable[j].tag_type;
+		ret = gNicCapabilityV2InfoTable[j].hdlr(ad, payload[tag]);
+		if (ret != WLAN_STATUS_SUCCESS) {
+			report.result = "apply";
+			bl8000_wlan_fail(BL_WLAN_CAP_APPLY,
+					 ret == WLAN_STATUS_NOT_SUPPORTED ? -EOPNOTSUPP : -EINVAL);
+			goto undo;
+		}
+	}
+	if (!report.sku) {
+		board = bl8000_wlan_select_n9(ad);
+		if (board) {
+			report.result = "board";
+			ret = WLAN_STATUS_FAILURE;
+			bl8000_wlan_fail(BL_WLAN_N9_BOARD, board);
+			goto undo;
+		}
+	}
+	report.result = "ready";
+	bl8000_wlan_note_caps(&report);
 	return WLAN_STATUS_SUCCESS;
+undo:
+	chip->u4ChipIpConfig = config;
+	chip->u4ChipIpVersion = version;
+	chip->u2ADieChipVersion = adie;
+	fgEfuseCtrlAxOn = ax;
+	rlmDomainResetCtrlInfo(TRUE);
+	bl8000_wlan_note_caps(&report);
+	return ret;
+malformed:
+	report.result = "format";
+	bl8000_wlan_note_caps(&report);
+	bl8000_wlan_fail(BL_WLAN_CAP_FORMAT, -EBADMSG);
+	return WLAN_STATUS_FAILURE;
 }
 
 void nicEventLinkQuality(IN struct ADAPTER *prAdapter,
@@ -1203,6 +1306,15 @@ bool nicBeaconTimeoutFilterPolicy(IN struct ADAPTER *prAdapter,
 			}
 		}
 	}
+	else if (IS_BSS_P2P(prBssInfo)) {
+		if (!CHECK_FOR_TIMEOUT(u4CurrentTime,
+			prRxCtrl->u4LastRxTime[ucBssIdx],
+			SEC_TO_SYSTIME(MSEC_TO_SEC(u4MonitorWindow)))) {
+			DBGLOG(NIC, INFO,
+				"Policy 1 hit, RX in the past duration");
+			bValid = false;
+		}
+	}
 
 	DBGLOG(NIC, INFO, "valid beacon time out event?: %d", bValid);
 
@@ -1245,6 +1357,17 @@ void nicEventBeaconTimeout(IN struct ADAPTER *prAdapter,
 					ucDisconnectReason,
 					prBssInfo->ucBssIndex);
 		}
+		else if (prBssInfo->eNetworkType == NETWORK_TYPE_P2P) {
+			uint8_t ucDisconnectReason =
+				DISCONNECT_REASON_CODE_RADIO_LOST;
+
+			if (nicBeaconTimeoutFilterPolicy(prAdapter,
+					prEventBssBeaconTimeout->ucReasonCode,
+					&ucDisconnectReason,
+					prEventBssBeaconTimeout->ucBssIndex))
+				p2pRoleFsmRunEventBeaconTimeout(prAdapter,
+					prBssInfo);
+		}
 		else {
 			DBGLOG(RX, ERROR,
 			       "EVENT_ID_BSS_BEACON_TIMEOUT: (ucBssIndex = %d)\n",
@@ -1252,6 +1375,77 @@ void nicEventBeaconTimeout(IN struct ADAPTER *prAdapter,
 		}
 	}
 
+}
+
+void nicEventUpdateNoaParams(IN struct ADAPTER *prAdapter,
+			     IN struct WIFI_EVENT *prEvent)
+{
+	if (prAdapter->fgIsP2PRegistered) {
+		struct EVENT_UPDATE_NOA_PARAMS *prEventUpdateNoaParam;
+
+		prEventUpdateNoaParam = (struct EVENT_UPDATE_NOA_PARAMS *) (
+						prEvent->aucBuffer);
+
+		if (!bl_role_bss(prAdapter->prGlueInfo, prEventUpdateNoaParam->ucBssIndex) ||
+		    prEventUpdateNoaParam->ucNoATimingCount >
+		    ARRAY_SIZE(prEventUpdateNoaParam->arEventNoaTiming))
+			return;
+		if (GET_BSS_INFO_BY_INDEX(prAdapter,
+				prEventUpdateNoaParam->ucBssIndex)->eNetworkType
+					== NETWORK_TYPE_P2P) {
+
+			p2pProcessEvent_UpdateNOAParam(prAdapter,
+				prEventUpdateNoaParam->ucBssIndex,
+				prEventUpdateNoaParam);
+		} else {
+			ASSERT(0);
+		}
+	}
+}
+
+void nicEventStaAgingTimeout(IN struct ADAPTER *prAdapter,
+			     IN struct WIFI_EVENT *prEvent)
+{
+	if (prAdapter->fgDisStaAgingTimeoutDetection == FALSE) {
+		struct EVENT_STA_AGING_TIMEOUT *prEventStaAgingTimeout;
+		struct STA_RECORD *prStaRec;
+		struct BSS_INFO *prBssInfo = (struct BSS_INFO *) NULL;
+
+		prEventStaAgingTimeout = (struct EVENT_STA_AGING_TIMEOUT *)
+					 (prEvent->aucBuffer);
+		prStaRec = cnmGetStaRecByIndex(prAdapter,
+			prEventStaAgingTimeout->ucStaRecIdx);
+		if (!prStaRec || !bl_role_bss(prAdapter->prGlueInfo, prStaRec->ucBssIndex) ||
+		    prAdapter->aprBssInfo[prStaRec->ucBssIndex]->eCurrentOPMode !=
+			    OP_MODE_ACCESS_POINT)
+			return;
+
+		DBGLOG(NIC, INFO, "EVENT_ID_STA_AGING_TIMEOUT: STA[%u] "
+		       MACSTR "\n",
+		       prEventStaAgingTimeout->ucStaRecIdx,
+		       MAC2STR(prStaRec->aucMacAddr));
+
+		prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter,
+						  prStaRec->ucBssIndex);
+
+		bssRemoveClient(prAdapter, prBssInfo, prStaRec);
+
+		if (prAdapter->fgIsP2PRegistered) {
+			p2pFuncDisconnect(prAdapter, prBssInfo, prStaRec, FALSE,
+					  REASON_CODE_DISASSOC_INACTIVITY);
+		}
+
+	}
+	/* gDisStaAgingTimeoutDetection */
+}
+
+void nicEventApObssStatus(IN struct ADAPTER *prAdapter,
+			  IN struct WIFI_EVENT *prEvent)
+{
+	if (bl_role_bss(prAdapter->prGlueInfo,
+			((struct EVENT_AP_OBSS_STATUS *)prEvent->aucBuffer)->ucBssIndex))
+		rlmHandleObssStatusEventPkt(prAdapter,
+			(struct EVENT_AP_OBSS_STATUS *) prEvent->aucBuffer);
 }
 
 void nicEventRoamingStatus(IN struct ADAPTER *prAdapter,
@@ -1305,13 +1499,24 @@ void nicEventAddPkeyDone(IN struct ADAPTER *prAdapter,
 	       prKeyDone->ucBSSIndex, MAC2STR(prKeyDone->aucStaAddr));
 
 	if (prKeyDone->ucBSSIndex >= prAdapter->ucHwBssIdNum ||
-	    !IS_BSS_INDEX_AIS(prAdapter, prKeyDone->ucBSSIndex))
+	    (!IS_BSS_INDEX_AIS(prAdapter, prKeyDone->ucBSSIndex) &&
+	     !bl_role_bss(prAdapter->prGlueInfo, prKeyDone->ucBSSIndex)))
 		return;
 	prStaRec = cnmGetStaRecByAddress(prAdapter,
 					 prKeyDone->ucBSSIndex,
 					 prKeyDone->aucStaAddr);
 
-	if (!prStaRec) {
+	if (!IS_BSS_INDEX_AIS(prAdapter, prKeyDone->ucBSSIndex)) {
+		/* The firmware reports the exact BSS and peer at .text+61ae4.
+		 * Only the AIS WEP path can fall back to a BSSID lookup. */
+		if (!prStaRec || !prStaRec->fgIsInUse ||
+		    prStaRec->ucBssIndex != prKeyDone->ucBSSIndex ||
+		    !prStaRec->fgTransmitKeyExist ||
+		    !bl_role_confirm(prAdapter->prGlueInfo->prDevHandler,
+				     prKeyDone->aucStaAddr))
+			return;
+		bl8000_role_note(BL_ROLE_KEY_READY, 0);
+	} else if (!prStaRec) {
 		ucKeyId =
 			aisGetAisSpecBssInfo(prAdapter,
 			prKeyDone->ucBSSIndex)->ucKeyAlgorithmId;
@@ -1343,6 +1548,7 @@ void nicEventAddPkeyDone(IN struct ADAPTER *prAdapter,
 	if (prStaRec) {
 		DBGLOG(RSN, INFO, "STA " MACSTR " Add Key Done!!\n",
 		       MAC2STR(prStaRec->aucMacAddr));
+		bl8000_join_note(BL_JOIN_KEY_DONE, 0);
 		prStaRec->fgIsTxKeyReady = TRUE;
 		qmUpdateStaRec(prAdapter, prStaRec);
 	}

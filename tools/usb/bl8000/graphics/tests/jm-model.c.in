@@ -1,0 +1,573 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Exercise the actual Mesa JM client and board UAPI on LP64 Linux.
+ * No real files, GPU, DRM, poll, clocks or sync_file fds. The fake records
+ * complete structs at the syscall boundary. It does not execute a job chain.
+ */
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <linux/sync_file.h>
+
+static const char *fx_scope(const char *);
+static int fx_node(const char *, struct stat *);
+static int fx_stat(const char *, struct stat *);
+static int fx_fstat(int, struct stat *);
+static int fx_open(const char *, int);
+static int fx_close(int);
+static int fx_fcntl(int, int, int);
+static int fx_ioctl(int, uint32_t, void *);
+static void *fx_map(void *, size_t, int, int, int, off_t);
+static int fx_unmap(void *, size_t);
+static int fx_poll(struct pollfd *, nfds_t, int);
+static ssize_t fx_read(int, void *, size_t);
+static int fx_time(clockid_t, struct timespec *);
+#define getenv(n) fx_scope(n)
+#define getuid() 0
+#define geteuid() 0
+#define sysconf(n) ((n) == _SC_PAGESIZE ? 4096L : -1L)
+#define stat(n,s) fx_stat(n,s)
+#define lstat(n,s) fx_node(n,s)
+#define fstat(fd,s) fx_fstat(fd,s)
+#define open fx_open
+#define close fx_close
+#define fcntl fx_fcntl
+#define ioctl(fd,op,arg) fx_ioctl(fd,(uint32_t)(op),arg)
+#define mmap fx_map
+#define munmap fx_unmap
+#define poll fx_poll
+#define read fx_read
+#define clock_gettime fx_time
+#include <bl_jm.c>
+
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "LE client");
+_Static_assert(sizeof(struct base_fence) == 8 && sizeof(struct kbase_ioctl_mem_sync) == 32,
+               "Kbase LP64 layout");
+_Static_assert(BL_FRAME_BYTES == 4352 * 2464 && BL_FRAME_BYTES % 4096 == 0, "frame");
+
+enum {
+   GPU = 9, STREAM, PRIME, PROOF, PAGE = 4096,
+   FIRST_COOKIE = 64 * PAGE, LAST_COOKIE = FIRST_COOKIE + 63 * PAGE,
+};
+enum fault {
+   GOOD, R1P1,
+   NO_SCOPE, WRONG_DRIVER, BAD_PERMISSIONS, BAD_OWNER, NEW_INODE, VERSION, DDK, MISSING_PROP, PROP_SIZE, DUPLICATE,
+   TRUNCATED, GPU_VARIANT, BAD_REV, CORE_MASK, L2_COUNT, MEM_L2, JS0, JS1_C, JS1_T,
+   MMU_RANGE, BIN_RANGE, TRACK, STREAM_CREATE, STREAM_CLOEXEC, EPOCH_QUERY,
+   BAD_COOKIE, LAST_PLUS_ONE, COOKIE_ALIGN, EXTRA_FLAG, NO_SAME, MAP_FAIL, MAP_RANGE, CROSS_4G, NO_4G,
+   BAD_FRAME_SIZE, UMM_PAGES, UMM_NEED_MAP, UMM_CACHE, UMM_CPU, SYNC_ERROR,
+   DISJOINT_BEFORE, SUBMIT_EINTR, SUBMIT_PARTIAL, NO_FD, GPU_ALIAS, STREAM_ALIAS,
+   STREAM_TAMPER, PROOF_CLOEXEC, TIMEOUT, POLL_ERR, LATE, SHORT_READ, REPEAT,
+   EVENT_ID, TAG, STALE, BUS_FAULT, TRIGGER_FAULT, VALIDATE, PROOF_TIMEOUT, INFO,
+   MULTIPLE, FENCE_FLAGS, POINT_FLAGS, FILE_STATUS, POINT_STATUS, EARLY, DRIVER,
+   TIMELINE, DISJOINT_AFTER, RETRY, UNCACHED
+};
+/* Synthetic virtual addresses only. Never dereference them. */
+#define TRACK_VA ((void *)(uintptr_t)0x200000)
+#define LOCAL_VA ((void *)(uintptr_t)0x200000000ull)
+#define IMAGE_VA ((void *)(uintptr_t)0x300000000ull)
+#define CHAIN ((uintptr_t)LOCAL_VA + 64)
+static struct {
+   enum fault fault;
+   bool opened, tracking, stream, stream_set, proof, proof_set;
+   bool local, image, expect_cpu, expect_exec, expect_ext;
+   int map_type, calls, events, polls, reads, epochs, steps, submits, syncs;
+   size_t bytes;
+   uint32_t req;
+   struct base_jd_event_v2 reply[2];
+} f;
+
+static int fail(int err)
+{
+   errno = err;
+   return -1;
+}
+
+static const char *fx_scope(const char *key)
+{
+   assert(!strcmp(key, "BL8000_KBASE"));
+   return f.fault == NO_SCOPE ? NULL : "0.16";
+}
+
+static int fx_node(const char *path, struct stat *s)
+{
+   assert(!strcmp(path, "/dev/mali0"));
+   *s = (struct stat){.st_mode=S_IFCHR|0600, .st_rdev=makedev(10, 242), .st_dev=1, .st_ino=71};
+   if (f.fault == BAD_PERMISSIONS) s->st_mode |= 0004;
+   return 0;
+}
+
+static int fx_stat(const char *path, struct stat *s)
+{
+   const char *const paths[] = {
+      "/sys/dev/char/10:242", "/sys/class/misc/mali0",
+      "/sys/class/misc/mali0/device/driver", "/sys/bus/platform/drivers/mali",
+      "/sys/class/misc/mali0/device/of_node", "/sys/firmware/devicetree/base/mali@13000000",
+   };
+   for (size_t i = 0; i < sizeof(paths)/sizeof(*paths); ++i) {
+      if (!strcmp(path, paths[i])) {
+         *s = (struct stat){.st_mode=S_IFDIR, .st_dev=2, .st_ino=90+i/2};
+         if (f.fault == WRONG_DRIVER && i == 3) s->st_ino++;
+         return 0;
+      }
+   }
+   abort();
+}
+
+static int fx_open(const char *path, int flags)
+{
+   assert(!f.opened && !strcmp(path, "/dev/mali0"));
+   assert(flags == (O_RDWR|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC));
+   f.opened = true;
+   return GPU;
+}
+
+static int fx_fstat(int fd, struct stat *s)
+{
+   assert(f.opened);
+   if (fd == PRIME) {
+      *s = (struct stat){.st_size=BL_FRAME_BYTES - (f.fault == BAD_FRAME_SIZE)};
+   } else {
+      assert(fd == GPU);
+      fx_node("/dev/mali0", s);
+      if (f.fault == NEW_INODE) s->st_ino++;
+      if (f.fault == BAD_OWNER) s->st_uid=1001;
+   }
+   return 0;
+}
+
+static int fx_close(int fd)
+{
+   switch (fd) {
+   case GPU: assert(f.opened && !f.stream && !f.tracking && !f.proof); f.opened = false; break;
+   case STREAM: assert(f.stream); f.stream = false; break;
+   case PROOF: assert(f.proof); f.proof = false; break;
+   default: abort();
+   }
+   return 0;
+}
+
+static int fx_fcntl(int fd, int op, int flags)
+{
+   assert(op == F_SETFD && flags == FD_CLOEXEC);
+   if (fd == PROOF) {
+      assert(f.proof && !f.proof_set);
+      f.proof_set = true;
+      return f.fault == PROOF_CLOEXEC ? fail(EIO) : 0;
+   }
+   assert(fd == STREAM && f.stream && !f.stream_set);
+   f.stream_set = true;
+   return f.fault == STREAM_CLOEXEC ? fail(EIO) : 0;
+}
+
+/* Kbase packs these fields without padding, using their actual C widths. */
+static void field(uint8_t **p, uint32_t id, size_t width, uint64_t value)
+{
+   assert(width == 1 || width == 2 || width == 4 || width == 8);
+   uint32_t key = (id << 2) | (uint32_t)__builtin_ctz((unsigned)width);
+   memcpy(*p, &key, 4);
+   memcpy(*p + 4, &value, width);
+   *p += width + 4;
+}
+
+static int properties(struct kbase_ioctl_get_gpuprops *q)
+{
+   uint8_t buf[512], *p = buf;
+   const uint32_t product = f.fault == GPU_VARIANT ? 0x9093 : 0x9094;
+   const uint32_t rev = f.fault == R1P1 ? 0x1010 : f.fault == BAD_REV ? 0x1020 : 0x1000;
+#define PROP(id, member, value) \
+   field(&p, KBASE_GPUPROP_##id, sizeof(((struct base_gpu_props *)0)->member), value)
+   PROP(PRODUCT_ID, core_props.product_id, product);
+   PROP(GPU_AVAILABLE_MEMORY_SIZE, core_props.gpu_available_memory_size, 8ull << 30);
+   PROP(L2_NUM_L2_SLICES, l2_props.num_l2_slices, f.fault == L2_COUNT ? 1 : 2);
+   PROP(RAW_GPU_ID, raw_props.gpu_id, (product << 16) | rev);
+   PROP(RAW_SHADER_PRESENT, raw_props.shader_present, f.fault == CORE_MASK ? 0x50004 : 0x50005);
+   PROP(RAW_JS_PRESENT, raw_props.js_present, 7);
+   PROP(RAW_JS_FEATURES_0, raw_props.js_features[0], f.fault == JS0 ? 0x90 : 0x200);
+   PROP(RAW_JS_FEATURES_1, raw_props.js_features[1],
+        f.fault == JS1_C ? 0x80 : f.fault == JS1_T ? 0x10 : 0x90);
+   PROP(RAW_MEM_FEATURES, raw_props.mem_features, f.fault == MEM_L2 ? 0 : 0x101);
+   PROP(RAW_MMU_FEATURES, raw_props.mmu_features, f.fault == MMU_RANGE ? 0x281f : 0x2828);
+   PROP(RAW_TILER_FEATURES, raw_props.tiler_features, f.fault == BIN_RANGE ? 0x829 : 0x809);
+   PROP(RAW_TEXTURE_FEATURES_0, raw_props.texture_features[0], 0x102);
+   PROP(RAW_TEXTURE_FEATURES_1, raw_props.texture_features[1], 0x304);
+   PROP(RAW_TEXTURE_FEATURES_2, raw_props.texture_features[2], 0x506);
+   if (f.fault != MISSING_PROP) PROP(RAW_TEXTURE_FEATURES_3, raw_props.texture_features[3], 0x708);
+   PROP(RAW_THREAD_MAX_THREADS, raw_props.thread_max_threads, 512);
+   PROP(RAW_THREAD_MAX_WORKGROUP_SIZE, raw_props.thread_max_workgroup_size, 256);
+   PROP(RAW_THREAD_FEATURES, raw_props.thread_features, 0x04044000);
+   if (f.fault == PROP_SIZE) field(&p, KBASE_GPUPROP_RAW_THREAD_TLS_ALLOC, 2, 512);
+   else PROP(RAW_THREAD_TLS_ALLOC, raw_props.thread_tls_alloc, 512);
+   if (f.fault == DUPLICATE) PROP(RAW_JS_PRESENT, raw_props.js_present, 7);
+#undef PROP
+   size_t size = (size_t)(p - buf) - (f.fault == TRUNCATED);
+   assert(!q->flags && size <= sizeof(buf));
+   if (q->size) {
+      assert(q->size == size && q->buffer);
+      memcpy((void *)(uintptr_t)q->buffer, buf, size);
+   } else assert(!q->buffer);
+   return (int)size;
+}
+
+static void *fx_map(void *addr, size_t size, int prot, int flags, int fd, off_t offset)
+{
+   assert(!addr && flags == MAP_SHARED && fd == GPU && f.opened);
+   if (offset == 3 * PAGE) {
+      assert(!f.tracking && !f.stream && prot == PROT_NONE && size == PAGE);
+      if (f.fault == TRACK) { errno = ENOMEM; return MAP_FAILED; }
+      f.tracking = true;
+      return TRACK_VA;
+   }
+   assert(f.tracking && f.stream_set && f.map_type);
+   if (f.map_type == PRIME) {
+      assert(!f.image && prot == PROT_NONE && size == BL_FRAME_BYTES && offset == FIRST_COOKIE);
+      f.image = true;
+      return IMAGE_VA;
+   }
+   assert(!f.local && offset == LAST_COOKIE && size == f.bytes);
+   assert(prot == (f.expect_cpu ? PROT_READ|PROT_WRITE : PROT_NONE));
+   if (f.fault == MAP_FAIL) { errno = ENOMEM; return MAP_FAILED; }
+   f.local = true;
+   if (f.fault == MAP_RANGE) return (void *)(uintptr_t)(1ull << 48);
+   if (f.fault == CROSS_4G) return (void *)(uintptr_t)((2ull << 32) - PAGE);
+   return LOCAL_VA;
+}
+
+static int fx_unmap(void *addr, size_t size)
+{
+   if (addr == TRACK_VA) {
+      assert(f.tracking && size == PAGE && !f.local && !f.image);
+      f.tracking = false;
+   } else if (addr == IMAGE_VA) {
+      assert(f.image && size == BL_FRAME_BYTES);
+      f.image = false;
+   } else {
+      assert((addr == LOCAL_VA || f.fault == MAP_RANGE || f.fault == CROSS_4G) && size == f.bytes && f.local);
+      f.local = false;
+   }
+   return 0;
+}
+
+static int allocate(union kbase_ioctl_mem_alloc *op)
+{
+   uint64_t flags = BASE_MEM_SAME_VA | BASE_MEM_PROT_GPU_RD |
+                    (f.expect_exec ? BASE_MEM_PROT_GPU_EX : BASE_MEM_PROT_GPU_WR);
+   if (f.expect_cpu) flags |= BASE_MEM_PROT_CPU_RD|BASE_MEM_PROT_CPU_WR|BASE_MEM_CACHED_CPU;
+   else flags |= BASE_MEM_GPU_VA_SAME_4GB_PAGE;
+   assert(f.stream_set && !op->in.extension && f.bytes == op->in.va_pages * PAGE);
+   assert(op->in.commit_pages == op->in.va_pages && op->in.flags == flags);
+   if (f.fault == EXTRA_FLAG) flags |= BASE_MEM_GROW_ON_GPF;
+   if (f.fault == NO_4G) flags &= ~BASE_MEM_GPU_VA_SAME_4GB_PAGE;
+   if (f.fault == NO_SAME) flags &= ~BASE_MEM_SAME_VA;
+   if (f.fault == UNCACHED) flags &= ~BASE_MEM_CACHED_CPU;
+   op->out.flags = flags;
+   op->out.gpu_va = f.fault == BAD_COOKIE ? FIRST_COOKIE - PAGE :
+                    f.fault == LAST_PLUS_ONE ? LAST_COOKIE + PAGE :
+                    f.fault == COOKIE_ALIGN ? FIRST_COOKIE + 1 : LAST_COOKIE;
+   f.map_type = GPU;
+   return 0;
+}
+
+static int import_frame(union kbase_ioctl_mem_import *op)
+{
+   uint64_t flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_IMPORT_SHARED;
+   assert(f.stream_set && op->in.flags == flags && !op->in.padding);
+   assert(op->in.type == BASE_MEM_IMPORT_TYPE_UMM && *(int *)(uintptr_t)op->in.phandle == PRIME);
+   if (f.fault != UMM_NEED_MAP) flags |= BASE_MEM_NEED_MMAP;
+   if (f.fault != UMM_CACHE) flags |= BASE_MEM_CACHED_CPU;
+   if (f.fault == UMM_CPU) flags |= BASE_MEM_PROT_CPU_WR;
+   op->out.flags = flags;
+   op->out.va_pages = BL_FRAME_BYTES/PAGE + (f.fault == UMM_PAGES);
+   op->out.gpu_va = FIRST_COOKIE;
+   f.map_type = PRIME;
+   return 0;
+}
+
+static int submit_job(const struct kbase_ioctl_job_submit *op)
+{
+   const struct base_jd_atom *atom = (const void *)(uintptr_t)op->addr;
+   assert(op->addr && op->nr_atoms == 2 && op->stride == 64 && !f.proof);
+   assert(f.local && atom[0].jc == CHAIN && atom[0].prio == BASE_JD_PRIO_LOW);
+   assert(atom[0].core_req == (f.req | (f.expect_ext ? 0x100u : 0)));
+   assert(!atom[0].pre_dep[0].atom_id && !atom[0].pre_dep[1].atom_id);
+   if (f.expect_ext) {
+      const struct base_external_resource *ext = (const void *)(uintptr_t)atom[0].extres_list;
+      assert(f.image && atom[0].nr_extres == 1 && ext);
+      assert(ext->ext_resource == ((uintptr_t)IMAGE_VA | 1u));
+   } else assert(!atom[0].nr_extres && !atom[0].extres_list);
+   assert(atom[1].core_req == 0x202 && atom[1].prio == BASE_JD_PRIO_LOW);
+   assert(!atom[1].nr_extres && !atom[1].extres_list);
+   assert(atom[1].pre_dep[0].atom_id == 1 && atom[1].pre_dep[0].dependency_type == 1);
+   assert(!atom[1].pre_dep[1].atom_id);
+   struct base_fence *sync = (void *)(uintptr_t)atom[1].jc;
+   assert(f.stream_set && sync && sync->basep.stream_fd == STREAM && sync->basep.fd == -1);
+   for (int i = 0; i < 2; ++i) {
+      uint64_t seq = 2u*(unsigned)f.submits + 1u + (unsigned)i;
+      assert(atom[i].atom_number == i+1 && atom[i].seq_nr == seq);
+      assert(atom[i].udata.blob[0] == UINT64_C(0x424c3031364a4d00) + (unsigned)i);
+      assert(atom[i].udata.blob[1] == seq && !atom[i].jobslot && !atom[i].device_nr);
+      f.reply[i] = (struct base_jd_event_v2){
+         .atom_number=atom[i].atom_number, .event_code=BASE_JD_EVENT_DONE, .udata=atom[i].udata};
+   }
+   f.events = f.reads = f.polls = 0;
+   ++f.submits;
+   if (f.fault == SUBMIT_EINTR) return fail(EINTR);
+   if (f.fault == NO_FD) return 0;
+   if (f.fault == GPU_ALIAS || f.fault == STREAM_ALIAS) {
+      sync->basep.fd = f.fault == GPU_ALIAS ? GPU : STREAM;
+      return 0;
+   }
+   sync->basep.fd = PROOF;
+   f.proof = true;
+   f.proof_set = false;
+   if (f.fault == SUBMIT_PARTIAL) return fail(EFAULT);
+   if (f.fault == STREAM_TAMPER) sync->basep.stream_fd++;
+   if (f.fault == EVENT_ID) f.reply[1].atom_number = 0;
+   if (f.fault == STALE) f.reply[0].udata.blob[1]--;
+   if (f.fault == TAG) f.reply[1].udata.blob[0]++;
+   if (f.fault == BUS_FAULT) f.reply[0].event_code = 0x48;
+   if (f.fault == TRIGGER_FAULT) f.reply[1].event_code = 0x40;
+   return 0;
+}
+
+static int fence_info(struct sync_file_info *file)
+{
+   struct sync_fence_info *point = (void *)(uintptr_t)file->sync_fence_info;
+   assert(f.proof && f.proof_set && f.events == 2 && file->num_fences == 1 && point);
+   if (f.fault == INFO) return fail(EINVAL);
+   file->status = f.fault == FILE_STATUS ? 0 : 1;
+   file->flags = f.fault == FENCE_FLAGS;
+   file->num_fences = f.fault == MULTIPLE ? 2 : 1;
+   point->status = f.fault == POINT_STATUS ? -EIO : 1;
+   point->flags = f.fault == POINT_FLAGS;
+   point->timestamp_ns = f.fault == EARLY ? 0 : 123456789;
+   strcpy(point->driver_name, f.fault == DRIVER ? "malifake" : "mali");
+   strcpy(point->obj_name, f.fault == TIMELINE ? "mali.timeline2" : "mali.timeline");
+   return 0;
+}
+
+static int fx_ioctl(int fd, uint32_t op, void *arg)
+{
+   assert(f.opened && ++f.calls < 100);
+   if (fd == PROOF && op == SYNC_IOC_FILE_INFO) return fence_info(arg);
+   assert(fd == GPU && arg);
+   switch (op) {
+   case KBASE_IOCTL_VERSION_CHECK: {
+      struct kbase_ioctl_version_check *v = arg;
+      v->major = 11;
+      v->minor = f.fault == VERSION ? 37 : 38;
+      return 0;
+   }
+   case KBASE_IOCTL_SET_FLAGS:
+      assert(!((struct kbase_ioctl_set_flags *)arg)->create_flags);
+      return 0;
+   case KBASE_IOCTL_GET_DDK_VERSION: {
+      struct kbase_ioctl_get_ddk_version *v = arg;
+      static const char ddk[] = "K:r32p1-00bet5(GPL)";
+      char *p = (void *)(uintptr_t)v->version_buffer;
+      assert(p && v->size == sizeof(ddk) && !v->padding);
+      memcpy(p, ddk, sizeof(ddk));
+      if (f.fault == DDK) p[6]++;
+      return (int)sizeof(ddk);
+   }
+   case KBASE_IOCTL_GET_GPUPROPS: return properties(arg);
+   case KBASE_IOCTL_STREAM_CREATE:
+      assert(f.tracking && !f.stream);
+      assert(!strcmp(((struct kbase_ioctl_stream_create *)arg)->name, "bl8000-mesa"));
+      if (f.fault == STREAM_CREATE) return fail(EMFILE);
+      f.stream = true;
+      return STREAM;
+   case KBASE_IOCTL_DISJOINT_QUERY:
+      assert(f.stream_set);
+      if (f.fault == EPOCH_QUERY) return fail(EIO);
+      ((struct kbase_ioctl_disjoint_query *)arg)->counter = 7 +
+         (f.fault == DISJOINT_BEFORE && f.epochs == 1) +
+         (f.fault == DISJOINT_AFTER && f.epochs == 2);
+      ++f.epochs;
+      return 0;
+   case KBASE_IOCTL_MEM_ALLOC: return allocate(arg);
+   case KBASE_IOCTL_MEM_IMPORT: return import_frame(arg);
+   case KBASE_IOCTL_MEM_SYNC: {
+      struct kbase_ioctl_mem_sync *s = arg;
+      assert(f.local && f.expect_cpu && s->handle == (uintptr_t)LOCAL_VA);
+      assert(s->user_addr == s->handle && s->size == f.bytes);
+      assert(s->type == (f.syncs++ ? 2 : 1));
+      return f.fault == SYNC_ERROR ? fail(EIO) : 0;
+   }
+   case KBASE_IOCTL_JOB_SUBMIT: return submit_job(arg);
+   case KBASE_IOCTL_FENCE_VALIDATE:
+      assert(f.events == 2 && f.proof && f.proof_set);
+      assert(((struct kbase_ioctl_fence_validate *)arg)->fd == PROOF);
+      return f.fault == VALIDATE ? fail(EIO) : 0;
+   default: abort();  /* In particular, no MEM_FREE on a SAME_VA region. */
+   }
+}
+
+static int fx_time(clockid_t id, struct timespec *now)
+{
+   assert(id == CLOCK_MONOTONIC && ++f.steps <= 64);
+   *now = (struct timespec){.tv_sec=(f.fault == LATE && f.steps > 1) ? 12 : 10,
+                            .tv_nsec=f.steps * 1000000L};
+   return 0;
+}
+
+static int fx_poll(struct pollfd *p, nfds_t n, int ms)
+{
+   assert(f.proof && f.proof_set && n == 1 && p->events == POLLIN && ms > 0 && ms <= 1500);
+   assert(p->fd == (f.events == 2 ? PROOF : GPU));
+   if (f.fault == TIMEOUT || (p->fd == PROOF && f.fault == PROOF_TIMEOUT)) return 0;
+   if (f.fault == RETRY && !f.polls++) return fail(EINTR);
+   p->revents = POLLIN | (f.fault == POLL_ERR ? POLLERR : 0);
+   return 1;
+}
+
+static ssize_t fx_read(int fd, void *out, size_t size)
+{
+   assert(fd == GPU && size == 24 && f.events < 2);
+   if (f.fault == RETRY && ++f.reads <= 2) return fail(f.reads == 1 ? EINTR : EAGAIN);
+   int i = f.fault == REPEAT ? 0 : (f.submits & 1) ? 1 - f.events : f.events;
+   memcpy(out, &f.reply[i], size);
+   ++f.events;
+   return f.fault == SHORT_READ ? 12 : (ssize_t)size;
+}
+
+static struct bl_jm start(enum fault fault)
+{
+   struct bl_jm jm;
+   f = (typeof(f)){.fault=fault};
+   int rc = bl_jm_open(&jm);
+   if (fault >= NO_SCOPE && fault <= EPOCH_QUERY) {
+      assert(rc < 0 && jm.fd == -1 && jm.stream == -1 && !jm.tracking);
+      assert(!f.stream && !f.opened && !f.tracking);
+   } else {
+      assert(!rc && !jm.failed && jm.fd == GPU && jm.stream == STREAM);
+      assert(f.tracking && f.stream_set && jm.epoch == 7);
+      assert(jm.chip.product == 0x9094 && jm.chip.shaders == 0x50005);
+      assert(jm.chip.revision == (fault == R1P1 ? 0x1010u : 0x1000u));
+      assert(jm.chip.texture[3] == 0x708 && jm.chip.mem == 0x101 && jm.chip.tls == 512);
+   }
+   return jm;
+}
+
+static void stop(struct bl_jm *jm)
+{
+   bl_jm_close(jm);
+   bl_jm_close(jm);
+   assert(!f.stream && !f.opened && !f.tracking && !f.proof && !f.local && !f.image);
+}
+
+static void test_memory(enum fault fault)
+{
+   struct bl_jm jm = start(fault);
+   struct bl_memory bo = {0};
+   int calls = f.calls;
+   assert(bl_jm_alloc(&jm, &bo, 0, false, true) == -EINVAL);
+   assert(bl_jm_alloc(&jm, &bo, 1025, false, true) == -EINVAL);
+   assert(bl_jm_alloc(&jm, &bo, PAGE, true, false) == -EINVAL);
+   assert(bl_jm_alloc(&jm, &bo, (128u<<20)+PAGE, false, true) == -EINVAL);
+   assert(bl_jm_import(&jm, &bo, 2) == -EINVAL && f.calls == calls);
+   if (fault >= BAD_FRAME_SIZE && fault <= UMM_CPU) {
+      assert(bl_jm_import(&jm, &bo, PRIME) < 0);
+      assert(!f.image && jm.failed == (fault != BAD_FRAME_SIZE));
+   } else {
+      f.bytes = 3*PAGE;
+      f.expect_cpu = fault != CROSS_4G && fault != NO_4G;
+      int rc = bl_jm_alloc(&jm, &bo, f.bytes, false, f.expect_cpu);
+      if (fault >= BAD_COOKIE && fault <= NO_4G) {
+         assert(rc < 0 && jm.failed && !f.local);
+      } else {
+         assert(!rc && bo.cpu && !bo.executable && bo.cache == (fault != UNCACHED));
+         rc = bl_jm_cache(&jm, &bo, true);
+         assert(rc == (fault == SYNC_ERROR ? -EIO : 0));
+         if (!rc) assert(!bl_jm_cache(&jm, &bo, false));
+         assert(f.syncs == (fault == UNCACHED ? 0 : fault == SYNC_ERROR ? 1 : 2));
+      }
+   }
+   assert(!bl_jm_free(&bo) && !bo.va && !bo.size);
+   if (fault == GOOD) {
+      f.syncs = 0;
+      f.expect_exec = true;
+      assert(!bl_jm_alloc(&jm, &bo, f.bytes, true, true) && bo.executable);
+      assert(!bl_jm_cache(&jm, &bo, true) && !bl_jm_cache(&jm, &bo, false));
+      assert(f.syncs == 1 && !bl_jm_free(&bo));
+      f.expect_exec = f.expect_cpu = false;
+      f.bytes = 128u<<20;
+      assert(!bl_jm_alloc(&jm, &bo, f.bytes, false, false) && !bo.cpu && !bo.executable);
+      assert(!bl_jm_cache(&jm, &bo, true) && !bl_jm_cache(&jm, &bo, false));
+      assert(f.syncs == 1 && !bl_jm_free(&bo));
+   }
+   stop(&jm);
+}
+
+static void test_pair(enum fault fault)
+{
+   struct bl_jm jm = start(fault);
+   struct bl_memory image = {0}, chain = {0};
+   int out = 42;
+   f.expect_cpu = true;
+   f.bytes = 2*PAGE;
+   assert(!bl_jm_alloc(&jm, &chain, f.bytes, false, true));
+   assert(!bl_jm_import(&jm, &image, PRIME) && !image.cpu && !image.executable);
+   assert(!bl_jm_cache(&jm, &image, true) && !bl_jm_cache(&jm, &image, false) && !f.syncs);
+   int before = f.calls;
+   assert(bl_jm_run(&jm, CHAIN, true, true, &image, &out) == -EINVAL && out == -1);
+   assert(bl_jm_run(&jm, CHAIN+1, true, false, &image, &out) == -EINVAL);
+   assert(bl_jm_run(&jm, 0, true, false, &image, &out) == -EINVAL);
+   assert(bl_jm_run(&jm, CHAIN, true, false, &chain, &out) == -EINVAL);
+   jm.serial = UINT32_MAX-2;
+   assert(bl_jm_run(&jm, CHAIN, false, false, NULL, &out) == -EINVAL);
+   jm.serial = 0;
+   assert(before == f.calls && !jm.failed);
+   /* First fragment with an exclusive frame. On success alternate event order
+    * and exercise compute, a tiled batch and fragment without a display BO. */
+   const uint32_t reqs[] = {1, 2, 6, 1};
+   for (int i = 0; i < 4; ++i) {
+      f.req = reqs[i];
+      f.expect_ext = !(i & 1);
+      int rc = bl_jm_run(&jm, CHAIN, f.req == 1, f.req == 6, f.expect_ext ? &image : NULL, &out);
+      if (fault >= DISJOINT_BEFORE && fault <= DISJOINT_AFTER) {
+         assert(i == 0 && rc < 0 && out == -1 && !f.proof);
+         if (fault == TIMEOUT || fault == LATE || fault == PROOF_TIMEOUT) assert(rc == -ETIMEDOUT);
+         if (fault == SUBMIT_EINTR) assert(rc == -EINTR);
+         if (fault == DISJOINT_BEFORE) assert(!f.submits);
+         else {
+            assert(jm.failed && f.submits == 1);
+            assert(bl_jm_run(&jm, CHAIN, true, false, &image, &out) < 0 && f.submits == 1);
+         }
+         break;
+      }
+      assert(!rc && !jm.failed && f.events == 2 && f.epochs == 3 + i*2);
+      assert(f.submits == i+1 && out == PROOF && f.proof_set);
+      assert(!fx_close(out));
+   }
+   assert(!bl_jm_free(&image) && !bl_jm_free(&chain));
+   stop(&jm);
+}
+
+int main(void)
+{
+   for (enum fault fault = NO_SCOPE; fault <= EPOCH_QUERY; ++fault) (void)start(fault);
+   for (enum fault fault = BAD_COOKIE; fault <= SYNC_ERROR; ++fault) test_memory(fault);
+   for (enum fault fault = DISJOINT_BEFORE; fault <= DISJOINT_AFTER; ++fault) test_pair(fault);
+   test_memory(GOOD);
+   test_memory(UNCACHED);
+   test_pair(GOOD);
+   test_pair(R1P1);
+   test_pair(RETRY);
+   printf("JM 11.38 mock OK: %d cases, SAME_VA, UMM, MSYNC, CSYNC, atoms, sync_file\n",
+          UNCACHED + 2);
+   return 0;
+}

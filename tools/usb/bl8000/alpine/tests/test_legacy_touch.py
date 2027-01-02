@@ -29,11 +29,16 @@ body = driver[driver.index("#define ILI_HEADER"):driver.index("static struct kob
 fixture = (here / "legacy_touch_io.c.in").read_text().replace("/* DRIVER */", body)
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp)/"probe"
-    cmd = shlex.split(os.getenv("HOSTCC","cc")) + [
+    compiler = shlex.split(os.getenv("HOSTCC","cc"))
+    cmd = [
         "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Wformat=2", "-Werror",
         "-Wno-unused-parameter", "-I", str(ts), "-x", "c", "-", "-o", str(exe)]
-    subprocess.run(cmd,input=fixture,check=True,text=True)
     data = b""
     if os.getenv("BL8000_BASE") or os.getenv("BL8000_ILI_FIRMWARE"):
         data = pack.touch_payload(Path(os.getenv("BL8000_BASE",".")))
-    subprocess.run([exe],input=data,check=True)
+    pm = driver[driver.index("int bl8000_touch_suspend("):]
+    pm = pm[:pm.index("#endif")]
+    for flags in ([], ["-DCONFIG_BL8000_SYSTEM_SLEEP=1"]):
+        source = fixture.replace("/* PM_CALLS */", pm)
+        subprocess.run(compiler + flags + cmd, input=source, check=True, text=True)
+        subprocess.run([exe], input=data, check=True, timeout=20)

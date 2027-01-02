@@ -95,6 +95,9 @@ int ccci_modem_suspend_noirq(struct device *dev);
 int ccci_modem_resume_noirq(struct device *dev);
 bool mt6877_md_power_active(struct ccci_modem *md);
 int mt6877_md_power_error(struct ccci_modem *md);
+void mt6877_md_power_begin(struct ccci_modem *md);
+int mt6877_md_power_report(struct ccci_modem *md, const char *path,
+			    char *buf, size_t size);
 /* Process context. The MD owner serializes HS1 against physical stop. */
 int bl8000_md_dbm_init(struct ccci_modem *md);
 int mt6877_md_runtime_ready(struct ccci_modem *md);

@@ -68,6 +68,7 @@
  */
 #include "precomp.h"
 #include "bl8000_wlan.h"
+#include <linux/soc/mediatek/mt6877-emi.h>
 #include <asm/unaligned.h>
 #include "mgmt/ais_fsm.h"
 #include "mddp.h"
@@ -691,8 +692,10 @@ void wlanOnPostNicInitAdapter(IN struct ADAPTER *prAdapter,
 }
 
 static uint32_t wlanOnPostFirmwareReady(IN struct ADAPTER *prAdapter,
-		IN struct REG_INFO *prRegInfo)
+		IN struct REG_INFO *prRegInfo, bool *mgmt_ready)
 {
+	uint32_t status;
+
 	DBGLOG(INIT, TRACE, "start.\n");
 	/* OID timeout timer initialize */
 	cnmTimerInitTimer(prAdapter,
@@ -795,6 +798,7 @@ static uint32_t wlanOnPostFirmwareReady(IN struct ADAPTER *prAdapter,
 	/* dynamic tx power control initialization */
 	/* note: call this API before loading NVRAM */
 	txPwrCtrlInit(prAdapter);
+	*mgmt_ready = true;
 
 	/* Check hardware 5g band support */
 	if (prAdapter->fgIsHw5GBandDisabled)
@@ -803,9 +807,16 @@ static uint32_t wlanOnPostFirmwareReady(IN struct ADAPTER *prAdapter,
 		prAdapter->fgEnable5GBand = TRUE;
 
 	/* load manufacture data */
-	if (!kalIsConfigurationExist(prAdapter->prGlueInfo) ||
-	    wlanLoadManufactureData(prAdapter, prRegInfo) != WLAN_STATUS_SUCCESS)
+	if (!kalIsConfigurationExist(prAdapter->prGlueInfo)) {
+		bl8000_wlan_fail(BL_WLAN_CAL_TX, -ENODATA);
 		return WLAN_STATUS_FAILURE;
+	}
+	status = wlanLoadManufactureData(prAdapter, prRegInfo);
+	if (status != WLAN_STATUS_SUCCESS) {
+		bl8000_wlan_fail(BL_WLAN_CAL_TX, status == WLAN_STATUS_RESOURCES ?
+				 -ENOMEM : status == WLAN_STATUS_INVALID_DATA ? -EBADMSG : -EIO);
+		return WLAN_STATUS_FAILURE;
+	}
 
 	/* Default QM RX BA timeout */
 	prAdapter->u4QmRxBaMissTimeout =
@@ -841,6 +852,7 @@ uint32_t wlanAdapterStart(IN struct ADAPTER *prAdapter,
 	struct BUS_INFO *prBusInfo = NULL;
 	struct SW_WFDMA_INFO *prSwWfdmaInfo = NULL;
 	uint32_t u4Status = WLAN_STATUS_SUCCESS;
+	bool mgmt_ready = false;
 	enum ENUM_ADAPTER_START_FAIL_REASON {
 		ALLOC_ADAPTER_MEM_FAIL,
 		DRIVER_OWN_FAIL,
@@ -867,6 +879,7 @@ uint32_t wlanAdapterStart(IN struct ADAPTER *prAdapter,
 		if (!bAtResetFlow) {
 			u4Status = nicAllocateAdapterMemory(prAdapter);
 			if (u4Status != WLAN_STATUS_SUCCESS) {
+				bl8000_wlan_fail(BL_WLAN_ADAPTER_MEM, -ENOMEM);
 				DBGLOG(INIT, ERROR,
 						"nicAllocateAdapterMemory Error!\n");
 				u4Status = WLAN_STATUS_FAILURE;
@@ -887,6 +900,7 @@ uint32_t wlanAdapterStart(IN struct ADAPTER *prAdapter,
 		       "wlanAdapterStart(): Acquiring LP-OWN-end\n");
 
 		if (prAdapter->fgIsFwOwn == TRUE) {
+			bl8000_wlan_fail(BL_WLAN_DRIVER_OWN, -EIO);
 			DBGLOG(INIT, ERROR, "nicpmSetDriverOwn() failed!\n");
 			u4Status = WLAN_STATUS_FAILURE;
 			eFailReason = DRIVER_OWN_FAIL;
@@ -899,6 +913,7 @@ uint32_t wlanAdapterStart(IN struct ADAPTER *prAdapter,
 			/* 4 <1> Initialize the Adapter */
 			u4Status = nicInitializeAdapter(prAdapter);
 			if (u4Status != WLAN_STATUS_SUCCESS) {
+				bl8000_wlan_fail(BL_WLAN_NIC_INIT, -EIO);
 				DBGLOG(INIT, ERROR,
 					"nicInitializeAdapter failed!\n");
 				u4Status = WLAN_STATUS_FAILURE;
@@ -917,6 +932,7 @@ uint32_t wlanAdapterStart(IN struct ADAPTER *prAdapter,
 
 		/* 4 <5> HIF SW info initialize */
 		if (!halHifSwInfoInit(prAdapter)) {
+			bl8000_wlan_fail(BL_WLAN_HIF_INIT, -EIO);
 			DBGLOG(INIT, ERROR, "halHifSwInfoInit failed!\n");
 			u4Status = WLAN_STATUS_FAILURE;
 			eFailReason = INIT_HIFINFO_FAIL;
@@ -928,6 +944,7 @@ uint32_t wlanAdapterStart(IN struct ADAPTER *prAdapter,
 
 		/* 4 <7> Get ECO Version */
 		if (wlanSetChipEcoInfo(prAdapter) != WLAN_STATUS_SUCCESS) {
+			bl8000_wlan_fail(BL_WLAN_ECO, -EIO);
 			DBGLOG(INIT, ERROR, "wlanSetChipEcoInfo failed!\n");
 			u4Status = WLAN_STATUS_FAILURE;
 			eFailReason = SET_CHIP_ECO_INFO_FAIL;
@@ -964,6 +981,8 @@ uint32_t wlanAdapterStart(IN struct ADAPTER *prAdapter,
 
 		/* 4 <9> check Wi-Fi FW asserts ready bit */
 		u4Status = wlanCheckWifiFunc(prAdapter, TRUE);
+		if (u4Status != WLAN_STATUS_SUCCESS)
+			bl8000_wlan_fail(BL_WLAN_FW_READY, -EIO);
 
 		if (u4Status == WLAN_STATUS_SUCCESS) {
 			/* Set FW download success flag */
@@ -1031,7 +1050,7 @@ uint32_t wlanAdapterStart(IN struct ADAPTER *prAdapter,
 
 		/* WMT recovery always tears down the old client first. */
 		u4Status = bAtResetFlow ? WLAN_STATUS_NOT_SUPPORTED :
-			wlanOnPostFirmwareReady(prAdapter, prRegInfo);
+			wlanOnPostFirmwareReady(prAdapter, prRegInfo, &mgmt_ready);
 		if (u4Status != WLAN_STATUS_SUCCESS) {
 			eFailReason = WAIT_FIRMWARE_READY_FAIL;
 			break;
@@ -1054,6 +1073,17 @@ uint32_t wlanAdapterStart(IN struct ADAPTER *prAdapter,
 			bl8000_sta_quiesce(prAdapter->prGlueInfo);
 			switch (eFailReason) {
 			case WAIT_FIRMWARE_READY_FAIL:
+				/* .text+1ba60,+1bac0 precede calibration. Alpine
+				 * additionally checks queue admission. Use the full
+				 * queue/MGMT unwind only once those owners exist.
+				 */
+				if (mgmt_ready) {
+					wlanOffClearAllQueues(prAdapter);
+					halHifSwInfoUnInit(prAdapter->prGlueInfo);
+					wlanOffUninitNicModule(prAdapter, FALSE);
+					break;
+				}
+				/* fall through */
 			case RAM_CODE_DOWNLOAD_FAIL:
 			case SET_CHIP_ECO_INFO_FAIL:
 			case INIT_HIFINFO_FAIL:
@@ -1155,6 +1185,11 @@ uint32_t wlanAdapterStop(IN struct ADAPTER *prAdapter,
 
 	halHifSwInfoUnInit(prAdapter->prGlueInfo);
 	bl8000_sta_quiesce(prAdapter->prGlueInfo);
+	if (!bAtResetFlow && prAdapter->prGlueInfo->prP2PDevInfo) {
+		struct net_device *dev = prAdapter->prGlueInfo->prDevHandler;
+
+		bl_role_quiesce(wiphy_priv(dev->ieee80211_ptr->wiphy));
+	}
 	wlanOffUninitNicModule(prAdapter, bAtResetFlow);
 
 	return u4Status;
@@ -1253,6 +1288,8 @@ uint32_t wlanCheckWifiFunc(IN struct ADAPTER *prAdapter,
 
 			break;
 		} else if (fgTimeout) {
+			if (fgRdyChk)
+				bl8000_wlan_fail(BL_WLAN_FW_READY, -ETIMEDOUT);
 			HAL_WIFI_FUNC_GET_STATUS(prAdapter, u4Result);
 			DBGLOG(INIT, ERROR,
 			       "Waiting for %s: Timeout, Status=0x%08x\n",
@@ -2677,22 +2714,34 @@ uint32_t wlanSetChipEcoInfo(IN struct ADAPTER *prAdapter)
 {
 	uint32_t hw_version = 0, sw_version = 0;
 	struct mt66xx_chip_info *prChipInfo = prAdapter->chip_info;
-	uint32_t chip_id = prChipInfo->chip_id;
-	/* WLAN_STATUS status; */
-	uint32_t u4Status = WLAN_STATUS_SUCCESS;
 
 	DEBUGFUNC("wlanSetChipEcoInfo.\n");
 
+	if (mt6877_emi_wlan_faulted())
+		return WLAN_STATUS_FAILURE;
+	/* EEA +1ca74/+1ca9c and +1cab4/+1cadc: the two fixed version
+	 * registers have an in-band read and a direct fallback. A failed
+	 * fallback cannot supply a valid ECO revision by default. */
 	if (wlanAccessRegister(prAdapter,
 	    prChipInfo->top_hvr, &hw_version, 0, 0) !=
 	    WLAN_STATUS_SUCCESS) {
-		HAL_MCR_RD(prAdapter, prChipInfo->top_hvr, &hw_version);
+		if (mt6877_emi_wlan_faulted() || prAdapter->rAcpiState == ACPI_STATE_D3 ||
+		    !kalDevRegRead(prAdapter->prGlueInfo, prChipInfo->top_hvr,
+				   &hw_version))
+			return WLAN_STATUS_FAILURE;
 	}
+	if (mt6877_emi_wlan_faulted())
+		return WLAN_STATUS_FAILURE;
 	if (wlanAccessRegister(prAdapter,
 	    prChipInfo->top_fvr, &sw_version, 0, 0) !=
 	    WLAN_STATUS_SUCCESS) {
-		HAL_MCR_RD(prAdapter, prChipInfo->top_fvr, &sw_version);
+		if (mt6877_emi_wlan_faulted() || prAdapter->rAcpiState == ACPI_STATE_D3 ||
+		    !kalDevRegRead(prAdapter->prGlueInfo, prChipInfo->top_fvr,
+				   &sw_version))
+			return WLAN_STATUS_FAILURE;
 	}
+	if (mt6877_emi_wlan_faulted() || hw_version == U32_MAX || sw_version == U32_MAX)
+		return WLAN_STATUS_FAILURE;
 	/* success */
 	nicSetChipHwVer((uint8_t)(GET_HW_VER(hw_version) & 0xFF));
 	nicSetChipFactoryVer((uint8_t)((GET_HW_VER(hw_version) >> 8) &
@@ -2704,10 +2753,10 @@ uint32_t wlanSetChipEcoInfo(IN struct ADAPTER *prAdapter)
 
 	DBGLOG(INIT, INFO,
 	       "Chip ID[%04X] Version[E%u] HW[0x%08x] SW[0x%08x]\n",
-	       chip_id, prAdapter->chip_info->eco_ver, hw_version,
+	       prChipInfo->chip_id, prAdapter->chip_info->eco_ver, hw_version,
 	       sw_version);
 
-	return u4Status;
+	return WLAN_STATUS_SUCCESS;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -2724,6 +2773,10 @@ uint32_t wlanSetChipEcoInfo(IN struct ADAPTER *prAdapter)
  *         WLAN_STATUS_FAILURE
  */
 /*----------------------------------------------------------------------------*/
+static void bl8000_wlan_access_tx_snapshot(struct ADAPTER *ad,
+					   const char *point,
+					   uint8_t seq, uint8_t set_query);
+
 uint32_t wlanAccessRegister(IN struct ADAPTER *prAdapter,
 			    IN uint32_t u4Addr, IN uint32_t *pru4Result,
 			    IN uint32_t u4Data,
@@ -2732,9 +2785,9 @@ uint32_t wlanAccessRegister(IN struct ADAPTER *prAdapter,
 	struct mt66xx_chip_info *prChipInfo;
 	struct CMD_INFO *prCmdInfo;
 	struct INIT_WIFI_EVENT *prInitEvent;
-	struct INIT_CMD_ACCESS_REG *prInitCmdAccessReg;
+	struct INIT_CMD_ACCESS_REG *prInitCmdAccessReg = NULL;
 	struct INIT_EVENT_ACCESS_REG *prInitEventAccessReg;
-	uint8_t ucTC, ucCmdSeqNum;
+	uint8_t ucTC, ucCmdSeqNum = 0;
 	uint16_t cmd_size;
 	uint8_t *aucBuffer;
 	uint32_t u4EventSize;
@@ -2744,6 +2797,8 @@ uint32_t wlanAccessRegister(IN struct ADAPTER *prAdapter,
 	prChipInfo = prAdapter->chip_info;
 
 	DEBUGFUNC("wlanAccessRegister");
+	if (ucSetQuery > 1 || (!ucSetQuery && !pru4Result))
+		return WLAN_STATUS_FAILURE;
 
 	/* 1. Allocate CMD Info Packet and its Buffer. */
 	cmd_size = sizeof(struct INIT_HIF_TX_HEADER) +
@@ -2785,6 +2840,10 @@ uint32_t wlanAccessRegister(IN struct ADAPTER *prAdapter,
 			TRUE, 0, S2D_INDEX_CMD_H2N);
 
 	/* 5. Setup CMD_ACCESS_REG */
+	if (!prInitCmdAccessReg) {
+		u4Status = WLAN_STATUS_FAILURE;
+		goto exit;
+	}
 	prInitCmdAccessReg->ucSetQuery = ucSetQuery;
 	prInitCmdAccessReg->u4Address = u4Addr;
 	prInitCmdAccessReg->u4Data = u4Data;
@@ -2814,6 +2873,8 @@ uint32_t wlanAccessRegister(IN struct ADAPTER *prAdapter,
 			       "Fail to transmit image download command\n");
 			goto exit;
 		}
+		bl8000_wlan_access_tx_snapshot(prAdapter, "published",
+					       ucCmdSeqNum, ucSetQuery);
 
 		break;
 	};
@@ -2821,27 +2882,23 @@ uint32_t wlanAccessRegister(IN struct ADAPTER *prAdapter,
 	/* 7. Wait for INIT_EVENT_ID_CMD_RESULT */
 	u4Status = wlanAccessRegisterStatus(prAdapter, ucCmdSeqNum, ucSetQuery,
 					    aucBuffer, u4EventSize);
+	if (u4Status != WLAN_STATUS_SUCCESS)
+		goto exit;
 	if (ucSetQuery == 0) {
 		prInitEvent = (struct INIT_WIFI_EVENT *)
 			(aucBuffer + prChipInfo->init_evt_rxd_size);
 		prInitEventAccessReg = (struct INIT_EVENT_ACCESS_REG *)
 			prInitEvent->aucBuffer;
 
-		if (!prInitEventAccessReg) {
-			DBGLOG(INIT, ERROR,
-			"prInitEventAccessReg == NULL\n");
+		if (prInitEventAccessReg->u4Address != u4Addr) {
 			u4Status = WLAN_STATUS_FAILURE;
 			goto exit;
 		}
-
-		if (prInitEventAccessReg->u4Address != u4Addr) {
-			DBGLOG(INIT, ERROR,
-			       "Event reports address incorrect. 0x%08x, 0x%08x.\n",
-			       u4Addr, prInitEventAccessReg->u4Address);
-			u4Status = WLAN_STATUS_FAILURE;
-		}
 		*pru4Result = prInitEventAccessReg->u4Data;
 	}
+	/* Only a fully parsed in-band reply qualifies. The direct ECO
+	 * fallback and a command merely queued do not reach this point. */
+	bl8000_wlan_access_tx_snapshot(prAdapter, "reply", ucCmdSeqNum, ucSetQuery);
 
 exit:
 	/* 8. Free CMD Info Packet. */
@@ -2850,6 +2907,73 @@ exit:
 	kalMemFree(aucBuffer, PHY_MEM_TYPE, u4EventSize);
 
 	return u4Status;
+}
+
+/* Init register commands use nicTxInitCmd()/kalDevPortWrite(), which publishes
+ * on the hardware TX ring. Keep this separate from SW_WFDMA's four-slot ring
+ * indices: those counters do not describe the init command's hardware ring.
+ */
+static void bl8000_wlan_access_tx_snapshot(struct ADAPTER *ad,
+					   const char *point,
+					   uint8_t seq, uint8_t set_query)
+{
+	struct mt66xx_chip_info *chip = ad->chip_info;
+	struct GL_HIF_INFO *hif = &ad->prGlueInfo->rHifInfo;
+	uint16_t port = chip->u2TxInitCmdPort;
+	struct RTMP_TX_RING *tx;
+	struct TXD_STRUCT *desc = NULL;
+	struct RTMP_DMACB *cell;
+	uint32_t hw_base = ~0U, hw_count = ~0U, hw_ext = ~0U;
+	uint32_t hw_cidx = ~0U, hw_didx = ~0U, hw_glo = ~0U;
+	uint32_t hw_int = ~0U, desc_idx = 0;
+	uint32_t glo_addr = CONNAC2X_WPDMA_GLO_CFG(
+		ad->chip_info->bus_info->host_dma0_base);
+	uint32_t int_addr = ad->chip_info->bus_info->host_int_status_addr;
+	int base_ok, count_ok, ext_ok, cidx_ok, didx_ok, glo_ok, int_ok;
+
+	if (port >= ARRAY_SIZE(hif->TxRing))
+		return;
+	tx = &hif->TxRing[port];
+	base_ok = kalDevRegRead(ad->prGlueInfo, tx->hw_desc_base, &hw_base);
+	count_ok = kalDevRegRead(ad->prGlueInfo, tx->hw_cnt_addr, &hw_count);
+	ext_ok = tx->hw_desc_base_ext ?
+		kalDevRegRead(ad->prGlueInfo, tx->hw_desc_base_ext, &hw_ext) : 0;
+	cidx_ok = kalDevRegRead(ad->prGlueInfo, tx->hw_cidx_addr, &hw_cidx);
+	didx_ok = kalDevRegRead(ad->prGlueInfo, tx->hw_didx_addr, &hw_didx);
+	glo_ok = kalDevRegRead(ad->prGlueInfo, glo_addr, &hw_glo);
+	int_ok = kalDevRegRead(ad->prGlueInfo, int_addr, &hw_int);
+	if (tx->TxCpuIdx < TX_RING_SIZE) {
+		desc_idx = (tx->TxCpuIdx + TX_RING_SIZE - 1) % TX_RING_SIZE;
+		cell = &tx->Cell[desc_idx];
+		desc = (struct TXD_STRUCT *)cell->AllocVa;
+	}
+	/* Bounded bench record from the same r10 samples. Never copy a
+	 * DMA address, a descriptor or a register dump to the archive. */
+	pr_info("BL8000 Wi-Fi DMA: point=%s seq=%u set_query=%u port=%u "
+		"cidx=%d didx=%d idx=%d done=%d base_match=%d count_match=%d bus_failed=%u\n",
+		point, seq, set_query, port,
+		cidx_ok && hw_cidx < TX_RING_SIZE ? (int)hw_cidx : -1,
+		didx_ok && hw_didx < TX_RING_SIZE ? (int)hw_didx : -1,
+		desc ? (int)desc_idx : -1, desc ? (int)desc->DMADONE : -1,
+		base_ok ? hw_base == tx->Cell[0].AllocPa : -1,
+		count_ok ? (hw_count & 0xfff) == TX_RING_SIZE : -1,
+		fgIsBusAccessFailed);
+	pr_err("BL8000 Wi-Fi access TX %s: seq=%u set_query=%u port=%u txcpu=%u used=%u hw_base=%#x/%u:%#x hw_count=%#x/%u:%#x hw_ext=%#x/%u:%#x hw_cidx=%#x/%u:%#x hw_didx=%#x/%u:%#x wpdma_glo=%#x/%u:%#x host_int=%#x/%u:%#x alloc_pa=%#llx desc_idx=%u bus_failed=%u\n",
+	       point, seq, set_query, port, tx->TxCpuIdx, tx->u4UsedCnt,
+	       tx->hw_desc_base, base_ok, hw_base,
+	       tx->hw_cnt_addr, count_ok, hw_count,
+	       tx->hw_desc_base_ext, ext_ok, hw_ext,
+	       tx->hw_cidx_addr, cidx_ok, hw_cidx, tx->hw_didx_addr, didx_ok,
+	       hw_didx, glo_addr, glo_ok, hw_glo, int_addr, int_ok, hw_int,
+	       (unsigned long long)tx->Cell[0].AllocPa,
+	       desc_idx, fgIsBusAccessFailed);
+	if (desc)
+		pr_err("BL8000 Wi-Fi access TX descriptor: seq=%u idx=%u sdp0=%#x sdl0=%u last0=%u done=%u sdp1=%#x sdl1=%u last1=%u ext0=%#x ext1=%#x packet_pa=%#llx\n",
+		       seq, desc_idx, desc->SDPtr0, desc->SDLen0,
+		       desc->LastSec0, desc->DMADONE, desc->SDPtr1,
+		       desc->SDLen1, desc->LastSec1, desc->SDPtr0Ext,
+		       desc->SDPtr1Ext,
+		       (unsigned long long)tx->Cell[desc_idx].PacketPa);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -2872,7 +2996,7 @@ uint32_t wlanAccessRegisterStatus(IN struct ADAPTER *prAdapter,
 {
 	struct mt66xx_chip_info *prChipInfo;
 	struct INIT_WIFI_EVENT *prInitEvent;
-	uint32_t u4RxPktLength;
+	uint32_t u4RxPktLength = 0;
 	uint32_t u4Status = WLAN_STATUS_SUCCESS;
 	uint8_t ucPortIdx = IMG_DL_STATUS_PORT_IDX;
 
@@ -2885,10 +3009,32 @@ uint32_t wlanAccessRegisterStatus(IN struct ADAPTER *prAdapter,
 			u4Status = WLAN_STATUS_FAILURE;
 		} else if (nicRxWaitResponse(prAdapter, ucPortIdx, prEvent,
 		    u4EventLen, &u4RxPktLength) != WLAN_STATUS_SUCCESS) {
+			struct SW_WFDMA_INFO *sw =
+				&prAdapter->chip_info->bus_info->rSwWfdmaInfo;
+
+			if (mt6877_emi_wlan_faulted()) {
+				bl8000_wlan_access_tx_snapshot(prAdapter, "fault",
+							       ucCmdSeqNum, ucSetQuery);
+				return WLAN_STATUS_FAILURE;
+			}
+			bl8000_wlan_access_tx_snapshot(prAdapter, "timeout",
+						       ucCmdSeqNum, ucSetQuery);
+			pr_err("BL8000 Wi-Fi access response timeout: seq=%u set_query=%u event_len=%u rx_len=%u sw_enabled=%u port=%u offset=%#x cidx=%u didx=%u ccif=%#x/%u\n",
+			       ucCmdSeqNum, ucSetQuery, u4EventLen, u4RxPktLength,
+			       READ_ONCE(sw->fgIsEnSwWfdma),
+			       READ_ONCE(sw->u4PortIdx), READ_ONCE(sw->u4EmiOffset),
+			       READ_ONCE(sw->u4CpuIdx), READ_ONCE(sw->u4DmaIdx),
+			       READ_ONCE(sw->u4CcifTchnumAddr),
+			       READ_ONCE(sw->u4CcifChlNum));
 			glSetRstReason(RST_ACCESS_REG_FAIL);
 			GL_RESET_TRIGGER(prAdapter,
 					 RST_FLAG_DO_CORE_DUMP |
 					 RST_FLAG_PREVENT_POWER_OFF);
+			u4Status = WLAN_STATUS_FAILURE;
+		} else if (u4RxPktLength < prChipInfo->init_evt_rxd_size +
+			   sizeof(struct INIT_WIFI_EVENT) +
+			   (ucSetQuery ? sizeof(struct INIT_EVENT_CMD_RESULT) :
+			    sizeof(struct INIT_EVENT_ACCESS_REG))) {
 			u4Status = WLAN_STATUS_FAILURE;
 		} else {
 			prInitEvent = (struct INIT_WIFI_EVENT *)
@@ -2953,7 +3099,7 @@ uint32_t wlanProcessQueuedSwRfb(IN struct ADAPTER
 			prStaRec = cnmGetStaRecByIndex(prAdapter,
 						       prSwRfb->ucStaRecIdx);
 			if (prStaRec && IS_STA_IN_AIS(prStaRec)) {
-#if ARP_MONITER_ENABLE
+#if defined(ARP_MONITER_ENABLE) && ARP_MONITER_ENABLE
 				qmHandleRxArpPackets(prAdapter, prSwRfb);
 #endif
 			}
@@ -3810,6 +3956,7 @@ uint32_t wlanLoadManufactureData(IN struct ADAPTER
 	 * board record only; a padded default or a truncated record is
 	 * not a calibration source. */
 	struct CMD_NVRAM_FRAGMENT *cmd;
+	struct bl8000_wlan_cal_status cal;
 	const u8 *raw = g_aucNvram;
 	const u32 prefix = offsetof(struct WIFI_CFG_PARAM_STRUCT, ucTypeID0);
 	u32 off = prefix, origin = 0, limit, bytes, next, ret;
@@ -3823,9 +3970,13 @@ uint32_t wlanLoadManufactureData(IN struct ADAPTER
 	    wlanNvramGetState() != NVRAM_STATE_READY ||
 	    (const void *)prRegInfo->prNvramSettings != raw)
 		return WLAN_STATUS_INVALID_DATA;
-	limit = prefix + get_unaligned_le16(raw + prefix + 4);
-	if (raw[prefix] || limit <= prefix || limit > BL8000_WLAN_CAL_BYTES)
-		return WLAN_STATUS_INVALID_LENGTH;
+	/* +1c1e4..+1c204 follows complete TLVs to the zero header. Never
+	 * assume that the separate FEM control length delimits this walk.
+	 * Check the whole chain before queueing even the first command.
+	 */
+	if (bl8000_wlan_cal_check(raw, BL8000_WLAN_CAL_BYTES, &cal))
+		return WLAN_STATUS_INVALID_DATA;
+	limit = cal.end;
 
 	prAdapter->rVerInfo.u2Part1CfgOwnVersion = prRegInfo->prNvramSettings->u2Part1OwnVersion;
 	prAdapter->rVerInfo.u2Part1CfgPeerVersion = prRegInfo->prNvramSettings->u2Part1PeerVersion;
@@ -3864,9 +4015,9 @@ uint32_t wlanLoadManufactureData(IN struct ADAPTER
 			goto out;
 		}
 		origin = off = next;
-		if (off > MAX_CFG_FILE_WIFI_REC_SIZE - 3)
+		if (off > BL8000_WLAN_CAL_BYTES - 3)
 			goto out;
-		if (!raw[off] && !raw[off + 1] && !raw[off + 2]) {
+		if (off == limit && !raw[off] && !raw[off + 1] && !raw[off + 2]) {
 			wlanNvramSetState(NVRAM_STATE_SEND_TO_FW);
 			ret = WLAN_STATUS_SUCCESS;
 			break;
@@ -4165,6 +4316,7 @@ uint32_t wlanQueryNicCapabilityV2(IN struct ADAPTER *prAdapter)
 		prCmdInfo = cmdBufAllocateCmdInfo(prAdapter,
 			prChipInfo->u2CmdTxHdrSize);
 		if (!prCmdInfo) {
+			bl8000_wlan_fail(BL_WLAN_CAP_TX, -ENOMEM);
 			DBGLOG(INIT, ERROR,
 			       "Allocate CMD_INFO_T ==> FAILED.\n");
 			return WLAN_STATUS_FAILURE;
@@ -4193,8 +4345,10 @@ uint32_t wlanQueryNicCapabilityV2(IN struct ADAPTER *prAdapter)
 
 		status = wlanSendCommand(prAdapter, prCmdInfo);
 		cmdBufFreeCmdInfo(prAdapter, prCmdInfo);
-		if (status != WLAN_STATUS_PENDING && status != WLAN_STATUS_SUCCESS)
+		if (status != WLAN_STATUS_PENDING && status != WLAN_STATUS_SUCCESS) {
+			bl8000_wlan_fail(BL_WLAN_CAP_TX, -EIO);
 			return WLAN_STATUS_FAILURE;
+		}
 
 		/*
 		 * receive nic_capability_v2 event
@@ -4204,6 +4358,7 @@ uint32_t wlanQueryNicCapabilityV2(IN struct ADAPTER *prAdapter)
 		prEventBuff = cnmMemAlloc(prAdapter, RAM_TYPE_BUF,
 					  CFG_RX_MAX_PKT_SIZE);
 		if (!prEventBuff) {
+			bl8000_wlan_fail(BL_WLAN_CAP_RX, -ENOMEM);
 			DBGLOG(INIT, WARN, "%s: event buffer alloc failed!\n",
 			       __func__);
 			return WLAN_STATUS_FAILURE;
@@ -4225,14 +4380,20 @@ uint32_t wlanQueryNicCapabilityV2(IN struct ADAPTER *prAdapter)
 				/* free event buffer */
 				cnmMemFree(prAdapter, prEventBuff);
 
+				bl8000_wlan_fail(BL_WLAN_CAP_RX, -EIO);
 				return WLAN_STATUS_FAILURE;
 			}
 
 			if (CHECK_FOR_TIMEOUT(kalGetTimeTick(), u4Time,
-				MSEC_TO_SYSTIME(3000)) ||
-			    u4RxPktLength > CFG_RX_MAX_PKT_SIZE ||
+				MSEC_TO_SYSTIME(3000))) {
+				cnmMemFree(prAdapter, prEventBuff);
+				bl8000_wlan_fail(BL_WLAN_CAP_RX, -ETIMEDOUT);
+				return WLAN_STATUS_FAILURE;
+			}
+			if (u4RxPktLength > CFG_RX_MAX_PKT_SIZE ||
 			    u4RxPktLength < prChipInfo->rxd_size + sizeof(*prEvent)) {
 				cnmMemFree(prAdapter, prEventBuff);
+				bl8000_wlan_fail(BL_WLAN_CAP_FORMAT, -EMSGSIZE);
 				return WLAN_STATUS_FAILURE;
 			}
 
@@ -4433,9 +4594,18 @@ void wlanInitFeatureOption(IN struct ADAPTER *prAdapter)
 	prWifiVar->ucStaVht = (uint8_t) 1; /* +199f4 */
 	if (fgEfuseCtrlAxOn == 1) {
 		prWifiVar->ucStaHe = (uint8_t) 1; /* +19a1c */
+		prWifiVar->ucApHe = 1; /* +19a34 */
+		prWifiVar->ucP2pGoHe = 1; /* +19a4c */
+		prWifiVar->ucP2pGcHe = 1; /* +19a64 */
 		prWifiVar->ucApSelAxWeight = (uint8_t) 0; /* +19a7c */
 		prWifiVar->ucApSelAxScoreDiv = (uint8_t) 1; /* +19a94 */
 	}
+	prWifiVar->ucApHt = 1; /* +19aac */
+	prWifiVar->ucApVht = 1; /* +19ac4 */
+	prWifiVar->ucP2pGoHt = 1; /* +19adc */
+	prWifiVar->ucP2pGoVht = 1; /* +19af4 */
+	prWifiVar->ucP2pGcHt = 1; /* +19b0c */
+	prWifiVar->ucP2pGcVht = 1; /* +19b24 */
 	prWifiVar->ucAmpduRx = (uint8_t) 1; /* +19b3c */
 	prWifiVar->ucAmpduTx = (uint8_t) 1; /* +19b54 */
 	prWifiVar->ucAmsduInAmpduRx = (uint8_t) 1; /* +19b6c */
@@ -4447,6 +4617,8 @@ void wlanInitFeatureOption(IN struct ADAPTER *prAdapter)
 	prWifiVar->ucTspec = (uint8_t) 0; /* +19bfc */
 	prWifiVar->ucUapsd = (uint8_t) 1; /* +19c14 */
 	prWifiVar->ucStaUapsd = (uint8_t) 0; /* +19c2c */
+	prWifiVar->ucApUapsd = 0; /* +19c44 */
+	prWifiVar->ucP2pUapsd = 1; /* +19c5c */
 	prWifiVar->ucTxShortGI = (uint8_t) 1; /* +19ca8 */
 	prWifiVar->ucRxShortGI = (uint8_t) 1; /* +19cc0 */
 	prWifiVar->ucTxLdpc = (uint8_t) 1; /* +19cd8 */
@@ -4488,7 +4660,16 @@ void wlanInitFeatureOption(IN struct ADAPTER *prAdapter)
 	prWifiVar->ucStaBandwidth = (uint8_t) 3; /* +1a0e8 */
 	prWifiVar->ucSta2gBandwidth = (uint8_t) 0; /* +1a100 */
 	prWifiVar->ucSta5gBandwidth = (uint8_t) 3; /* +1a118 */
+	prWifiVar->ucP2p2gBandwidth = MAX_BW_20MHZ; /* +1a148 */
+	prWifiVar->ucP2p5gBandwidth = MAX_BW_80MHZ; /* +1a160 */
+	prWifiVar->ucApBandwidth = MAX_BW_160MHZ; /* +1a190 */
+	prWifiVar->ucAp2gBandwidth = MAX_BW_20MHZ; /* +1a1a8 */
+	prWifiVar->ucAp5gBandwidth = MAX_BW_80MHZ; /* +1a1c0 */
 	prWifiVar->ucNSS = (uint8_t) 2; /* +1a220 */
+	prWifiVar->ucAp5gNSS = 2; /* +1a250 */
+	prWifiVar->ucAp2gNSS = 2; /* +1a268 */
+	prWifiVar->ucGo5gNSS = 2; /* +1a298 */
+	prWifiVar->ucGo2gNSS = 2; /* +1a2b0 */
 	prWifiVar->ucRxMaxMpduLen = (uint8_t) 0; /* +1a2c8 */
 	prWifiVar->ucRxQuotaInfoEn = (uint8_t) 1; /* +1a2e0 */
 	prWifiVar->u4TxMaxAmsduInAmpduLen = 8192; /* +1a2f8 */
@@ -4873,6 +5054,8 @@ struct wiphy *wlanGetWiphy(void)
 struct net_device *wlanGetNetDev(IN struct GLUE_INFO *prGlueInfo,
 	IN uint8_t ucBssIndex)
 {
+	if (prGlueInfo && bl_role_bss(prGlueInfo, ucBssIndex))
+		return prGlueInfo->prDevHandler;
 	if (!prGlueInfo || ucBssIndex >= KAL_AIS_NUM || !gprWdev[ucBssIndex])
 		return NULL;
 	return gprWdev[ucBssIndex]->netdev;
@@ -5112,4 +5295,10 @@ void wlanReleasePendingCmdById(struct ADAPTER *prAdapter, uint8_t ucCid)
 	}
 
 	KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_PENDING);
+}
+
+void wlanReleasePendingCMDbyBssIdx(IN struct ADAPTER
+				   *prAdapter, IN uint8_t ucBssIndex)
+{
+
 }

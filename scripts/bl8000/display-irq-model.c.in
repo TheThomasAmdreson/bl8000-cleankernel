@@ -1,0 +1,464 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Host-only. The interrupt action and complete start/stop path are
+ * compiled from the driver. Fake W0C, GIC, input registers and time. */
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+
+#ifndef ESHUTDOWN
+#define ESHUTDOWN 108
+#endif
+#ifndef ENOLINK
+#define ENOLINK 67
+#endif
+#define EPROBE_DEFER 517
+#define CONFIG_BL8000_DSI_BLANK 1
+#define CONFIG_DRM_BL8000_NATIVE 1
+#define IS_ENABLED(x) (x)
+#define IS_ERR_OR_NULL(x) (!(x))
+#define __iomem
+#define U32_MAX UINT32_MAX
+#define BIT(x) (1U << (x))
+#define NSEC_PER_USEC 1000ULL
+#define NSEC_PER_SEC 1000000000UL
+#define DIV_ROUND_CLOSEST(x,d) (((x) + (d) / 2) / (d))
+#define min_t(t,x,y) ((t)(x) < (t)(y) ? (t)(x) : (t)(y))
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define BUILD_BUG_ON(x) _Static_assert(!(x), "build bug")
+#define PAGE_SIZE 4096U
+#define SZ_4K 4096U
+#define scnprintf snprintf
+#define pr_err(...) do {} while (0)
+#define DEFINE_MUTEX(n) int n
+#define DEFINE_RAW_SPINLOCK(n) int n
+#define DECLARE_WAIT_QUEUE_HEAD(n) int n
+#define lockdep_assert_held(m) assert(*(m) == 1)
+#define mutex_lock(m) do { assert(!*(m)); *(m) = 1; } while (0)
+#define mutex_trylock(m) (*(m) ? 0 : (*(m) = 1))
+#define mutex_unlock(m) do { assert(*(m)); *(m) = 0; } while (0)
+#define raw_spin_lock_irqsave(p, flags) do { mutex_lock(p); (flags) = 42; } while (0)
+#define raw_spin_unlock_irqrestore(p, flags) do { assert((flags) == 42); mutex_unlock(p); } while (0)
+#define wake_up_all(p) do { assert(!bl_irq_lock); ++*(p); } while (0)
+#define msecs_to_jiffies(v) (v)
+#define wait_event_timeout(q, cond, limit) ({ \
+	unsigned ms = (limit); \
+	while (!(cond) && ms > 0) { tick(); ms--; } \
+	(cond) ? 1 : 0; })
+#define __ATTR_RO(n) { .show = n##_show }
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int irqreturn_t;
+struct regmap { int unused; };
+struct kobject { int unused; };
+struct kobj_attribute {
+	ssize_t (*show)(struct kobject *, struct kobj_attribute *, char *);
+};
+static struct regmap gpio;
+static u32 dsi[1024], rdma[1024];
+static u64 now;
+static unsigned reads, writes, actions;
+static bool stuck, no_write, no_restore, dead, rails, busy;
+static int gpio_level;
+static int mode;
+
+enum scenario {
+	GOOD, EARLY_REG, NO_IRQ, STOP_DURING_WAIT, WRONG_HZ, BAD_WAKE,
+	BAD_IRQ, BAD_ENABLE, BAD_NODE, BAD_SPI, BAD_TYPE, BAD_CHIP,
+	FAIL_REQUEST, NOT_CLOCKED_AFTER_CLAIM, LOST_ENABLE, RACE_MASK,
+	REASSERT, NO_READY, BAD_IRQ_PARENT
+};
+
+/* PANEL */
+/* LINK */
+#define REG(arr, off) ((arr)[(off) / 4])
+#define STATUS REG(dsi, DSI_INTSTA)
+#define MASK REG(dsi, 8)
+static int bl8000_display_ready(void) { return dead ? -ENOLINK : 0; }
+static int bl8000_display_clocked(void) { return bl8000_display_ready(); }
+static int check_rails(struct bl8000_link *l) { return rails ? 0 : -ENOLINK; }
+static u32 readl(void *reg)
+{
+	assert(!dead);
+	reads++;
+	return *(u32 *)reg;
+}
+static void writel(u32 val, void *reg)
+{
+	assert(!dead && actions == 1);
+	writes++;
+	if (reg == &STATUS) {
+		assert(val == ~BIT(4));
+		if (!stuck)
+			STATUS &= val;
+	} else {
+		assert(reg == &MASK);
+		assert(!((MASK ^ val) & ~BIT(4)));
+		if (!((no_write && (val & BIT(4))) || (no_restore && !(val & BIT(4)))))
+			MASK = val;
+	}
+}
+/* SNAPSHOT */
+/* RATE */
+
+/* Physical interrupt 345. Exercise a different Linux IRQ number. */
+enum { IRQ_TYPE_LEVEL_HIGH = 4, IRQ_NONE = 0, IRQ_HANDLED = 1,
+       IRQF_NO_THREAD = 0x10000, VIRQ = 129 };
+struct device_node { int refs; };
+struct resource { u32 start, size; };
+#define resource_size(r) ((r)->size)
+struct of_phandle_args { struct device_node *np; u32 args_count, args[3]; };
+struct irq_domain { int unused; };
+struct irq_data { struct irq_domain *domain; u32 hwirq; };
+static struct device_node dev, gic;
+static struct irq_domain domain;
+static struct irq_data data;
+static bool of_machine_is_compatible(const char *s)
+{
+	assert(!strcmp(s,"mediatek,MT6877"));
+	return mode != BAD_NODE;
+}
+static struct device_node *of_find_compatible_node(void *a, void *b, const char *s)
+{
+	assert(!strcmp(s,"mediatek,mt6877-dsi")); dev.refs++; return &dev;
+}
+static void of_node_put(struct device_node *p) { assert(p->refs == 1); p->refs--; }
+static bool of_device_is_available(struct device_node *p) { return p == &dev; }
+static bool of_device_is_compatible(struct device_node *p, const char *s)
+{
+	if (p == &dev)
+		return !strcmp(s,"mediatek,dsi0");
+	return p == &gic && !strcmp(s,"arm,gic-v3") && mode != BAD_IRQ_PARENT;
+}
+static int of_address_to_resource(struct device_node *p, int i, struct resource *r)
+{
+	r->start = 0x14013000; r->size = 4096; return 0;
+}
+static int of_find_property(struct device_node *p, const char *s, void *len) { return 0; }
+static int of_property_count_u32_elems(struct device_node *p, const char *s) { return 3; }
+static int of_irq_parse_one(struct device_node *p, int index, struct of_phandle_args *a)
+{
+	*a = (struct of_phandle_args){&gic,3,{0,mode == BAD_SPI ? 314 : 313,4}};
+	gic.refs++;
+	return 0;
+}
+static struct irq_domain *irq_find_host(struct device_node *p) { return &domain; }
+static int irq_find_mapping(struct irq_domain *d, int n) { assert(n == 345); return 0; }
+static int irq_create_of_mapping(struct of_phandle_args *s) { return VIRQ; }
+static struct irq_data *irq_get_irq_data(int irq)
+{
+	assert(irq == VIRQ);
+	data = (struct irq_data){&domain, mode == BAD_CHIP ? 313 : 345};
+	return &data;
+}
+static int irqd_get_trigger_type(struct irq_data *d) { return mode == BAD_TYPE ? 1 : 4; }
+static bool irqd_is_per_cpu(struct irq_data *d) { return false; }
+static bool irqd_is_wakeup_set(struct irq_data *d) { return mode == BAD_WAKE; }
+static bool irqd_irq_disabled(struct irq_data *d) { return !actions; }
+static bool can_request_irq(int irq, int flags) { return mode != BAD_IRQ; }
+static irqreturn_t (*action)(int, void *);
+static void *cookie;
+static bool masked;
+static unsigned drains, attached, released;
+static void disable_irq_nosync(int irq) { assert(irq == VIRQ && !masked && actions); masked=true; }
+static void synchronize_irq(int irq)
+{
+	assert(irq == VIRQ && masked && !busy);
+	drains++;
+}
+static void enable_irq(int irq) { assert(irq == VIRQ && masked && actions); masked=false; }
+static int request_irq(int irq, irqreturn_t (*fn)(int,void *), int options,
+		       const char *name, void *arg)
+{
+	assert(!actions && irq == VIRQ && options == IRQF_NO_THREAD);
+	if (mode == FAIL_REQUEST)
+		return -EBUSY;
+	action = fn; cookie = arg; actions++; attached++;
+	masked = false;
+	if (mode == EARLY_REG)
+		assert(action(irq, cookie) == IRQ_HANDLED && masked);
+	if (mode == NOT_CLOCKED_AFTER_CLAIM)
+		dead = true;
+	if (mode == RACE_MASK)
+		MASK ^= 0x5000;
+	return 0;
+}
+static void free_irq(int irq, void *arg)
+{
+	assert(actions == 1 && masked && irq == VIRQ && arg == cookie && !busy && drains >= 2);
+	actions--; released++; cookie=NULL; action=NULL;
+}
+static u64 ktime_get_ns(void) { return now; }
+static void tick(void);
+
+/* FRAME */
+
+struct bl8000_panel_ops { int unused; };
+static const struct bl8000_panel_ops bl8000_active_ops = {0};
+static int check_stream(struct bl8000_link *l) { return 0; }
+static int bl8000_panel_display(enum bl8000_panel_id panel,
+			      const struct bl8000_panel_ops *ops, void *ctx, bool on)
+{
+	gpio_level++;
+	return 0;
+}
+/* BLANK */
+
+static u64 callback_seq;
+static unsigned int called;
+static bool in_callback;
+static void frame(void *arg, u64 seq)
+{
+	u64 before = ~(u64)0;
+
+	assert(arg == &lcd && !bl_irq_lock && !in_callback && busy && !(STATUS & BIT(4)));
+	in_callback = true;
+	assert(!bl8000_dsi_irq_seq(&before) && before != ~(u64)0 && before + 1 == seq);
+	callback_seq = seq;
+	called++;
+	in_callback = false;
+}
+static void inject(u64 delay, u32 bits)
+{
+	assert(action && !masked && !busy);
+	now += delay;
+	STATUS |= bits;
+	busy = true;
+	assert(action(VIRQ, cookie) == IRQ_HANDLED);
+	busy = false;
+}
+static void tick(void)
+{
+	assert(!bl_irq_lock);
+	if (mode == STOP_DURING_WAIT) {
+		assert(bl8000_dsi_irq_stop() == 0);
+		return;
+	}
+	if (mode == NO_IRQ)
+		return;
+	if (mode == REASSERT)
+		stuck = true;
+	if (mode == NO_READY)
+		dead = true;
+	inject(mode == WRONG_HZ ? 25000000 : bl_irq.period_ns, BIT(4));
+}
+static void init(int scenario, enum bl8000_panel_id panel, unsigned int hz, u32 enabled)
+{
+	assert(!actions && !busy && !dev.refs && !gic.refs);
+	memset(&bl_irq,0,sizeof(bl_irq));
+	memset(dsi,0,sizeof(dsi)); memset(rdma,0,sizeof(rdma));
+	mode = scenario; drains = 0; called = 0; writes = 0; reads = 0;
+	stuck = no_write = no_restore = dead = busy = false;
+	rails = true; now = 1; gpio_level = 0;
+	link_lock = refresh_lock = 0;
+	MASK = enabled;
+	REG(dsi,DSI_CON) = BIT(24);
+	REG(dsi,DSI_MODE) = 2;
+	REG(dsi,DSI_TXRX) = 0x1003c;
+	REG(dsi,DSI_PHY_LCCON) = 0x1f1f01;
+	REG(dsi,DSI_PS) = 0x2c050438;
+	REG(dsi,DSI_SIZE) = 0x099c0168;
+	REG(dsi,DSI_VM_CMD_CON) = 0x21;
+	REG(dsi,DSI_VSA) = 2; REG(dsi,DSI_VBP) = 38;
+	REG(dsi,DSI_VFP) = 40; REG(dsi,DSI_VACT) = 2460;
+	REG(dsi,DSI_HSA_WC) = 8; REG(dsi,DSI_HBP_WC) = 68; REG(dsi,DSI_HFP_WC) = 56;
+	STATUS = 0x80000790U;
+	REG(rdma,RDMA_GLOBAL_CON) = 1;
+	REG(rdma,RDMA_SIZE0) = 1080; REG(rdma,RDMA_SIZE1) = 2460;
+	REG(rdma,RDMA_INTSTA) = 0x67;
+	lcd = (struct bl8000_link){ .dsi = dsi, .rdma = rdma, .gpio = &gpio,
+		.panel = panel, .mode = bl8000_panel_get_mode(panel,hz),
+		.state = LINK_VIDEO_ONLY, .read_only = true, .mismatch = NO_DSI_ENABLE };
+	capture_timing(&lcd);
+	assert(lcd.sampled && lcd.mode);
+	REG(dsi,DSI_VFP) = lcd.mode->vfp;
+	rate.blocked=false;
+}
+static int start(void)
+{
+	return bl8000_dsi_irq_start(frame,&lcd);
+}
+static void no_owner(void)
+{
+	assert(!link_lock && !refresh_lock && !bl_irq_lock && !actions);
+	assert(!bl_irq.owned && !bl_irq.frame && !bl_irq.arg && !dev.refs && !gic.refs);
+	assert(!action && !cookie && attached == released);
+}
+
+static void qualify(unsigned int panel, unsigned int hz, u32 enabled)
+{
+	char status[PAGE_SIZE];
+	u64 before = ~(u64)0, after = ~(u64)0, period;
+	unsigned int seen, saved;
+
+	init(EARLY_REG,panel,hz,enabled);
+	assert(!start() && MASK == (enabled | BIT(4)));
+	assert(bl_irq.counts.primed == 3 && !(STATUS & BIT(4)));
+	assert(bl_irq.counts.stale == 2 && !called && !masked);
+	assert(!bl8000_dsi_irq_seq(&before) && before != ~(u64)0);
+	assert(bl8000_dsi_irq_wait(before,0,5) == -EINVAL);
+	assert(bl8000_dsi_irq_wait(before,5,5) == -EINVAL);
+	assert(bl8000_dsi_irq_wait(before,1,0) == -EINVAL);
+	assert(bl8000_dsi_irq_wait(before,1,251) == -EINVAL);
+	assert(bl8000_dsi_irq_wait(before+1,1,5) == -ESTALE);
+	assert(start() == -EBUSY && !gpio_level);
+	assert(!bl8000_dsi_screen(false) && !bl8000_dsi_screen(true));
+	assert(!gpio_level && bl_irq.counts.pwm_only == 2);
+	period = bl_irq.period_ns;
+	inject(0, BIT(5)|BIT(2));
+	assert(!called && bl_irq.counts.stale == 3);
+	assert(!bl8000_dsi_irq_wait(before,2,100));
+	assert(called == 2 && callback_seq == before + 2);
+	assert((STATUS & (BIT(2)|BIT(5))) == (BIT(2)|BIT(5)));
+	assert(!bl8000_dsi_irq_seq(&after) && after == callback_seq);
+	inject(2*period, BIT(4));
+	assert(bl_irq.counts.late == 1 && called == 3);
+	inject(period/8, BIT(4));
+	assert(bl_irq.counts.early == 1 && called == 3);
+	inject(period, BIT(4));
+	assert(called == 4);
+	seen = called;
+	saved = reads;
+	assert(dsi_irq_attr.show(NULL,NULL,status) > 0);
+	assert(strstr(status,"source=dsi0-frame state=active owned=1 active=1"));
+	assert(!strstr(status,"0x") && !strstr(status,"address") && reads == saved);
+	assert(!bl8000_dsi_irq_seq(&before) && before != ~(u64)0);
+	mode = NO_IRQ;
+	assert(bl8000_dsi_irq_wait(before,1,40) == -ETIMEDOUT);
+	assert(bl_irq.counts.timeouts == 1 && called == seen);
+	assert(!bl8000_dsi_irq_stop() && MASK == enabled);
+	no_owner();
+	assert(masked && !bl8000_dsi_irq_stop() && bl8000_dsi_irq_seq(&after) == -ESHUTDOWN);
+	mode=GOOD;
+	assert(!start());
+	assert(bl8000_dsi_irq_wait(before,1,50) == -ESTALE);
+	assert(!bl8000_dsi_irq_seq(&after) && after > before);
+	mode=STOP_DURING_WAIT;
+	assert(bl8000_dsi_irq_wait(after,1,50) == -ESHUTDOWN);
+	no_owner();
+}
+int main(void)
+{
+	static const unsigned int rates[] = {60,90,120};
+	static const u32 enables[] = {0,0x10,0x5000,0x5010};
+	static const int reject[] = {
+		BAD_IRQ, BAD_CHIP, BAD_NODE, BAD_WAKE, BAD_TYPE, BAD_SPI,
+		BAD_IRQ_PARENT, FAIL_REQUEST, NOT_CLOCKED_AFTER_CLAIM, RACE_MASK
+	};
+	u64 before = ~(u64)0;
+
+	for (unsigned int i=0; i<ARRAY_SIZE(rates); ++i)
+		for (unsigned int j=0; j<ARRAY_SIZE(enables); ++j) {
+			qualify(BL8000_PANEL_DJ,rates[i],enables[j]);
+			qualify(BL8000_PANEL_LS,rates[i],enables[j]);
+		}
+	for (unsigned int i=0; i<ARRAY_SIZE(reject); ++i) {
+		init(reject[i],BL8000_PANEL_DJ,120,0);
+		assert(start() < 0 && !writes && !called);
+		no_owner();
+	}
+	init(GOOD,BL8000_PANEL_DJ,120,BIT(5));
+	assert(start() == -EBUSY && MASK == BIT(5) && !writes);
+	{
+		char status[PAGE_SIZE];
+		unsigned int saved_reads = reads;
+		assert(dsi_irq_attr.show(NULL,NULL,status) > 0);
+		assert(strstr(status,"mask_valid=1 inten=20 outside=20 vm_start=0"));
+		assert(reads == saved_reads && !writes);
+	}
+	MASK = 0; REG(dsi,DSI_START) = DSI_VM_START;
+	assert(start() == -EBUSY && !writes);
+	assert(bl_irq.sampled && bl_irq.vm_start && !bl_irq.observed_mask);
+	REG(dsi,DSI_START) = 0; REG(dsi,DSI_MODE) = 0;
+	assert(start() == -ESTALE && !writes);
+	REG(dsi,DSI_MODE) = 2; rails = false;
+	assert(start() == -ENOLINK && !writes);
+	rails = true; rate.blocked = true;
+	assert(start() == -ENOLINK && !writes);
+	rate.blocked = false; STATUS |= BIT(12);
+	assert(start() == -EIO && !writes && (STATUS & BIT(12)));
+	no_owner();
+	init(NO_IRQ,BL8000_PANEL_DJ,120,0);
+	assert(start() == -ETIMEDOUT && !called && !MASK);
+	no_owner();
+	init(WRONG_HZ,BL8000_PANEL_DJ,120,0x5000);
+	assert(start() == -ETIMEDOUT && !called && MASK == 0x5000);
+	no_owner();
+	init(REASSERT,BL8000_PANEL_DJ,120,0);
+	assert(start() == -EIO && !called && !MASK && bl_irq.counts.stream_errors == 1);
+	no_owner();
+	init(NO_READY,BL8000_PANEL_DJ,120,0);
+	assert(start() == -ENOLINK && !called && masked && bl_irq.cleanup == -ENOLINK);
+	assert(start() == -ENOLINK);
+	no_owner();
+	init(BAD_ENABLE,BL8000_PANEL_DJ,120,0);
+	no_write = true;
+	assert(start() == -EIO && !called && !MASK);
+	no_owner();
+	init(GOOD,BL8000_PANEL_DJ,120,0);
+	assert(!start());
+	no_restore = true;
+	assert(bl8000_dsi_irq_stop() == -EIO && masked);
+	assert(bl8000_dsi_irq_stop() == -EIO && start() == -EIO);
+	no_owner();
+	init(GOOD,BL8000_PANEL_DJ,120,0);
+	assert(!start() && !bl8000_dsi_irq_seq(&before));
+	inject(0,BIT(4)|BIT(12));
+	assert(!called && masked && (STATUS & BIT(12)));
+	assert(bl8000_dsi_irq_wait(before,1,50) == -EIO);
+	assert(bl8000_dsi_irq_stop() == -EIO && !MASK && !bl_irq.cleanup);
+	no_owner();
+	init(GOOD,BL8000_PANEL_DJ,120,0);
+	assert(!start());
+	REG(rdma,RDMA_INTSTA) |= BIT(4);
+	inject(bl_irq.period_ns, BIT(4));
+	assert(!called && masked && bl8000_dsi_irq_seq(&before) == -EIO);
+	assert(bl8000_dsi_irq_stop() == -EIO && !bl_irq.cleanup);
+	no_owner();
+	init(LOST_ENABLE, BL8000_PANEL_DJ,120,0);
+	assert(!start());
+	MASK |= BIT(5);
+	inject(bl_irq.period_ns, BIT(4));
+	assert(!called && masked && bl8000_dsi_irq_seq(&before) == -ESTALE);
+	assert(bl8000_dsi_irq_stop() == -ESTALE && MASK == (BIT(4)|BIT(5)));
+	no_owner();
+	init(GOOD,BL8000_PANEL_DJ,120,0);
+	assert(!start());
+	REG(dsi,DSI_VFP)++;
+	inject(bl_irq.period_ns, BIT(4));
+	assert(!called && masked && bl8000_dsi_irq_seq(&before)==-ESTALE);
+	assert(bl8000_dsi_irq_stop() == -ESTALE && !bl_irq.cleanup);
+	no_owner();
+	init(GOOD,BL8000_PANEL_LS,90,0);
+	assert(!start());
+	for (unsigned i=0;i<3;i++)
+		inject(0,BIT(2));
+	assert(!called && masked && bl8000_dsi_irq_seq(&before) == -EPROTO);
+	assert(bl8000_dsi_irq_stop() == -EPROTO && !bl_irq.cleanup);
+	no_owner();
+	init(GOOD,BL8000_PANEL_LS,90,0);
+	assert(!start());
+	for (unsigned i=0;i<3;i++)
+		inject(1,BIT(4));
+	assert(!called && masked && bl8000_dsi_irq_seq(&before) == -ERANGE);
+	assert(bl8000_dsi_irq_stop() == -ERANGE && !bl_irq.cleanup);
+	no_owner();
+	init(GOOD,BL8000_PANEL_LS,120,0);
+	lcd.state=LINK_ON; lcd.read_only=false; lcd.mismatch=0;
+	lcd.boot.con=REG(dsi,DSI_CON)=BIT(1);
+	assert(!start());
+	assert(!bl8000_dsi_screen(false) && !gpio_level && lcd.state==LINK_ON);
+	assert(!bl8000_dsi_irq_stop());
+	assert(!bl8000_dsi_screen(false) && gpio_level==1 && lcd.state==LINK_OFF);
+	assert(start()==-ESTALE);
+	no_owner();
+	puts("DSI0 frame IRQ model: 24 handoffs, CRTC ordering, stale/pending frames, W0C, PM gates and teardown passed");
+	return 0;
+}

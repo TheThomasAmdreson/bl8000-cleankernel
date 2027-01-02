@@ -116,6 +116,11 @@
 #define SC_CACHE_INDEX_NUM		5
 
 /* P2P related definitions */
+/* Moved from p2p_fsm.h */
+#define WPS_ATTRI_MAX_LEN_DEVICE_NAME		32	/* 0x1011 */
+
+/* NOTE(Kevin): Shall <= 16 */
+#define P2P_GC_MAX_CACHED_SEC_DEV_TYPE_COUNT	8
 
 /* Define the argument of cnmStaFreeAllStaByNetwork when all station records
  * will be free. No one will be free
@@ -501,6 +506,21 @@ struct STA_RECORD {
 	 * P2P related fields
 	 *----------------------------------------------------------------------
 	 */
+	uint8_t u2DevNameLen;
+	uint8_t aucDevName[WPS_ATTRI_MAX_LEN_DEVICE_NAME];
+
+	uint8_t aucDevAddr[MAC_ADDR_LEN];	/* P2P Device Address */
+
+	uint16_t u2ConfigMethods;
+
+	uint8_t ucDeviceCap;
+
+	uint8_t ucSecondaryDevTypeCount;
+
+	struct DEVICE_TYPE rPrimaryDevTypeBE;
+
+	struct DEVICE_TYPE arSecondaryDevTypeBE[
+		P2P_GC_MAX_CACHED_SEC_DEV_TYPE_COUNT];
 
 	/*----------------------------------------------------------------------
 	 * QM related fields

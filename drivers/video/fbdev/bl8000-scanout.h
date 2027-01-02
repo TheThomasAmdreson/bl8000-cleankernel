@@ -28,6 +28,10 @@ void bl8000_scanout_init(struct kobject *dir,
 void bl8000_scanout_first_frame(void);
 void bl8000_touch_status_init(struct kobject *dir);
 unsigned int bl8000_scanout_slots(void);
+#ifdef CONFIG_DRM_BL8000_NATIVE
+unsigned int bl8000_native_rate_hz(void);
+phys_addr_t bl8000_rate_bank(void);
+#endif
 void bl8000_scanout_pace(unsigned int first, unsigned int last);
 
 /* A mode transaction owns the idle DRM pipe, PWM, console worker, link
@@ -41,6 +45,15 @@ int bl8000_rate_bandwidth(const struct bl8000_panel_mode *mode);
 int bl8000_rate_planes_begin(unsigned int hz);
 int bl8000_rate_planes_check(void);
 void bl8000_rate_planes_end(unsigned int hz);
+
+#if defined(CONFIG_DRM_BL8000_NATIVE) && defined(CONFIG_BACKLIGHT_BL8000) && \
+	defined(CONFIG_BL8000_DSI_BLANK)
+#define BL8000_PANEL_DCS
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+int bl8000_panel_pm_enter(bool *slept);
+int bl8000_panel_pm_exit(void);
+#endif
+#endif
 
 #ifdef CONFIG_BL8000_SYSTEM_SLEEP
 /* A retained scanout still needs MM. The mask records the observed

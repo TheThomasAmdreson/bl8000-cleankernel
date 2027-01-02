@@ -1,0 +1,243 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Host-only. All hardware operations are local counters. */
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint32_t u32;
+typedef uint8_t u8;
+typedef int atomic_t;
+struct ccci_plat_val { int unused; };
+struct notifier_block { int unused; };
+struct mutex { int unused; };
+struct delayed_work { int unused; };
+struct md1_rails { int changed; };
+struct clk { unsigned int count, puts; u32 sequence; bool completed; };
+#define BIT(n) (1U << (n))
+#define U32_MAX UINT32_MAX
+#define PWR_ON BIT(2)
+#define PWR_RST_B BIT(0)
+#define CONFIG_MTK_ECCCI_DRIVER 1
+/* SAMPLE */
+#include "clk-mt6877-md1-state.h"
+struct mt6877_md_power;
+#define WRITE_ONCE(dst, value) ((dst) = (value))
+#define smp_store_release(dst, value) (*(dst) = (value))
+#define lockdep_assert_held(ptr) ((void)(ptr))
+
+static unsigned int reads, sleeps, flight, top, rails;
+static const char *events;
+static struct mt6877_md1_observation observed(u32 seq, unsigned int bits)
+{
+	return (struct mt6877_md1_observation){
+		.primary = !!(bits & 4), .secondary = !!(bits & 2),
+		.control = bits & 1 ? PWR_ON | PWR_RST_B : 0,
+		.iso = bits & 1 ? 0 : 3, .sequence = seq, .completed = true,
+		.infra_ack = 0x80, .md_ack = 0x01010004,
+	};
+}
+
+static int mt6877_md1_pg_read(struct clk *gate, u32 owned_off,
+			      struct mt6877_md1_pg_sample *s)
+{
+	struct mt6877_md1_observation r;
+	char c;
+
+	assert(gate);
+	c = events[reads++];
+	assert(c);
+	*s = (struct mt6877_md1_pg_sample){ .label = "provider", .proof = "provider" };
+	switch (c) {
+	case '1': r = observed(gate->sequence, 7); break;
+	case '0': r = observed(gate->sequence, 0); break;
+	case 's': r = observed(gate->sequence, 2); break;
+	case 'a': r = observed(gate->sequence, 2); r.md_ack &= ~BIT(24); break;
+	case '?': r = observed(gate->sequence, 5); break;
+	case 'p': return -EAGAIN;
+	case '!': r = observed(gate->sequence, 7); r.primary = U32_MAX; break;
+	default: assert(false); return -EINVAL;
+	}
+	r.completed = gate->completed;
+	return mt6877_md1_decode(&r, owned_off, s);
+}
+
+static void usleep_range(int min, int max)
+{
+	assert(min > 0 && max <= 1000 && min <= max);
+	sleeps++;
+}
+
+#include "md1-pg.h"
+
+static int __clk_get_enable_count(struct clk *c) { return (int)c->count; }
+static void clk_disable_unprepare(struct clk *c)
+{
+	assert(c->count == 1 && !c->puts);
+	c->count--;
+	c->puts++;
+	c->sequence = mt6877_md1_next_off(c->sequence);
+	c->completed = true;
+}
+
+static int flight_mode_set_by_atf(struct mt6877_md_power *, bool);
+static int md1_top_unwind(struct mt6877_md_power *);
+static int md1_pmic_setting_off(struct md1_rails *);
+
+/* POLICY */
+
+static int flight_mode_set_by_atf(struct mt6877_md_power *p, bool on)
+{
+	assert(on && p->flight_owned && !p->gate_uncertain && !p->gate_held);
+	assert(!flight && !top && !rails);
+	flight++;
+	return 0;
+}
+
+static int md1_top_unwind(struct mt6877_md_power *p)
+{
+	assert(flight && !top && !rails);
+	p->top_owned = false;
+	top++;
+	return 0;
+}
+
+static int md1_pmic_setting_off(struct md1_rails *r)
+{
+	assert(flight && top && !rails);
+	r->changed = 0;
+	rails++;
+	return 0;
+}
+
+static void stream(const char *str)
+{
+	events = str;
+	reads = sleeps = 0;
+}
+
+static void qualify(void)
+{
+	struct mt6877_md1_pg_sample s;
+	struct mt6877_md1_observation r;
+	unsigned int i, mask;
+
+	assert(mt6877_md1_next_off(U32_MAX) == 1);
+	for (i = 0; i < 8; i++) {
+		r = observed(3, i);
+		if (i == 7) {
+			assert(!mt6877_md1_decode(&r, 0, &s) && s.on);
+			r.control &= ~PWR_RST_B;
+			assert(mt6877_md1_decode(&r, 0, &s) < 0 && !s.on);
+			r = observed(3, i);
+			r.iso = BIT(1);
+			assert(mt6877_md1_decode(&r, 0, &s) < 0 && !s.on);
+			continue;
+		}
+		if (i != 0 && i != 2) {
+			assert(mt6877_md1_decode(&r, 3, &s) == -EAGAIN && s.retryable);
+			continue;
+		}
+		assert(!mt6877_md1_decode(&r, 3, &s) && !s.on);
+		assert(!strcmp(s.label, i ? "p0s1r0" : "off"));
+		assert(!strcmp(s.proof, i ? "isolated" : "off"));
+		assert(mt6877_md1_decode(&r, 2, &s) == -ESTALE);
+		assert(mt6877_md1_decode(&r, 0, &s) == -ESTALE);
+		r.completed = false;
+		assert(mt6877_md1_decode(&r, 3, &s) == -ESTALE);
+		r = observed(3, i);
+		r.control |= PWR_RST_B;
+		assert(mt6877_md1_decode(&r, 3, &s) == -EAGAIN);
+		for (mask = 0; mask < 3; mask++) {
+			r = observed(3, i);
+			r.iso = mask;
+			assert(mt6877_md1_decode(&r, 3, &s) == -EAGAIN);
+		}
+		for (mask = 0; mask < 32; mask++) {
+			if (!(BIT(mask) & 0x01010004))
+				continue;
+			r = observed(3, i);
+			r.md_ack &= ~BIT(mask);
+			assert(mt6877_md1_decode(&r, 3, &s) == -EAGAIN);
+		}
+		r = observed(3, i);
+		r.infra_ack = 0;
+		assert(mt6877_md1_decode(&r, 3, &s) == -EAGAIN);
+		r.infra_ack = U32_MAX;
+		assert(mt6877_md1_decode(&r, 3, &s) == -EIO && !s.retryable);
+		r = observed(3, i);
+		r.md_ack = U32_MAX;
+		assert(mt6877_md1_decode(&r, 3, &s) == -EIO && !s.retryable);
+		r = observed(3, i);
+		r.secondary = U32_MAX;
+		assert(mt6877_md1_decode(&r, 3, &s) == -EIO && !s.retryable);
+	}
+}
+
+int main(void)
+{
+	struct clk c = { .count = 1 };
+	struct mt6877_md_power p = {
+		.active = true, .gate = &c, .gate_held = true, .top_owned = true,
+		.flight_owned = true, .rails.changed = 1, .handoff_checked = true,
+	};
+	char mixed[MD1_PG_LIMIT + 3] = "11";
+
+	qualify();
+	stream("1?11");
+	assert(!md1_confirm_pg(&p, "lk-pg", true));
+	assert(reads == 4 && sleeps == 3 && p.trace.settled == 1);
+	assert(!p.trace.fault.where && p.trace.delay.reads == 4);
+	stream("p");
+	assert(md1_confirm_pg(&p, "pre-release", true) == -EAGAIN);
+	assert(reads == 1 && !sleeps);
+	stream("!");
+	assert(md1_confirm_pg(&p, "pre-release", true) == -EIO);
+	assert(reads == 1 && !sleeps);
+	memset(&p.trace, 0, sizeof(p.trace));
+
+	memset(mixed + 2, 'a', MD1_PG_LIMIT);
+	mixed[MD1_PG_LIMIT + 2] = 0;
+	stream(mixed);
+	assert(md1_unwind(&p) == -EAGAIN);
+	assert(reads == MD1_PG_LIMIT + 2 && sleeps == MD1_PG_LIMIT);
+	assert(p.active && !p.adopted && p.handoff_checked && p.gate_uncertain);
+	assert(!c.count && c.puts == 1 && !flight && !top && !rails);
+	assert(p.cleanup == -EAGAIN && p.trace.undo_error == -EAGAIN);
+	assert(!strcmp(p.trace.fault.where, "first-off"));
+	assert(!strcmp(p.trace.fault.proof, "md-ack"));
+	stream("0ss");
+	assert(!md1_unwind(&p));
+	assert(p.adopted && !p.handoff_checked && !p.active && !p.cleanup);
+	assert(!p.gate_uncertain && !p.gate_held && !p.rails.changed);
+	assert(c.puts == 1 && flight == 1 && top == 1 && rails == 1);
+	assert(p.trace.undo_error == -EAGAIN && p.trace.last.reads == 3);
+	assert(!strcmp(p.trace.handoff.last, "p0s1r0"));
+	assert(!strcmp(p.trace.handoff.proof, "isolated"));
+	stream("ss");
+	assert(!md1_confirm_pg(&p, "off-pg", false));
+	c.sequence++;
+	stream("s");
+	assert(md1_confirm_pg(&p, "off-pg", false) == -ESTALE && reads == 1);
+
+	p = (struct mt6877_md_power){ .gate = &c, .active = true, .gate_held = true };
+	c = (struct clk){ .count = 1 };
+	memset(mixed + 2, '?', MD1_PG_LIMIT);
+	stream(mixed + 2);
+	assert(md1_unwind(&p) == -EAGAIN);
+	assert(p.gate_held && c.count && !c.puts && !p.adopted);
+	stream("1100");
+	assert(!md1_unwind(&p));
+	assert(!p.adopted && !p.active && !p.cleanup && c.puts == 1);
+	p = (struct mt6877_md_power){ .gate = &c, .active = true,
+		.gate_held = true, .adopted = true };
+	c = (struct clk){ .count = 1 };
+	stream("11ss");
+	assert(!md1_unwind(&p) && c.puts == 1 && !p.active && p.adopted);
+	assert(!strcmp(p.trace.last.where, "stop-pg"));
+	assert(!strcmp(p.trace.last.proof, "isolated") && !p.trace.handoff.reads);
+	puts("MD1 PG observation and delayed teardown OK");
+	return 0;
+}

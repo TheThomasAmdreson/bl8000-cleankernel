@@ -11,6 +11,17 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef int atomic_t;
+#define ATOMIC_INIT(value) (value)
+static int atomic_cmpxchg(atomic_t *value, int old, int next)
+{
+	int seen = *value;
+
+	if (seen == old)
+		*value = next;
+	return seen;
+}
+#define pr_err(...) ((void)0)
 #define U32_MAX UINT32_MAX
 #ifndef ENOLINK
 #define ENOLINK 67
@@ -50,7 +61,8 @@ static struct regmap syscon;
 static int no_power, atomic_phase, masks, reads, changes;
 static bool freeze_y;
 static u32 occupancy;
-enum failure { NONE, NO_START, NO_DONE, EARLY_START, SHIFT, ROUTE, IGNORE, STICKY, LOST_AFTER };
+enum failure { NONE, NO_START, NO_DONE, EARLY_START, SHIFT, ROUTE, IGNORE,
+	STICKY, LOST_AFTER, AFTER_RACE, AFTER_REPEAT, AFTER_ROUTE, AFTER_INVALID };
 static enum failure fault;
 static u32 main_regs[1024], aux_regs[1024], rdma_regs[1024];
 #define __clk_is_enabled(c) ((c)->enabled)
@@ -92,6 +104,15 @@ static u32 readl(void *p)
 		}
 		if (atomic_phase && fault == EARLY_START)
 			*irq |= FRAME_START;
+		if (changes && reads == 3 && !(masks & 1)) {
+			if (fault == AFTER_INVALID)
+				return U32_MAX;
+			if (fault == AFTER_REPEAT || (masks == 4 &&
+			    (fault == AFTER_RACE || fault == AFTER_ROUTE)))
+				*irq |= FRAME_START;
+			if (fault == AFTER_ROUTE)
+				syscon.routing = 4;
+		}
 	}
 	if (p == &aux_regs[(OVL_ADDR + 0x20) / 4] && atomic_phase && fault == SHIFT)
 		return 0x88880000;
@@ -298,6 +319,22 @@ static void test_rejections(void)
 		int attempts = masks;
 		bl8000_scanout_first_frame();
 		assert(masks == attempts);
+	}
+	for (int i = AFTER_RACE; i <= AFTER_INVALID; ++i) {
+		reset_path(0);
+		assert(!inspect_planes(&comp, &v));
+		fault = i;
+		bl8000_scanout_first_frame();
+		assert(comp.written && changes == 1 && !atomic_phase);
+		assert((rdma_regs[RDMA_IRQ / 4] & 0x18) == 0x18);
+		if (i == AFTER_RACE)
+			assert(comp.retired && !comp.error && comp.verify_retries == 1 && masks == 6);
+		else if (i == AFTER_REPEAT)
+			assert(!comp.retired && comp.error == -EAGAIN && comp.verify_retries == 2 && masks == 8);
+		else
+			assert(!comp.retired && comp.error && !comp.verify_retries && masks == 4);
+		bl8000_scanout_first_frame();
+		assert(changes == 1);
 	}
 }
 

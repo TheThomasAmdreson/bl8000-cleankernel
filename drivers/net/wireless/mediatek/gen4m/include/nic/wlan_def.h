@@ -952,6 +952,8 @@ enum ENUM_STA_TYPE {
 	STA_TYPE_LEGACY_AP = (STA_TYPE_LEGACY_MASK | STA_TYPE_AP_MASK),
 	STA_TYPE_LEGACY_CLIENT = (STA_TYPE_LEGACY_MASK | STA_TYPE_CLIENT_MASK),
 	STA_TYPE_ADHOC_PEER = (STA_TYPE_LEGACY_MASK | STA_TYPE_ADHOC_MASK),
+	STA_TYPE_P2P_GO = (STA_TYPE_P2P_MASK | STA_TYPE_AP_MASK),
+	STA_TYPE_P2P_GC = (STA_TYPE_P2P_MASK | STA_TYPE_CLIENT_MASK),
 	STA_TYPE_DLS_PEER = (STA_TYPE_LEGACY_MASK | STA_TYPE_DLS_MASK),
 };
 
@@ -1022,6 +1024,28 @@ struct WAPI_INFO {
 /* #if defined(WINDOWS_DDK) || defined(WINDOWS_CE) */
 /* #pragma pack() */
 /* #endif */
+
+struct P2P_DEVICE_TYPE {
+	uint16_t u2CategoryID;
+	uint16_t u2SubCategoryID;
+};
+
+struct P2P_DEVICE_DESC {
+	struct LINK_ENTRY rLinkEntry;
+	u_int8_t fgDevInfoValid;
+	uint8_t aucDeviceAddr[MAC_ADDR_LEN];	/* Device Address. */
+	uint8_t aucInterfaceAddr[MAC_ADDR_LEN];	/* Interface Address. */
+	uint8_t ucDeviceCapabilityBitmap;
+	uint8_t ucGroupCapabilityBitmap;
+	uint16_t u2ConfigMethod;	/* Configure Method support. */
+	struct P2P_DEVICE_TYPE rPriDevType;
+	uint8_t ucSecDevTypeNum;
+	/* Reference to P2P_GC_MAX_CACHED_SEC_DEV_TYPE_COUNT */
+	struct P2P_DEVICE_TYPE arSecDevType[8];
+	uint16_t u2NameLength;
+	uint8_t aucName[32];	/* Reference to WPS_ATTRI_MAX_LEN_DEVICE_NAME */
+	/* TODO: Service Information or PasswordID valid? */
+};
 
 /*******************************************************************************
  *                            P U B L I C   D A T A

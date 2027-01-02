@@ -592,8 +592,8 @@
 #define CFG_INIT_UAPSD_AC_BMP			0
 
 /* #define CFG_SUPPORT_WAPI			0 */
-#define CFG_SUPPORT_WPS				0
-#define CFG_SUPPORT_WPS2			0
+#define CFG_SUPPORT_WPS				1
+#define CFG_SUPPORT_WPS2			1
 
 /*------------------------------------------------------------------------------
  * Flags 1: drop all multicast packets when device suspend
@@ -755,11 +755,11 @@
 
 #ifdef LINUX
 #ifdef CONFIG_X86
-#define CFG_ENABLE_WIFI_DIRECT          0
+#define CFG_ENABLE_WIFI_DIRECT          1
 #define CFG_SUPPORT_802_11W             1
 #define CONFIG_SUPPORT_GTK_REKEY        1
 #else
-#define CFG_ENABLE_WIFI_DIRECT          0
+#define CFG_ENABLE_WIFI_DIRECT          1
 
 /*!< 0(default): Disable 802.11W */
 #define CFG_SUPPORT_802_11W             1
@@ -787,7 +787,7 @@
  * Enable cfg80211 option after Android 2.2(Froyo) is suggested,
  * cfg80211 on linux 2.6.29 is not mature yet
  */
-#define CFG_ENABLE_WIFI_DIRECT_CFG_80211        0
+#define CFG_ENABLE_WIFI_DIRECT_CFG_80211        1
 
 #define CFG_SUPPORT_HOTSPOT_OPTIMIZATION        0
 #define CFG_HOTSPOT_OPTIMIZATION_BEACON_INTERVAL 300
@@ -807,7 +807,7 @@
 #endif
 
 #ifndef CFG_ENABLE_UNIFY_WIPHY
-#define CFG_ENABLE_UNIFY_WIPHY 0
+#define CFG_ENABLE_UNIFY_WIPHY 1
 #endif
 
 #define CFG_ENABLE_OFFCHANNEL_TX 0
@@ -835,7 +835,7 @@
  *------------------------------------------------------------------------------
  */
 #define CFG_SUPPORT_ADHOC                       0
-#define CFG_SUPPORT_AAA                         0
+#define CFG_SUPPORT_AAA                         1
 
 #define CFG_SUPPORT_BCM                         0
 #define CFG_SUPPORT_BCM_BWCS                    0
@@ -845,7 +845,7 @@
 
 #define CFG_SUPPORT_PWR_MGT                     1
 
-#define CFG_ENABLE_HOTSPOT_PRIVACY_CHECK        0
+#define CFG_ENABLE_HOTSPOT_PRIVACY_CHECK        1
 
 #define CFG_MGMT_FRAME_HANDLING                 1
 

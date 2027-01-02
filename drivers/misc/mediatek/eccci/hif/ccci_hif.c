@@ -39,6 +39,7 @@ static enum bl_phase phase;
 static u32 sleeping;
 static u32 ready;
 static int failure;
+static int wake_error;
 
 struct bl_clock {
 	const char *name;
@@ -63,7 +64,7 @@ static const resource_size_t dpmaif_addr[] = {
 static bool bl_supported(unsigned int id)
 {
 	return id == CCIF_HIF_ID ||
-		(id == DPMAIF_HIF_ID && IS_ENABLED(CONFIG_MTK_NET_CCMNI));
+		(id == DPMAIF_HIF_ID && bl8000_md_data_enabled());
 }
 
 static bool cell(struct device_node *np, const char *name, u32 expected)
@@ -223,11 +224,53 @@ int bl_hif_request_irq(int irq, irq_handler_t fn, void *data, const char *name)
 	return ret;
 }
 
-void bl_hif_free_irq(int irq, void *data)
+/* Both handlers use permanent storage. Either the line was never
+ * enabled or stop has masked it and waited for the handler. Keep the
+ * exact cookie and the masked IRQ on failure: 4.19 restores wake_depth
+ * if the provider rejects disable_irq_wake(). */
+static int release_wake_line(struct bl_hif_hw *hw, unsigned int slot, void *data)
 {
-	if (disable_irq_wake(irq))
-		pr_warn("BL8000 MD1 wake release failed for IRQ %d\n", irq);
-	free_irq(irq, data);
+	int ret;
+
+	lockdep_assert_held(&state_lock);
+	ret = disable_irq_wake(hw->irq[slot]);
+	if (ret) {
+		hw->pending_wake[slot] = data;
+		return ret;
+	}
+	hw->pending_wake[slot] = NULL;
+	free_irq(hw->irq[slot], data);
+	return 0;
+}
+
+void bl_hif_free_irq(struct bl_hif_hw *hw, unsigned int slot, void *data)
+{
+	int ret = release_wake_line(hw, slot, data);
+
+	if (ret && !wake_error)
+		WRITE_ONCE(wake_error, ret);
+}
+
+static int retry_wake_release(void)
+{
+	unsigned int id, i;
+	int ret, error = 0;
+
+	lockdep_assert_held(&state_lock);
+	if (!wake_error)
+		return 0;
+	for (id = CCIF_HIF_ID; id <= DPMAIF_HIF_ID; id++) {
+		struct bl_hif_hw *hw = &links[id];
+
+		for (i = 0; i < ARRAY_SIZE(hw->pending_wake); i++) {
+			if (!hw->pending_wake[i])
+				continue;
+			ret = release_wake_line(hw, i, hw->pending_wake[i]);
+			error = error ?: ret;
+		}
+	}
+	WRITE_ONCE(wake_error, error);
+	return error;
 }
 
 int bl_hif_clocks(struct bl_hif_hw *hw, bool on)
@@ -349,7 +392,7 @@ static int hif_drain(void)
 
 	lockdep_assert_held(&state_lock);
 	if (phase == BL_HIF_PASSIVE)
-		return 0;
+		return retry_wake_release();
 	WRITE_ONCE(phase, BL_HIF_STOPPING);
 	hif_publish(0);
 	if (!wait_event_timeout(io_wait,
@@ -370,7 +413,7 @@ static int hif_drain(void)
 		ccci_hif[id] = NULL;
 	}
 	WRITE_ONCE(phase, error ? BL_HIF_FAULTED : BL_HIF_PASSIVE);
-	return error;
+	return error ?: wake_error;
 }
 
 int bl8000_hif_quiesce(unsigned int md_id)
@@ -392,7 +435,7 @@ int bl8000_hif_prepare(unsigned int md_id)
 	if (md_id != MD_SYS1)
 		return -EOPNOTSUPP;
 	mutex_lock(&state_lock);
-	if (phase != BL_HIF_PASSIVE || sleeping) {
+	if (phase != BL_HIF_PASSIVE || wake_error || sleeping) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -410,8 +453,10 @@ int bl8000_hif_prepare(unsigned int md_id)
 	ret = dma_set_mask_and_coherent(&links[CCIF_HIF_ID].pdev->dev, BL_DMA_MASK);
 	if (!ret)
 		ret = bl_ccif_prepare(&links[CCIF_HIF_ID]);
-	if (!ret && IS_ENABLED(CONFIG_MTK_NET_CCMNI))
+#if IS_ENABLED(CONFIG_MTK_NET_CCMNI)
+	if (!ret && bl_supported(DPMAIF_HIF_ID))
 		ret = bl_dpmaif_prepare(&links[DPMAIF_HIF_ID]);
+#endif
 	if (!ret)
 		ret = bl8000_md_hif_permit(md_id);
 	if (ret) {
@@ -426,8 +471,9 @@ out:
 	return ret;
 }
 
-/* Image +8e4778..8e47ec. The two links are one ownership unit.
- * Never start one on behalf of an unsolicited state notification.
+/* Image +8e4778..8e47f0 starts CCIF first. The conditional at
+ * +8e47bc skips an absent DPMAIF. Select links at explicit prepare
+ * and keep the same ownership and rollback until the last stop.
  */
 static int hif_activate(void)
 {
@@ -672,9 +718,19 @@ void ccci_hif_start_queue(unsigned char id, unsigned int q, enum DIRECTION dir)
 	hif_release(id);
 }
 
+bool bl8000_hif_quiesced(void)
+{
+	return READ_ONCE(phase) == BL_HIF_PASSIVE;
+}
+
+int bl8000_hif_wake_error(void)
+{
+	return READ_ONCE(wake_error);
+}
+
 int bl8000_hif_suspend_ready(void)
 {
-	return READ_ONCE(phase) == BL_HIF_PASSIVE ? 0 : -EBUSY;
+	return bl8000_hif_quiesced() && !bl8000_hif_wake_error() ? 0 : -EBUSY;
 }
 
 void ccci_hif_suspend(unsigned char md_id, unsigned int mask)

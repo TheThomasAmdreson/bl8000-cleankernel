@@ -331,7 +331,13 @@ u_int8_t nic_rxd_v2_sanity_check(
 					prCurrBssid->arMacAddress);
 			if (prStaRec) {
 				DBGLOG(RSN, EVENT, "MIC_ERR_PKT\n");
-				rsnTkipHandleMICFailure(prAdapter, prStaRec, 0);
+				/* Preserve the group/individual distinction for
+				 * cfg80211 Michael failure notifications. The
+				 * original drop decision is unconditional here.
+				 */
+				rsnTkipHandleMICFailure(prAdapter, prStaRec,
+					HAL_MAC_CONNAC2X_RX_STATUS_IS_BC(prRxStatus) ||
+					HAL_MAC_CONNAC2X_RX_STATUS_IS_MC(prRxStatus));
 			}
 		} else if (HAL_MAC_CONNAC2X_RX_STATUS_IS_LLC_MIS(prRxStatus)
 			 && !HAL_MAC_CONNAC2X_RX_STATUS_IS_ERROR(prRxStatus)

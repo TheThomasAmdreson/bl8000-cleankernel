@@ -76,6 +76,8 @@
 #include "gl_os.h"		/* Include "config.h" */
 #include "gl_cfg80211.h"
 
+#include "gl_p2p_os.h"
+
 #include "debug.h"
 
 #include "link.h"
@@ -133,6 +135,12 @@
 
 #include "nic_rate.h"
 
+#include "p2p_typedef.h"
+#include "p2p_cmd_buf.h"
+#include "p2p_nic_cmd_event.h"
+#include "p2p_mac.h"
+#include "p2p_nic.h"
+
 /*------------------------------------------------------------------------------
  * .\include\mgmt
  *------------------------------------------------------------------------------
@@ -148,6 +156,8 @@
 #include "wlan_bow.h"
 
 #include "fw_dl.h"
+
+#include "wlan_p2p.h"
 
 #include "hal.h"
 
@@ -191,6 +201,20 @@
 #include "cnm_mem.h"
 #include "cnm_scan.h"
 
+#include "p2p_rlm_obss.h"
+#include "p2p_bss.h"
+#include "p2p.h"
+
+#include "p2p_rlm.h"
+#include "p2p_assoc.h"
+#include "p2p_ie.h"
+#include "p2p_role.h"
+
+#include "p2p_func.h"
+#include "p2p_scan.h"
+#include "p2p_dev.h"
+#include "p2p_fsm.h"
+
 #include "privacy.h"
 
 #include "mib.h"
@@ -218,6 +242,8 @@
  *------------------------------------------------------------------------------
  */
 #include "CFG_Wifi_File.h"
+
+#include "gl_p2p_kal.h"
 
 #include "ie_sort.h"
 /*******************************************************************************

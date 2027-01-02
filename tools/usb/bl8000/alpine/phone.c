@@ -65,6 +65,11 @@ int status(void)
 	}
 	show("Ethernet", RUN "net");
 	show("sshd PID", RUN "sshd.pid");
+	show("first net ms", RUN "net_ms");
+	show("first ACM ms", RUN "acm_ms");
+	show("host key ms", RUN "key_ms");
+	show("SSH start ms", RUN "ssh_ms");
+	show("SSH PID ms", RUN "pid_ms");
 	if (!glob("/sys/class/input/event*/device/name", 0, NULL, &names))
 		for (i = 0; i < names.gl_pathc; i++)
 			show("input", names.gl_pathv[i]);
@@ -239,7 +244,7 @@ int main(int argc, char **argv)
 	if (argc > 1 && !strcmp(argv[1], "sms"))
 		return sms_command(argc, argv);
 	if (argc > 1 && (!strcmp(argv[1], "radio") || !strcmp(argv[1], "call") ||
-			 !strcmp(argv[1], "voice")))
+			 !strcmp(argv[1], "voice") || !strcmp(argv[1], "ims") || !strcmp(argv[1], "ussd")))
 		return radio_command(argc, argv);
 	if (argc > 1 && (!strcmp(argv[1], "port") || !strcmp(argv[1], "charge") ||
 			 !strcmp(argv[1], "gauge") || !strcmp(argv[1], "trial")))
@@ -252,6 +257,8 @@ int main(int argc, char **argv)
 		return devices_cmd(cmd);
 	if (!strcmp(cmd, "heat"))
 		return heat_cmd();
+	if (argc > 1 && !strcmp(argv[1], "panel-sleep"))
+		return argc > 3 ? 2 : panel_sleep_cmd(argc == 3 ? argv[2] : NULL);
 	if (argc > 1 && !strcmp(argv[1], "refresh"))
 		return argc > 3 ? 2 : refresh_cmd(argc == 3 ? argv[2] : NULL);
 	if (argc > 1 && (!strcmp(argv[1], "idle") || !strcmp(argv[1], "history")))
@@ -278,8 +285,9 @@ int main(int argc, char **argv)
 		return request_action(cmd);
 	puts("phone status | keys | power | watchdog | authorize | hostkey");
 	puts("phone display | brightness [0..255] | pattern [bars|black|white|red|green|blue]");
+	puts("phone panel-sleep [arm|disarm] (manual DCS sleep, retain rails)");
 	puts("phone refresh [measure|60|90|120|restore] (main display, console only)");
-	puts("phone screen [on|off|toggle] | kms [bars|flip]");
+	puts("phone screen [on|off|toggle] | kms [path|irq|probe|bars|flip|mali]");
 	puts("phone storage | battery | charger");
 	puts("phone port | charge [assess] | gauge [sample] (cached unless explicitly requested)");
 	puts("phone trial [watch|frame|meter|stop] (one capture after unplugging the PC)");
@@ -287,17 +295,31 @@ int main(int argc, char **argv)
 	puts("phone sleep [auto|off|once] (battery only, screen off, Power or USB wake)");
 	puts("phone audio [status|record SECONDS [0|6|12|18]|receiver [louder]|speaker|discard] (1..30 s)");
 	puts("phone sim (board wiring and shared tray; card status requires the modem)");
-	puts("phone modem [status|start /run/<private-root>|check-nvdata|start-nvdata|ping|stop]");
-	puts("phone radio start PRIMARY | status [SLOT] | probe [SLOT] | stop");
+	puts("phone modem [status|power-status|check-dma|check-nvdata|check-ccif|start-nvdata|start-ccif-nvdata|ping|stop]");
+	puts("phone modem check-eea | start-eea-nvdata (EEA V09 slot A only, manual trust)");
+	puts("phone modem {start|start-ccif} /run/<private-root>");
+	puts("phone radio start {auto|1|2} | status [SLOT] | report | probe [SLOT] | stop");
 	puts("phone radio access SLOT (read registration, NR option and packet bearer)");
 	puts("phone radio on 1|2|both | off | auto SLOT | modes SLOT | mode SLOT ANDROID_ID");
+	puts("phone radio scan SLOT (foreground local terminal, up to 15 min)");
+	puts("phone radio manual SLOT [gsm|umts|lte|nr] (operator code from stdin)");
+	puts("phone sms storage SLOT (SIM capacity, no message read)");
+	puts("phone ussd status|start SLOT | read|reply|cancel SLOT ID (private terminal)");
+	puts("phone ims status|probe|watch SLOT | on|off SLOT (EEA packet session, explicit confirmation)");
 	puts("phone radio pin SLOT (one local hidden PIN entry only if requested by SIM)");
 	puts("phone call list|dial|answer|reject SLOT | hangup SLOT INDEX (number from stdin)");
-	puts("phone voice prepare | status | start SLOT INDEX | mute mic|ear|both|off | stop");
-	puts("phone wifi [status|start-nvdata|stop] (start reads this phone's Wi-Fi calibration)");
-	puts("phone wifi connect wpa2|wpa3 [internet] (SSID and passphrase on stdin only)");
+	puts("phone call watch SLOT | admit|decline SLOT TICKET (early indication, no answer)");
+	puts("phone call hold|resume|second|private|tone SLOT INDEX");
+	puts("phone call swap|merge|transfer SLOT ACTIVE HELD");
+	puts("phone call take|dismiss|replace SLOT ACTIVE WAITING");
+	puts("phone voice prepare | status | start|group|ims SLOT INDEX | mute mic|ear|both|off | stop");
+	puts("phone wifi [status|memory|caps|join|roles|check-nvdata|start-nvdata|stop] (memory, caps, join and roles read cached state)");
+	puts("phone wifi connect wpa2|wpa3|wpa2-group-tkip [internet] (SSID and passphrase on stdin only)");
+	puts("phone wifi ap start [internet] (WPA2-PSK CCMP, hidden input on local TTY)");
+	puts("phone wifi direct find|go|client|join (local TTY, select peer for one PBC pairing)");
 	puts("phone wifi link|disconnect");
-	puts("phone gpu [status|limits|budget|start|stop|min|auto|info]");
+	puts("phone gpu [status|limits|budget|start|stop|min|auto|info|frame]");
+	puts("phone-check gpu-frame (one visible Mali check with power cleanup)");
 	puts("phone data status | allow SLOT | up SLOT [auto|v4|v6|dual] | down SLOT | disallow SLOT");
 	puts("phone sms status|on|off|list SLOT | send SLOT [report] | read|forget SLOT ID");
 	puts("phone touch [identify|start|test|stop]");
@@ -306,6 +328,7 @@ int main(int argc, char **argv)
 	puts("phone sensors sample accel|gyro|mag|light|proximity (one active reading)");
 	puts("phone usb-meter (manual MT6360 input and die readings)");
 	puts("phone-collect [--meter|--sensors] (one RAM report for the lab)");
+	puts("phone-check [snapshot|gpu|gpu-frame|wifi-cal|wifi|wifi-profile|wifi-wpa2|wifi-wpa3|wifi-wpa2-group-tkip|dma|nvdata|md-power|ccif|meter|pack] (one diagnostic, RAM archive)");
 	puts("phone heat | history | idle [auto|observe|compare]");
 	puts("phone poweroff | reboot | fastboot");
 	return argc == 1 || !strcmp(cmd, "help") ? 0 : 2;

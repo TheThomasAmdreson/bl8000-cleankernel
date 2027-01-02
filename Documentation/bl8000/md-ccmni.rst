@@ -3,7 +3,10 @@
 BL8000. Сетевые интерфейсы CCMNI
 =================================
 
-Профиль с ``CONFIG_MTK_NET_CCMNI=y`` использует HIF2 (DPMAIF) для IP.
+Для работы с IP при ``CONFIG_MTK_NET_CCMNI=y`` требуется
+``lk_dpmaif=guarded``, ``dma_check=ok dma_error=0`` при подготовке
+и запрос с HIF2 (DPMAIF). В режиме
+``ccif_only=1`` сеть остаётся выключенной, см. :doc:`md-lk`.
 Отдельно нужен ``CONFIG_INET=y``, для IPv6 также ``CONFIG_IPV6=y``.
 Регистрируются 20 интерфейсов ``ccmni0``–``ccmni7``, ``ccmni9``–``ccmni20``
 и отдельный ``ccmni-lan``. Каждый сначала выключен. Ошибка любой

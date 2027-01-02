@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Test-only fixed substitutes. The harness redirects each filesystem
+# reference before running the original script. All paths are private.
+id() { printf '0\n'; }
+uname() { case "$1" in -m) echo aarch64 ;; -r) echo 4.19.191-bl8000-0.16 ;; *) return 1 ;; esac; }
+stat() { if [ "$3" = "$MOCK/run" ]; then echo 0:755; else echo 0:700; fi; }
+flock() { [ "$FAULT" != lock ]; }
+chgrp() { [ "$1" = 2200 ]; }
+sha256sum() { test -s "$1"; }
+sleep() { [ "$1" = 2 ] && tick 200; }
+tick() {
+    read -r tm < "$MOCK/time"
+    tm=$((tm+$1))
+    echo "$tm" >"$MOCK/time"
+    printf '%d.%02d 0.00\n' "$((tm/100))" "$((tm%100))" >"$MOCK/uptime"
+}
+load_point() {
+    [ -f "$MOCK/p$1/native" ] || return 1
+    for field in native native_route dsi_irq gce status refresh; do
+        cp "$MOCK/p$1/$field" "$d/$field" || return 1
+    done
+}
+emulated() {
+    read -r at < "$MOCK/at"
+    echo "$*" >>"$MOCK/calls"
+    case "$*" in
+        'release') [ "$FAULT" != version ] || return 1; echo 0.16 ;;
+        'gpu status') echo 'state=off clients=0 cleanup_error=0' ;;
+        'gpu limits') echo 'thermal_valid=1 inhibit=0 error=0 hottest_mc=35500' ;;
+        'wifi status') echo 'state=off grant=0 power=0 parked=0 cleanup=0' ;;
+        'modem status') echo 'lk=verified ready=0 prepared=0 grant=0 fs=0 power=0 cleanup=0' ;;
+        charge)
+            gen=3
+            if [ "$FAULT" = link ] && [ "$at" = 1 ]; then gen=4; fi
+            echo "lab=0 owner=none stage=idle generation=$gen source=1 attach=1 online=1 detected=1 active=0 blocked=0 busy=0 off_unknown=0 wdt_inhibit=0 sourcing=0 cleanup=0 error=0 pps=0" ;;
+        port)
+            echo 'mode=sink phase=idle changes=2 error=0 blocked=0 vbus=1 source=0 host=0 pd=0 pps=0 cc_err=0'
+            echo 'role=device phys=1 clocks=1 error=0 transitions=2' ;;
+        charger)
+            echo 'state=progress code=1 charge_enable=1 thermal_regulation=0 mivr_active=0 vbus_overvoltage=0 timer_flag=0 aicr_set_ua=500000 ichg_set_ua=500000 cv_set_uv=4350000'
+            echo 'device=sc8541 enabled=0' ;;
+        battery)
+            current=108700
+            if [ "$FAULT" = battery ]; then current=999; fi
+            echo "voltage_uv=4230000 current_ua=$current temp_decic=300 vbif_mv=2799 ntc_mv=719 fg_raw=182 voltage_err=0 current_err=0 temp_err=0" ;;
+        usb-meter)
+            [ "$FAULT" != meter ] || return 1
+            raw=160
+            if [ "$at" = 1 ]; then raw=136; fi
+            ua=$((2500*raw))
+            if [ "$FAULT" = usb ]; then ua=999; fi
+            tick 35
+            echo "stage=ok error=0 blocked=0 online=1 vbus_uv=5000000 ibus_ua=$ua raw_ibus=$raw die_c=38 raw_die=113 raw_vbus=800 elapsed_ms=300" ;;
+        'refresh measure')
+            tick 7
+            read -r stamp < "$MOCK/time"
+            sed "s/at_ms=[0-9]*/at_ms=$((stamp*10))/" "$d/refresh" >"$MOCK/stamped"
+            mv "$MOCK/stamped" "$d/refresh"
+            cat "$d/refresh" ;;
+        'refresh 90'|'refresh 60'|'refresh restore')
+            at=$((at+1))
+            [ "$at" -le 2 ] || return 1
+            if [ "$at" = 1 ]; then [ "$2" = "$GOAL" ] || return 1
+            else [ "$2" = restore ] || return 1; fi
+            if [ "$FAULT" = error ]; then return 1; fi
+            if [ "$FAULT" = restore ] && [ "$at" = 2 ]; then return 1; fi
+            echo "$at" >"$MOCK/at"
+            tick 12
+            cp "$MOCK/p$at/queue" "$d/gce"
+            cat "$MOCK/p$at/change" ;;
+        'kms') cat "$MOCK/p$at/mode" ;;
+        'kms probe')
+            [ "$FAULT" != probe ] || return 1
+            tick 9
+            echo 'kms_probe=ok test=probe stage=qualified error=0 cleanup=0 qualified=1 owner=console result=0' ;;
+        'kms flip')
+            tick 365
+            load_point "$at" || return 1
+            if [ "$FAULT" = light ]; then echo 49 > "$light/actual_brightness"; fi
+            if [ "$FAULT" = flip ]; then return 1; fi
+            cat "$MOCK/p$at/mode"
+            echo "native_test=ok kind=flip stage=console result=0 done=4 expected=4 copies=0 release=0 cleanup=0 sequence=$((700+at*500))" ;;
+        *) echo 'Unexpected command' >&2; return 91 ;;
+    esac
+}

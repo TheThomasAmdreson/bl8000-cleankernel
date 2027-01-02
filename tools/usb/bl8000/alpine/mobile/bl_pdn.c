@@ -908,6 +908,62 @@ int bl_pdn_merge(struct bl_pdn_context *ctx, const struct bl_pdn_reply *r)
 	return ret;
 }
 
+/* EEA +367980..+367a88. There may be two entries in the activation
+ * vector, one for each family, but both use one full transaction ID.
+ * Keep all original context records for active-list and teardown checks.
+ */
+int bl_pdn_shared_link(struct bl_pdn_context *out, const struct bl_pdn_context *first,
+		       const struct bl_pdn_context *second)
+{
+	struct bl_pdn_context joined;
+	const struct bl_pdn_context *v4, *v6;
+	int ret;
+
+	if (!out || !first || !second || first == out || second == out)
+		return -EINVAL;
+	if (!first->candidate || !second->candidate || first->released || second->released)
+		return -ESTALE;
+	if (!first->have_ifst || !second->have_ifst)
+		return -EAGAIN;
+	if (first->aid < 0 || second->aid < 0 || first->aid == second->aid ||
+	    first->net_if < 0 || first->net_if != second->net_if ||
+	    first->net_if != ccmni_number(first->trans_id) ||
+	    first->trans_id != second->trans_id)
+		return -EXDEV;
+	v4 = first->family == BL_PDN_V4 ? first : second;
+	v6 = v4 == first ? second : first;
+	if (v4->family != BL_PDN_V4 || v6->family != BL_PDN_V6 ||
+	    v4->ip.have_v6 || v4->ip.have_ll6 || v6->ip.have_v4)
+		return -EAFNOSUPPORT;
+	joined = *first;
+	joined.family = BL_PDN_V4V6;
+	joined.active = first->active && second->active;
+	joined.have_bearer = first->have_bearer && second->have_bearer;
+	joined.bearer = -1;
+	if (first->rat != second->rat)
+		joined.rat = -1;
+	joined.mtu = -1;
+	joined.mtu4 = v4->mtu4 > 0 ? v4->mtu4 : v4->mtu;
+	joined.mtu6 = v6->mtu6 > 0 ? v6->mtu6 : v6->mtu;
+	ret = merge_ip(&joined.ip, &second->ip);
+	if (ret)
+		return ret;
+	if (out->have_ifst) {
+		/* Preserve a matching early EIF address, never silently replace
+		 * it with a conflicting EPDN value. A rebind needs a fresh owner.
+		 */
+		if (out->released || out->trans_id != joined.trans_id ||
+		    out->net_if != joined.net_if || out->aid != joined.aid ||
+		    out->family != joined.family)
+			return -ESTALE;
+		ret = merge_ip(&joined.ip, &out->ip);
+		if (ret)
+			return ret;
+	}
+	*out = joined;
+	return 0;
+}
+
 int bl_pdn_ready(const struct bl_pdn_context *ctx, enum bl_pdn_family wanted)
 {
 	unsigned int got = 0;

@@ -33,6 +33,7 @@
 #include "md_sys1_platform.h"
 #include "modem_secure_base.h"
 #include "md1-rails.h"
+#include "md1-pg.h"
 #ifdef CONFIG_BL8000_POWER
 #include "../../../../power/supply/bl8000-power-internal.h"
 #endif
@@ -46,6 +47,22 @@
 #define MD1_CHECK_MS		20
 #define MD1_WATCH_MS		1000
 
+struct md1_power_trace {
+	const char *step;
+	const char *failure;
+	const char *unwind;
+	const char *undo_failure;
+	int first_error;
+	int undo_error;
+	struct md1_pg_log fault;
+	struct md1_pg_log last;
+	struct md1_pg_log handoff;
+	struct md1_pg_log delay;
+	unsigned int settled;
+	bool release_sent;
+	const char *boot_reply;
+};
+
 struct mt6877_md_power {
 	struct ccci_plat_val plat;
 	struct platform_device *pdev;
@@ -53,16 +70,19 @@ struct mt6877_md_power {
 	struct regmap *top;
 	struct regmap *spm;
 	struct md1_rails rails;
+	struct md1_power_trace trace;
 	struct mutex lock;
 	struct notifier_block low;
 	struct delayed_work monitor;
 	unsigned int top_restore;
 	unsigned int top_expected;
+	u32 owned_off;
 	int error;
 	int cleanup;
 	atomic_t battery_fault;
 	bool active;
 	bool adopted;
+	bool handoff_checked;
 	bool gate_held;
 	bool gate_uncertain;
 	bool flight_owned;
@@ -95,7 +115,97 @@ int mt6877_md_power_error(struct ccci_modem *md)
 {
 	struct mt6877_md_power *p = md1_context(md);
 
-	return p ? READ_ONCE(p->cleanup) ?: READ_ONCE(p->error) : -ENODEV;
+	if (!p)
+		return -ENODEV;
+	/* state.power_error describes the current owner. Last attempt
+	 * failures survive independently in power_state and state.error. */
+	return READ_ONCE(p->cleanup) ?:
+		(smp_load_acquire(&p->active) ? READ_ONCE(p->error) : 0);
+}
+
+void mt6877_md_power_begin(struct ccci_modem *md)
+{
+	struct mt6877_md_power *p = md1_context(md);
+
+	if (!p)
+		return;
+	mutex_lock(&p->lock);
+	if (!p->active && !p->stopping && !p->cleanup) {
+		memset(&p->trace, 0, sizeof(p->trace));
+		WRITE_ONCE(p->error, 0);
+	}
+	mutex_unlock(&p->lock);
+}
+
+static void md1_note_failure(struct mt6877_md_power *p, int ret)
+{
+	if (ret && !p->trace.first_error) {
+		p->trace.first_error = ret;
+		p->trace.failure = p->trace.step;
+	}
+}
+
+static int md1_confirm_pg(struct mt6877_md_power *p, const char *where,
+			  bool expected)
+{
+	struct md1_pg_log log = { .where = where };
+	int ret;
+
+	lockdep_assert_held(&p->lock);
+	ret = md1_pg_wait(p->gate, p->owned_off, expected, &log);
+	p->trace.last = log;
+	if (!ret && log.reads > 2) {
+		if (!p->trace.settled)
+			p->trace.delay = log;
+		p->trace.settled++;
+	}
+	if (ret && !p->trace.fault.where)
+		p->trace.fault = log;
+	return ret;
+}
+
+/* Read only the AP power and protection state. No probe, clock
+ * acquisition, PMIC read, permission change or MD-local access. */
+int mt6877_md_power_report(struct ccci_modem *md, const char *path,
+			    char *buf, size_t size)
+{
+	struct mt6877_md_power *p = md1_context(md);
+	struct mt6877_md1_pg_sample now = { .label = "none", .proof = "none" };
+	const struct md1_power_trace *t;
+	int ret, len;
+
+	if (!p)
+		return scnprintf(buf, size, "md_power=unprobed\n");
+	mutex_lock(&p->lock);
+	t = &p->trace;
+	ret = p->removed || p->suspended ? -EBUSY :
+		mt6877_md1_pg_read(p->gate, p->owned_off, &now);
+	len = scnprintf(buf, size,
+		"md_power=bound path=%s step=%s first_fail=%s first_error=%d "
+		"undo=%s undo_fail=%s undo_error=%d cleanup=%d "
+		"pg_fault=%s pg_first=%s pg_last=%s pg_reads=%u pg_error=%d "
+		"pg_step=%s last_first=%s last_end=%s last_reads=%u last_error=%d "
+		"settled=%u delay_step=%s delay_first=%s delay_reads=%u "
+		"pg_now=%s now_error=%d active=%d adopted=%d "
+		"handoff_checked=%d held=%d uncertain=%d flight_owned=%d "
+		"top_owned=%d rails_dirty=%d release_sent=%d "
+		"handoff_pg=%s handoff_proof=%s handoff_reads=%u handoff_error=%d "
+		"fault_proof=%s last_proof=%s now_proof=%s boot_reply=%s\n",
+		path, t->step ?: "none", t->failure ?: "none", t->first_error,
+		t->unwind ?: "none", t->undo_failure ?: "none", t->undo_error,
+		p->cleanup, t->fault.where ?: "none", t->fault.first ?: "none",
+		t->fault.last ?: "none", t->fault.reads, t->fault.error,
+		t->last.where ?: "none", t->last.first ?: "none",
+		t->last.last ?: "none", t->last.reads, t->last.error,
+		t->settled, t->delay.where ?: "none", t->delay.first ?: "none",
+		t->delay.reads, now.label, ret, p->active, p->adopted,
+		p->handoff_checked, p->gate_held, p->gate_uncertain,
+		p->flight_owned, p->top_owned, !!p->rails.changed, t->release_sent,
+		t->handoff.last ?: "none", t->handoff.proof ?: "none",
+		t->handoff.reads, t->handoff.error, t->fault.proof ?: "none",
+		t->last.proof ?: "none", now.proof, t->boot_reply ?: "none");
+	mutex_unlock(&p->lock);
+	return len;
 }
 
 static int md1_start_allowed(struct mt6877_md_power *p)
@@ -124,7 +234,9 @@ int mt6877_md_runtime_ready(struct ccci_modem *md)
 	mutex_lock(&p->lock);
 	ret = md1_start_allowed(p);
 	if (!ret && (!p->active || !p->adopted || !p->gate_held ||
-		     p->gate_uncertain || !p->released || p->flight ||
+		     p->gate_uncertain || p->owned_off ||
+		     __clk_get_enable_count(p->gate) != 1 ||
+		     !p->released || p->flight ||
 		     p->error))
 		ret = -EHOSTDOWN;
 	mutex_unlock(&p->lock);
@@ -180,7 +292,7 @@ static void md1_monitor(struct work_struct *work)
 {
 	struct mt6877_md_power *p = container_of(to_delayed_work(work),
 						struct mt6877_md_power, monitor);
-	bool on;
+	struct mt6877_md1_pg_sample sample;
 	int ret;
 
 	if (!smp_load_acquire(&p->active))
@@ -188,27 +300,37 @@ static void md1_monitor(struct work_struct *work)
 	ret = md1_battery_check();
 	mutex_lock(&p->lock);
 	if (p->active && p->released && !p->stopping && !p->removed) {
-		if (!ret)
+		if (!ret) {
 			ret = md1_start_allowed(p);
+			/* stop_locked revokes start before draining the HIF.
+			 * Do not turn that cancellation into a battery/PG fault.
+			 * A real sampling error above must still be recorded. */
+			if (ret == -ECANCELED && !bl8000_md_is_running())
+				goto done;
+		}
 		if (!ret)
-			ret = mt6877_md1_pg_state(p->gate, &on);
-		if (!ret && (!on || !p->gate_held || p->gate_uncertain))
+			ret = mt6877_md1_pg_read(p->gate, p->owned_off, &sample);
+		if (!ret && (!sample.on || !p->gate_held || p->gate_uncertain ||
+			     p->owned_off || __clk_get_enable_count(p->gate) != 1))
 			ret = -EHOSTDOWN;
 		if (ret) {
+			p->trace.step = "watch";
+			md1_note_failure(p, ret);
 			WRITE_ONCE(p->error, ret);
 			bl8000_md_request_stop(ret);
-		} else {
+		} else if (bl8000_md_is_running()) {
 			schedule_delayed_work(&p->monitor,
 					      msecs_to_jiffies(MD1_WATCH_MS));
 		}
 	}
+done:
 	mutex_unlock(&p->lock);
 }
 
 /* No caller-controlled service ID or address. Shadow status words stay
  * inside this driver. The firmware owns PLL sequencing on this platform.
  */
-static int md1_power_call(unsigned int operation)
+static int md1_power_call(struct mt6877_md_power *p, unsigned int operation)
 {
 	struct arm_smccc_res res;
 
@@ -224,6 +346,24 @@ static int md1_power_call(unsigned int operation)
 
 	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, MD_POWER_CONFIG,
 		      operation, 0, 0, 0, 0, 0, &res);
+	/* EEA BL31 ATF +16d64..+16dbc writes the release bit and returns
+	 * the zero-extended register readback, not an errno. Image
+	 * +922c38..+922e38 logs it and waits for the real CCCI handshake.
+	 * Accept the two bit states, never an unrelated monitor response.
+	 * No raw status or MD memory contents are exported.
+	 */
+	if (operation == MD_KERNEL_BOOT_UP) {
+		if (res.a0 == 0 || res.a0 == 1) {
+			p->trace.boot_reply = res.a0 ? "readback-1" : "readback-0";
+			return 0;
+		}
+		if ((long)res.a0 < 0 || (s32)res.a0 < 0) {
+			p->trace.boot_reply = "service-error";
+			return -EIO;
+		}
+		p->trace.boot_reply = "unexpected";
+		return -EPROTO;
+	}
 	if (operation == MD_CHECK_FLAG)
 		return (s32)res.a0 < 0 ? -EIO : 0;
 	if (operation == MD_CHECK_DONE && (s32)res.a0 > 0)
@@ -340,36 +480,57 @@ static int md1_spm_on(struct mt6877_md_power *p)
 
 static int md1_preflight(struct mt6877_md_power *p, bool inherited)
 {
-	bool on;
 	int ret;
 
+	p->trace.step = "admission";
 	if (p->active)
 		return -EBUSY;
+	p->trace.step = "sspm";
 	if (!mt6877_sspm_ready())
 		return -ENODEV;
+	p->trace.step = "permit";
 	ret = md1_start_allowed(p);
-	if (!ret)
-		ret = md1_battery_check();
-	if (!ret)
-		ret = mt6877_md1_clkbuf_ready();
-	if (!ret && inherited)
-		ret = md1_rails_prepare(&p->rails, false);
-	if (!ret)
-		ret = md1_spm_check(p);
-	if (!ret)
-		ret = mt6877_md1_pg_state(p->gate, &on);
 	if (ret)
 		return ret;
-	if (on != inherited || __clk_get_enable_count(p->gate))
+	p->trace.step = "battery";
+	ret = md1_battery_check();
+	if (ret)
+		return ret;
+	p->trace.step = "clkbuf";
+	ret = mt6877_md1_clkbuf_ready();
+	if (ret)
+		return ret;
+	if (inherited) {
+		p->trace.step = "rails-check";
+		ret = md1_rails_prepare(&p->rails, false);
+		if (ret)
+			return ret;
+	}
+	p->trace.step = "spm-check";
+	ret = md1_spm_check(p);
+	if (ret)
+		return ret;
+	p->trace.step = inherited ? "lk-pg" : "off-pg";
+	ret = md1_confirm_pg(p, p->trace.step, inherited);
+	if (ret)
+		return ret;
+	p->trace.step = "gate-count";
+	if (__clk_get_enable_count(p->gate))
 		return -EBUSY;
+	p->trace.step = "permit";
 	return md1_start_allowed(p);
 }
 
 static int md1_take_gate(struct mt6877_md_power *p)
 {
-	bool on;
-	int ret;
+	int ret, observed;
 
+	p->trace.step = p->adopted ? "gate-take" : "lk-take";
+	/* Recheck after TOP/flight operations. CCF's generic AND
+	 * alone cannot distinguish an owned off from P=1,S=0. */
+	ret = md1_confirm_pg(p, p->adopted ? "off-pg" : "lk-pg", !p->adopted);
+	if (ret)
+		return ret;
 	ret = md1_start_allowed(p);
 	if (ret)
 		return ret;
@@ -377,32 +538,48 @@ static int md1_take_gate(struct mt6877_md_power *p)
 		return -EBUSY;
 	p->gate_uncertain = true;
 	ret = clk_prepare_enable(p->gate);
-	if (!ret)
+	if (!ret) {
 		p->gate_held = true;
-	if (mt6877_md1_pg_state(p->gate, &on))
-		return ret ?: -EIO;
-	p->gate_uncertain = on != p->gate_held;
-	if (p->gate_uncertain)
-		return ret ?: -EIO;
-	return ret;
+		p->owned_off = 0;
+	}
+	observed = md1_confirm_pg(p, p->trace.step, p->gate_held);
+	if (!observed &&
+	    __clk_get_enable_count(p->gate) != (p->gate_held ? 1U : 0U))
+		observed = -EBUSY;
+	p->gate_uncertain = !!observed;
+	return ret ?: observed;
 }
 
 static int md1_drop_gate(struct mt6877_md_power *p)
 {
-	bool on;
 	int ret;
 
 	if (p->gate_held) {
 		if (__clk_get_enable_count(p->gate) != 1)
 			return -EBUSY;
 		p->gate_uncertain = true;
+		/* is_prepared() would skip the off sequence on split
+		 * status. Retain our reference until on is confirmed. */
+		ret = md1_confirm_pg(p, "before-put", true);
+		if (ret)
+			return ret;
+		if (__clk_get_enable_count(p->gate) != 1)
+			return -EBUSY;
+		/* CCF unprepare has no return value. Only the next completed
+		 * MD power-off can belong to this put. Keep the number across
+		 * late observations; never repeat a put for the same ref. */
+		p->owned_off = mt6877_md1_next_off(p->trace.last.sequence);
 		clk_disable_unprepare(p->gate);
 		p->gate_held = false;
 	}
-	if (!p->gate_uncertain)
+	if (!p->gate_uncertain && !p->flight_owned && !p->top_owned &&
+	    !p->rails.changed)
 		return 0;
-	ret = mt6877_md1_pg_state(p->gate, &on);
-	if (ret || on)
+	p->gate_uncertain = true;
+	ret = md1_confirm_pg(p, p->adopted ? "stop-pg" : "first-off", false);
+	if (!p->adopted)
+		p->trace.handoff = p->trace.last;
+	if (ret || __clk_get_enable_count(p->gate))
 		return ret ?: -EBUSY;
 	p->gate_uncertain = false;
 	return 0;
@@ -413,23 +590,39 @@ static int md1_unwind(struct mt6877_md_power *p)
 	int ret;
 
 	lockdep_assert_held(&p->lock);
+	p->trace.unwind = "drop-gate";
 	ret = md1_drop_gate(p);
 	if (!ret && p->flight_owned) {
+		p->trace.unwind = "restore-flight";
 		ret = flight_mode_set_by_atf(p, true);
 		if (!ret)
 			p->flight_owned = false;
 	}
-	if (!ret)
+	if (!ret && p->top_owned) {
+		p->trace.unwind = "restore-top";
 		ret = md1_top_unwind(p);
-	if (!ret)
-		ret = md1_pmic_setting_off(&p->rails);
-	if (ret && !p->cleanup)
-		WRITE_ONCE(p->cleanup, ret);
-	if (!ret) {
-		p->released = false;
-		smp_store_release(&p->active, false);
 	}
-	return ret;
+	if (!ret && p->rails.changed) {
+		p->trace.unwind = "restore-rails";
+		ret = md1_pmic_setting_off(&p->rails);
+	}
+	if (ret && !p->trace.undo_error) {
+		p->trace.undo_failure = p->trace.unwind;
+		p->trace.undo_error = ret;
+	}
+	/* Never erase the original failure while reporting the result
+	 * of a later stop. Clear the live interlock only on full return. */
+	WRITE_ONCE(p->cleanup, ret);
+	if (ret)
+		return ret;
+	if (p->handoff_checked) {
+		p->adopted = true;
+		p->handoff_checked = false;
+	}
+	p->trace.unwind = "complete";
+	p->released = false;
+	smp_store_release(&p->active, false);
+	return 0;
 }
 
 /* +91fb50 in the factory probe adopts the clock already turned on by
@@ -445,6 +638,7 @@ static int md_start_platform(struct ccci_modem *md)
 	if (!p)
 		return -ENODEV;
 	mutex_lock(&p->lock);
+	p->trace.step = "lk-enter";
 	ret = md1_start_allowed(p);
 	if (ret)
 		goto out;
@@ -457,8 +651,10 @@ static int md_start_platform(struct ccci_modem *md)
 		goto out;
 	}
 	ret = md1_preflight(p, true);
-	if (!ret)
+	if (!ret) {
+		p->trace.step = "lk-top";
 		ret = regmap_read(p->top, 0, &top);
+	}
 	if (ret)
 		goto out;
 	if (top == U32_MAX) {
@@ -477,11 +673,12 @@ static int md_start_platform(struct ccci_modem *md)
 	p->top_expected = top & MD1_CLK_MODE;
 	p->top_restore = MD1_CLK_MODE;
 	p->top_owned = true;
+	p->trace.step = "lk-done";
 	for (i = 0; i < MD1_CHECK_COUNT; i++) {
 		ret = md1_start_allowed(p);
 		if (ret)
 			break;
-		ret = md1_power_call(MD_CHECK_DONE);
+		ret = md1_power_call(p, MD_CHECK_DONE);
 		if (ret != -EAGAIN)
 			break;
 		msleep(MD1_CHECK_MS);
@@ -490,17 +687,24 @@ static int md_start_platform(struct ccci_modem *md)
 		ret = -ETIMEDOUT;
 	if (!ret)
 		ret = md1_start_allowed(p);
+	if (!ret) {
+		p->trace.step = "lk-flag";
+		ret = md1_power_call(p, MD_CHECK_FLAG);
+	}
+	if (!ret) {
+		p->trace.step = "lk-boot";
+		ret = md1_power_call(p, MD_BOOT_STATUS);
+	}
 	if (!ret)
-		ret = md1_power_call(MD_CHECK_FLAG);
-	if (!ret)
-		ret = md1_power_call(MD_BOOT_STATUS);
+		p->handoff_checked = true;
 release:
 	/* +922070 powers down the LK handoff even on check failure. */
+	md1_note_failure(p, ret);
+	p->trace.step = "first-off";
 	cleanup = md1_unwind(p);
 	ret = ret ?: cleanup;
-	if (!ret)
-		p->adopted = true;
 out:
+	md1_note_failure(p, ret);
 	WRITE_ONCE(p->error, ret);
 	mutex_unlock(&p->lock);
 	return ret;
@@ -518,13 +722,16 @@ static int md_cd_power_on(struct ccci_modem *md)
 	if (!p)
 		return -ENODEV;
 	mutex_lock(&p->lock);
+	p->trace.step = "on-enter";
 	if (!p->adopted || !p->flight || p->released) {
 		ret = -EPROTO;
 		goto out;
 	}
 	ret = md1_preflight(p, false);
-	if (!ret)
+	if (!ret) {
+		p->trace.step = "top-read";
 		ret = regmap_read(p->top, 0, &top);
+	}
 	if (ret)
 		goto out;
 	if (top == U32_MAX || (top & MD1_CLK_MODE) != MD1_CLK_MODE) {
@@ -532,24 +739,33 @@ static int md_cd_power_on(struct ccci_modem *md)
 		goto out;
 	}
 	smp_store_release(&p->active, true);
+	p->trace.step = "rails-apply";
 	ret = md1_rails_prepare(&p->rails, true);
 	if (ret)
 		goto undo;
+	p->trace.step = "permit";
 	ret = md1_start_allowed(p);
 	if (ret)
 		goto undo;
 	p->top_restore = top & MD1_CLK_MODE;
 	p->top_expected = 0;
 	p->top_owned = true;
+	p->trace.step = "top-set";
 	ret = md1_top_set(p, 0);
-	if (!ret)
+	if (!ret) {
+		p->trace.step = "spm-on";
 		ret = md1_spm_on(p);
-	if (!ret)
+	}
+	if (!ret) {
+		p->trace.step = "flight";
 		ret = flight_mode_set_by_atf(p, false);
+	}
 	if (!ret)
 		ret = md1_take_gate(p);
-	if (!ret)
+	if (!ret) {
+		p->trace.step = "permit";
 		ret = md1_start_allowed(p);
+	}
 	if (!ret)
 		goto out;
 undo:
@@ -561,6 +777,7 @@ undo:
 	else
 		md1_unwind(p);
 out:
+	md1_note_failure(p, ret);
 	WRITE_ONCE(p->error, ret);
 	mutex_unlock(&p->lock);
 	return ret;
@@ -572,37 +789,48 @@ out:
 static int md_cd_let_md_go(struct ccci_modem *md)
 {
 	struct mt6877_md_power *p = md1_context(md);
-	bool on;
 	int ret;
 
 	if (!p)
 		return -ENODEV;
 	mutex_lock(&p->lock);
+	p->trace.step = "release-enter";
 	if (!p->active || !p->adopted || p->released || p->flight ||
 	    !p->gate_held || p->gate_uncertain || p->error) {
 		ret = -EPROTO;
 		goto out;
 	}
 	ret = md1_start_allowed(p);
-	if (!ret)
-		ret = md1_battery_check();
-	if (!ret)
-		ret = mt6877_md1_pg_state(p->gate, &on);
-	if (!ret && !on)
-		ret = -EHOSTDOWN;
-	if (!ret)
-		ret = md1_start_allowed(p);
 	if (!ret) {
-		p->released = true;
-		ret = md1_power_call(MD_KERNEL_BOOT_UP);
+		p->trace.step = "battery";
+		ret = md1_battery_check();
 	}
-	if (!ret)
+	if (!ret) {
+		p->trace.step = "pre-release";
+		ret = md1_confirm_pg(p, p->trace.step, true);
+		if (!ret && (p->owned_off || __clk_get_enable_count(p->gate) != 1))
+			ret = -EBUSY;
+	}
+	if (!ret) {
+		p->trace.step = "permit";
 		ret = md1_start_allowed(p);
+	}
+	if (!ret) {
+		p->trace.step = "boot-up";
+		p->released = true;
+		p->trace.release_sent = true;
+		ret = md1_power_call(p, MD_KERNEL_BOOT_UP);
+	}
+	if (!ret) {
+		p->trace.step = "post-release";
+		ret = md1_start_allowed(p);
+	}
 	if (!ret)
 		schedule_delayed_work(&p->monitor, msecs_to_jiffies(MD1_WATCH_MS));
 	else
 		bl8000_md_request_stop(ret);
 out:
+	md1_note_failure(p, ret);
 	WRITE_ONCE(p->error, ret);
 	mutex_unlock(&p->lock);
 	return ret;
@@ -621,7 +849,7 @@ static int md_cd_power_off(struct ccci_modem *md, unsigned int timeout)
 		mutex_unlock(&p->lock);
 		return ret;
 	}
-	if (bl8000_hif_suspend_ready()) {
+	if (!bl8000_hif_quiesced()) {
 		mutex_unlock(&p->lock);
 		return -EBUSY;
 	}
@@ -954,6 +1182,8 @@ int ccci_modem_pm_restore_noirq(struct device *dev)
 	if (!p || mt6877_md_power_active(md))
 		return -EBUSY;
 	p->adopted = false;
+	p->handoff_checked = false;
+	p->owned_off = 0;
 	md->per_md_data.config.setting |= MD_SETTING_RELOAD | MD_SETTING_FIRST_BOOT;
 	return 0;
 }

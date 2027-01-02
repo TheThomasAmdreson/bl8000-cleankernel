@@ -638,9 +638,9 @@ static int ccif_stop(unsigned char id)
 		bl_hif_clocks(cc.hw, false);
 	}
 	if (cc.irq1)
-		bl_hif_free_irq(cc.hw->irq[1], &cc);
+		bl_hif_free_irq(cc.hw, 1, &cc);
 	if (cc.irq0)
-		bl_hif_free_irq(cc.hw->irq[0], &cc);
+		bl_hif_free_irq(cc.hw, 0, &cc);
 	if (cc.workers)
 		destroy_workqueue(cc.workers);
 	memset(&cc, 0, sizeof(cc));

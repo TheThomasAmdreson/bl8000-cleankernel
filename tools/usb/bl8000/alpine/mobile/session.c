@@ -76,8 +76,12 @@ static void reset_slot(struct slot_state *p)
 	memset(p, 0, sizeof(*p));
 	p->generation = g ?: 1;
 	p->pin_submitted = pin_submitted;
+	p->packet_voice = ims_unknown();
 	p->cs = p->ps = p->eps = p->nr = p->ims = -1;
 	p->access = p->bearer = p->bearer_extra = p->signal = -1;
+	p->cs_act = p->ps_act = -1;
+	p->nr_ca[0] = p->nr_ca[1] = p->nr_ca[2] = -1;
+	p->power_without_esims = -1;
 	p->rat = p->preference = p->radio = -1;
 	p->nr_support = p->reg_report = p->md_edallow = -1;
 }
@@ -95,31 +99,112 @@ static unsigned int slot_for_dlci(const struct session *s, int dlci)
 	return 0;
 }
 
-static int kernel_session(unsigned long *generation)
+/* No duplicate or prefix match can declare a packet mode. */
+static bool field_is(const char *line, const char *key, const char *value)
 {
-	char text[1024], extra;
-	unsigned long current;
-	FILE *f;
-	bool ok;
-	char *pos;
+	const char *start = strstr(line, key);
+	size_t n = strlen(value);
 
-	f = fopen("/sys/kernel/bl8000_md/state", "re");
-	if (!f)
-		return -errno;
-	ok = fgets(text, sizeof(text), f) && strchr(text, '\n') &&
-		strstr(text, " stage=ready state=4 ready=1 ") &&
-		strstr(text, " fs=1 power=1 ") && strstr(text, " cleanup=0 ");
-	fclose(f);
-	if (!ok)
+	if (!start)
+		return false;
+	start += strlen(key);
+	return !strncmp(start, value, n) && start[n] == ' ' && !strstr(start, key);
+}
+
+/* Read a single status line, so a new boot cannot donate its mode to
+ * another generation. No default to packet service for an unknown ABI.
+ */
+int md_ready_identity(const char *text, unsigned long *generation, bool *ccif_only)
+{
+	static const char prefix[] =
+		"lk=verified lk_error=0 stage=ready state=4 ready=1 prepared=1 "
+		"fs=1 power=1 power_error=0 grant=1 session=";
+	const char *mode = strstr(text, " ccif_only=");
+	bool only;
+	unsigned long current;
+	char extra;
+
+	if (strncmp(text, prefix, sizeof(prefix) - 1) ||
+	    !strstr(text, " failed_at=none error=0 cleanup=0 "))
 		return -ENOLINK;
-	pos = strstr(text, " session=");
-	if (!pos || sscanf(pos, " session=%lu%c", &current, &extra) != 2 ||
+	if (!mode || (strcmp(mode, " ccif_only=0\n") && strcmp(mode, " ccif_only=1\n")) ||
+	    strchr(text, '\n') != text + strlen(text) - 1 ||
+	    sscanf(text + sizeof(prefix) - 1, "%lu%c", &current, &extra) != 2 ||
 	    extra != ' ' || !current)
 		return -EPROTO;
-	if (*generation && *generation != current)
+	only = !strcmp(mode, " ccif_only=1\n");
+	if (only) {
+		if (!field_is(text, " dma_mode=", "ccif"))
+			return -EPROTO;
+	} else {
+		bool eea = field_is(text, " dma_mode=", "eea");
+
+		if (!field_is(text, " lk_dpmaif=", "guarded") ||
+		    !field_is(text, " dma_error=", "0") ||
+		    !field_is(text, " ccif_probe=", "0") ||
+		    (!eea && !field_is(text, " dma_mode=", "strict")) ||
+		    (eea && (!field_is(text, " md_profile=", "eea155") ||
+			     !field_is(text, " eea_pack=", "1"))) ||
+		    (!field_is(text, " dma_check=", "ok") &&
+		     !(eea && field_is(text, " dma_check=", "eea-visible"))))
+			return -EPROTO;
+	}
+	if (*generation && (*generation != current || *ccif_only != only))
 		return -ESTALE;
 	*generation = current;
+	*ccif_only = only;
 	return 0;
+}
+
+static int kernel_session(struct session *s)
+{
+	char text[1024];
+	FILE *f = fopen("/sys/kernel/bl8000_md/state", "re");
+	int ret;
+
+	if (!f)
+		return -errno;
+	ret = fgets(text, sizeof(text), f) && strchr(text, '\n') ?
+		md_ready_identity(text, &s->generation, &s->ccif_only) : -ENOLINK;
+	if (!ret)
+		s->eea_md1 = field_is(text, " md_profile=", "eea155");
+	fclose(f);
+	return ret;
+}
+
+/* EEA +39f318..+39f368 carries the AID before the action. Bind an
+ * explicit subscription to its slot and SIM generation. The mux callback
+ * only queues metadata. It must never issue a nested command.
+ */
+static void bearer_event(struct session *s, unsigned int slot,
+			 const struct bl_radio_reply *r)
+{
+	struct slot_state *p = &s->slots[slot - 1];
+	struct ims_state *im = &p->packet_voice;
+	unsigned int i;
+	int64_t now;
+
+	if (!im->listening || im->error || s->ccif_only || !s->eea_md1 ||
+	    p->sim != BL_SIM_READY)
+		return;
+	if (r->event == 2 || r->event == 3) {
+		im->epoch++;
+		if (r->event == 3)
+			im->rejects++;
+		im->queued = 0;
+		wipe(im->queue, sizeof(im->queue));
+		return;
+	}
+	im->notifications++;
+	for (i = 0; i < im->queued; ++i)
+		if (im->queue[i].aid == r->pdn && im->queue[i].action == r->event)
+			return;
+	now = session_now();
+	if (im->queued == IMS_EVENTS || now < 0) {
+		im->error = now < 0 ? -EIO : -ENOBUFS;
+		return;
+	}
+	im->queue[im->queued++] = (struct ims_update){ r->pdn, r->event, now + QUERY_MS };
 }
 
 /* No name, phone number, PLMN, location area or cell identity is kept. */
@@ -146,36 +231,121 @@ static void notify(struct session *s, unsigned int slot,
 		break;
 	case BL_RADIO_EREG:
 	case BL_RADIO_CREG:
+		p->reg_events.cs++;
 		p->cs = r->status;
+		p->cs_act = r->kind == BL_RADIO_EREG ? r->act : -1;
 		break;
 	case BL_RADIO_EGREG:
 	case BL_RADIO_CGREG:
+		p->reg_events.ps++;
 		p->ps = r->status;
+		p->ps_act = r->kind == BL_RADIO_EGREG ? r->act : -1;
 		break;
 	case BL_RADIO_CEREG:
+		p->reg_events.eps++;
 		p->eps = r->status;
 		break;
 	case BL_RADIO_C5GREG:
+		p->reg_events.nr++;
 		p->nr = r->status;
 		break;
 	case BL_RADIO_CIREG:
+	case BL_RADIO_CIREGU:
+		p->reg_events.ims++;
 		p->ims = r->status;
+		p->packet_voice.caps = r->ims_caps;
+		p->packet_voice.caps_valid = r->ims_caps_valid;
+		break;
+	case BL_RADIO_CIREPI:
+		p->reg_events.vops++;
+		p->packet_voice.vops = r->status;
+		break;
+	case BL_RADIO_SRVCC:
+		p->packet_voice.handovers++;
+		p->changes++;
+		break;
+	case BL_RADIO_SPEECH:
+		p->packet_voice.speech = r->status;
+		break;
+	case BL_RADIO_IMS_TRANSITION:
+		p->packet_voice.pending = r->status;
+		p->packet_voice.transitions++;
+		break;
+	case BL_RADIO_IMS_READY:
+		p->packet_voice.enabled = r->status;
+		p->packet_voice.pending = -1;
+		p->packet_voice.transitions++;
+		if (!r->status) {
+			p->packet_voice.epoch++;
+			p->packet_voice.speech = -1;
+			p->packet_voice.listening = false;
+			p->packet_voice.queued = 0;
+			wipe(p->packet_voice.queue, sizeof(p->packet_voice.queue));
+			p->reg_events.ims++;
+			p->ims = 0;
+			p->packet_voice.caps_valid = false;
+			p->packet_voice.caps = 0;
+		}
 		break;
 	case BL_RADIO_ECSQ:
 	case BL_RADIO_CSQ:
-		if (r->signal_count)
+		if (r->signal_count) {
+			struct bl_rf rf;
+			int group = bl_radio_measure(r, &rf);
+
 			p->signal = r->signal[0];
+			p->signal_events++;
+			if (group >= 0 && s->eea_md1) {
+				p->rf[group] = (struct rf_sample) {
+					.value = rf, .observed = session_now(),
+					.valid = true, .event = true,
+				};
+				p->rf_events[group]++;
+			}
+		}
+		break;
+	case BL_RADIO_EOPS:
+		p->access = r->act;
+		break;
+	case BL_RADIO_ENRCABAND:
+		if (r->mode < 0)
+			memcpy(p->nr_ca, r->nr_ca, sizeof(p->nr_ca));
 		break;
 	case BL_RADIO_PSBEARER:
 		p->bearer = r->bearer;
 		p->bearer_extra = r->bearer_extra;
 		break;
+	case BL_RADIO_EAIC:
+		if (s->eea_md1 && p->watching && p->sim == BL_SIM_READY &&
+		    s->subscribed[slot - 1]) {
+			struct incoming_offer *a = &p->offer;
+			int64_t now = session_now();
+
+			if (a->ticket && a->index == r->call_index &&
+			    a->sequence == r->event && a->mode == r->call_mode)
+				break;
+			p->changes++;
+			wipe(a, sizeof(*a));
+			if (now < 0 || (r->call_mode != 0 && r->call_mode != 20))
+				break;
+			a->ticket = ++s->offer_seq ?: ++s->offer_seq;
+			a->index = r->call_index;
+			a->sequence = r->event;
+			a->mode = r->call_mode;
+			a->expires = now + 20000;
+		}
+		break;
 	case BL_RADIO_RING:
+		p->offer.attempted = true;
 		p->incoming++;
 		break;
 	case BL_RADIO_CALL_HINT:
 	case BL_RADIO_ECPI:
 	case BL_RADIO_NO_CARRIER:
+		if (r->kind == BL_RADIO_NO_CARRIER ||
+		    (r->kind == BL_RADIO_ECPI && r->call_index == p->offer.index &&
+		     r->event == 133))
+			p->offer.attempted = true;
 		p->changes++;
 		break;
 	default:
@@ -208,7 +378,7 @@ static void accept_line(struct session *s, int dlci, struct line *input)
 	struct pending *p = s->pending[dlci];
 	unsigned int slot = slot_for_dlci(s, dlci);
 	bool response;
-	char *text = input->text;
+	char *text = input->len > LINE_CAP ? s->survey : input->text;
 	size_t n = input->len;
 	int ret;
 
@@ -259,6 +429,14 @@ static void accept_line(struct session *s, int dlci, struct line *input)
 	if (p && p->result->complete)
 		p = NULL;
 	response = p && p->prefix && starts(text, p->prefix);
+	if (!response && starts(text, "+CUSD:")) {
+		if (dlci == bl_radio_slot_dlci(slot, s->major, BL_RADIO_URC) ||
+		    dlci == bl_radio_slot_dlci(slot, s->major, BL_RADIO_SS))
+			ussd_notify(s, slot, text, n);
+		else
+			s->skipped++;
+		return;
+	}
 	if (!response && data_event(s, dlci, slot, text, n))
 		return;
 	ret = bl_radio_parse(text, n, response, &r);
@@ -295,7 +473,18 @@ static void accept_line(struct session *s, int dlci, struct line *input)
 		}
 		return;
 	}
-	if (!ret)
+	if (starts(text, "+EAIC:") && (ret ||
+	    dlci != bl_radio_slot_dlci(slot, s->major, BL_RADIO_URC))) {
+		s->slots[slot - 1].offer.attempted = true;
+		s->malformed++;
+		return;
+	}
+	if (!ret && r.kind == BL_RADIO_IMS_PDN) {
+		if (dlci == bl_radio_slot_dlci(slot, s->major, BL_RADIO_URC))
+			bearer_event(s, slot, &r);
+		else
+			s->skipped++;
+	} else if (!ret)
 		notify(s, slot, &r);
 	else if (ret == -ENOMSG)
 		s->skipped++;
@@ -315,15 +504,46 @@ static void receive(void *opaque, int dlci, const unsigned char *b, size_t len)
 	}
 	input = &s->lines[dlci];
 	for (i = 0; !s->failed && i < len; ++i) {
+		struct pending *p = s->pending[dlci];
+
+		if (input->drain_survey) {
+			if (b[i] == '\r' || b[i] == '\n')
+				input->drain_survey = false;
+			continue;
+		}
 		if (b[i] == '\r' || b[i] == '\n') {
 			if (input->len) {
-				input->text[input->len] = '\0';
+				char *text = input->len > LINE_CAP ? s->survey : input->text;
+
+				text[input->len] = '\0';
 				accept_line(s, dlci, input);
-				wipe(input->text, input->len);
+				wipe(text, input->len);
 				input->len = 0;
 			}
-		} else if (!b[i] || input->len >= LINE_CAP) {
+		} else if (!b[i]) {
 			s->failed = -EBADMSG;
+		} else if (input->len >= LINE_CAP) {
+			/* Extend only the pending COPS survey reply. A long name
+			 * must never change the line limit for ordinary AT or SMS.
+			 * Drain an oversize response through its delimiter and
+			 * wait for its final result to keep the protocol aligned. */
+			if (!p || !p->survey || p->result->complete || input->continuation ||
+			    (input->len == LINE_CAP && !starts(input->text, "+COPS:"))) {
+				s->failed = -EBADMSG;
+				break;
+			}
+			if (input->len == LINE_CAP) {
+				memcpy(s->survey, input->text, LINE_CAP);
+				wipe(input->text, LINE_CAP);
+			}
+			if (input->len == BL_RADIO_SURVEY_LINE) {
+				wipe(s->survey, input->len);
+				input->len = 0;
+				input->drain_survey = true;
+				p->result->parse_error = -EMSGSIZE;
+			} else {
+				s->survey[input->len++] = (char)b[i];
+			}
 		} else if (b[i] == '>' && !input->len && s->pending[dlci] &&
 			   s->pending[dlci]->submitting) {
 			/* This RIL sends CMGS in one command. Never add Ctrl-Z
@@ -332,6 +552,60 @@ static void receive(void *opaque, int dlci, const unsigned char *b, size_t len)
 		} else {
 			input->text[input->len++] = (char)b[i];
 		}
+	}
+}
+
+/* EEA RmcDcImsDataChannel2ReqHandler +39de4c initializes the
+ * notification policy to zero. For that mode +39e2f4..+39e3b0
+ * acknowledges the AID with zero. The response acknowledges the
+ * notification only. No route, PDN ownership or IMS status follows.
+ */
+static void ims_pump(struct session *s)
+{
+	unsigned int i;
+
+	if (s->servicing || s->failed || s->exiting || !s->eea_md1 || s->ccif_only)
+		return;
+	for (i = 0; i < SLOTS; ++i) {
+		struct slot_state *p = &s->slots[i];
+		struct ims_state *im = &p->packet_voice;
+		unsigned int generation = p->generation, epoch = im->epoch;
+		int dlci, ret, cme, cms;
+		int64_t now;
+		char command[56];
+
+		if (!im->listening || im->error || !im->queued)
+			continue;
+		dlci = bl_radio_slot_dlci(i + 1, s->major, BL_RADIO_DATA2);
+		now = session_now();
+		if (p->sim != BL_SIM_READY || dlci <= 0 || dlci >= BL_MUX_DLCIS ||
+		    now < 0 || now >= im->queue[0].deadline) {
+			im->error = -ESTALE;
+			continue;
+		}
+		if (s->pending[dlci])
+			continue;
+		snprintf(command, sizeof(command), "AT+EIMSPDN= \"confirm\", %d, 0",
+			 im->queue[0].aid);
+		cme = s->cme;
+		cms = s->cms;
+		s->servicing = true;
+		ret = at_simple(s, i + 1, BL_RADIO_DATA2, command);
+		s->servicing = false;
+		s->cme = cme;
+		s->cms = cms;
+		wipe(command, sizeof(command));
+		if (generation != p->generation || epoch != im->epoch || !im->queued)
+			return;
+		if (ret) {
+			im->error = ret;
+			return;
+		}
+		im->confirms++;
+		im->queued--;
+		memmove(im->queue, im->queue + 1, im->queued * sizeof(im->queue[0]));
+		wipe(&im->queue[im->queued], sizeof(im->queue[0]));
+		return;
 	}
 }
 
@@ -349,9 +623,11 @@ int session_pump(struct session *s, int milliseconds)
 	for (i = 1; !s->failed && i < BL_MUX_DLCIS; i++)
 		if (s->lines[i].continuation && now >= s->lines[i].discard_at)
 			s->failed = -EPROTO;
+	ussd_expire(s, now);
 	speech_pump(s);
 	if (!s->failed)
 		sms_pump(s);
+	ims_pump(s);
 	if (!s->failed && !s->servicing)
 		data_service(s);
 	return s->failed;
@@ -384,25 +660,31 @@ int session_attach(struct session *s, unsigned int major, int owner_fd)
 	int ret;
 
 	s->owner_fd = -1;
-	if (!valid_slot(major))
+	if (major && !valid_slot(major))
 		return -EINVAL;
 	s->epoch = (uint64_t)session_now();
 	if (!s->epoch || s->epoch == UINT64_MAX)
 		return -EIO;
-	s->major = major;
+	/* During discovery the two array positions are physical channel
+	 * groups. No client is published until queryMainProtocol resolves
+	 * both. URCs remain on their original DLCI across the binding. */
+	s->discover_primary = !major;
+	s->major = major ?: 1;
 	for (i = 0; i < SLOTS; ++i)
 		reset_slot(&s->slots[i]);
-	ret = kernel_session(&s->generation);
+	ret = kernel_session(s);
 	if (ret)
 		return ret;
+	if (s->discover_primary && !s->eea_md1)
+		return -EOPNOTSUPP;
 	ret = mark_session(s, owner_fd);
 	if (ret)
 		return ret;
 	ret = bl_mux_start(&s->mux, receive, s);
 	for (i = 1; !ret && i <= SLOTS; ++i)
-		ret = bl_mux_open(&s->mux, bl_radio_slot_dlci(i, major, BL_RADIO_URC));
+		ret = bl_mux_open(&s->mux, bl_radio_slot_dlci(i, s->major, BL_RADIO_URC));
 	if (!ret)
-		ret = kernel_session(&s->generation);
+		ret = kernel_session(s);
 	if (ret)
 		s->failed = ret;
 	return s->failed;
@@ -482,23 +764,44 @@ int at_request(struct session *s, unsigned int slot, int role, const char *comma
 	struct pending p = { .prefix = prefix, .consume = consume, .context = context };
 	struct at_result scratch = { 0 };
 	int dlci, ret;
-	char wire[BL_MUX_N1];
-	size_t n;
+	char wire[USSD_WIRE_BYTES];
+	size_t n, sent = 0;
 	int64_t limit;
+	unsigned int bearer_epoch = 0;
+	bool confirm, dialog, cancel;
 
 	if (!result)
 		result = &scratch;
 	*result = (struct at_result){ 0 };
-	if (!valid_slot(slot) || !command || !timeout || timeout > 600000U)
+	if (!valid_slot(slot) || !command || !timeout || timeout > OPERATOR_MS)
 		return -EINVAL;
+	dialog = role == BL_RADIO_SS && starts(command, "AT+ECUSD=2,1,\"");
+	cancel = role == BL_RADIO_SS && !strcmp(command, "AT+ECUSD=2,2");
+	if (role == BL_RADIO_SS && (!s->eea_md1 ||
+	    (!dialog && !cancel && strcmp(command, "AT+CUSD=1") &&
+	     !starts(command, "AT+EAPPROVE=\""))))
+		return -EOPNOTSUPP;
+	p.survey = role == BL_RADIO_NRT && !strcmp(command, "AT+COPS=?");
+	if (timeout > 600000U && !p.survey &&
+	    !(role == BL_RADIO_NETWORK && (starts(command, "AT+COPS=1,") ||
+					    !strcmp(command, "AT+EOPS=0"))))
+		return -EINVAL;
+	if (s->ccif_only && (role == BL_RADIO_DATA || role == BL_RADIO_DATA2 ||
+			     role == BL_RADIO_NETAGENT))
+		return -EOPNOTSUPP;
+	confirm = role == BL_RADIO_DATA2 && starts(command, "AT+EIMSPDN= \"confirm\",");
+	if (confirm)
+		bearer_epoch = s->slots[slot - 1].packet_voice.epoch;
 	p.result = result;
 	p.slot = slot;
 	p.submitting = starts(command, "AT+CMGS=");
 	p.call_result = starts(command, "ATD") || !strcmp(command, "ATA") ||
-		!strcmp(command, "ATH") || starts(command, "AT+CHLD=");
+		!strcmp(command, "ATH") || starts(command, "AT+CHLD=") ||
+		starts(command, "AT+VTS=") || starts(command, "AT+EAIC=");
 	p.sms_result = starts(command, "AT+CMGS=") || starts(command, "AT+CMGF=") ||
 		starts(command, "AT+ECDSCNMA=") || starts(command, "AT+CNMA=") ||
-		starts(command, "AT+CNMI") || starts(command, "AT+CSMS");
+		starts(command, "AT+CNMI") || starts(command, "AT+CSMS") ||
+		!strcmp(command, "AT+CPMS?");
 	if (role == BL_RADIO_NETAGENT && starts(command, "AT+EIF="))
 		dlci = BL_EIF_CMD_DLCI;
 	else
@@ -514,10 +817,10 @@ int at_request(struct session *s, unsigned int slot, int role, const char *comma
 	if (s->failed || s->pending[dlci])
 		return s->failed ?: -EBUSY;
 	n = strlen(command);
-	if (n < 2 || n >= sizeof(wire) || strncmp(command, "AT", 2) ||
+	if (n < 2 || n >= (dialog ? sizeof(wire) : BL_MUX_N1) || strncmp(command, "AT", 2) ||
 	    strpbrk(command, "\r\n"))
 		return -EINVAL;
-	ret = kernel_session(&s->generation);
+	ret = kernel_session(s);
 	if (ret)
 		return s->failed = ret;
 	p.generation = s->slots[slot - 1].generation;
@@ -533,8 +836,45 @@ int at_request(struct session *s, unsigned int slot, int role, const char *comma
 			ret = s->failed ?: -ESTALE;
 			break;
 		}
-		if ((p.submitting || p.call_result || starts(command, "AT+CPIN=") ||
+		if (confirm) {
+			struct slot_state *state = &s->slots[slot - 1];
+			struct ims_state *im = &state->packet_voice;
+			int64_t now = session_now();
+
+			if (im->epoch != bearer_epoch || !im->listening || im->error ||
+			    !im->queued || now < 0 || now >= im->queue[0].deadline ||
+			    state->sim != BL_SIM_READY || !s->eea_md1 || s->ccif_only) {
+				ret = -ESTALE;
+				break;
+			}
+		}
+		if (role == BL_RADIO_CALL && starts(command, "AT+EAIC=") &&
+		    strcmp(command, "AT+EAIC=2")) {
+			const struct incoming_offer *a = &s->slots[slot - 1].offer;
+			int64_t now = session_now();
+
+			if (!s->offer_expect || s->offer_expect != a->ticket || a->attempted ||
+			    now < 0 || now >= a->expires) {
+				ret = -ESTALE;
+				break;
+			}
+		}
+		if (role == BL_RADIO_SS) {
+			struct ussd_dialog *u = &s->slots[slot - 1].ussd;
+
+			if (!s->eea_md1 || s->slots[slot - 1].sim != BL_SIM_READY ||
+			    ((dialog || cancel) && s->ussd_expect != u->serial) ||
+			    ((cancel || s->ussd_reply) && !u->active)) {
+				ret = -ESTALE;
+				break;
+			}
+		}
+		if ((role == BL_RADIO_SS || p.submitting || p.call_result || p.survey || starts(command, "AT+EIMS=") ||
+		     starts(command, "AT+EIMSPDN= \"onoff\",") ||
+		     starts(command, "AT+CPIN=") ||
 		     starts(command, "AT+ERAT=") || !strcmp(command, "AT+EOPS=0") ||
+		     starts(command, "AT+COPS=1,") || starts(command, "AT+EFUN=") ||
+		     starts(command, "AT+ESADM=") || !strcmp(command, "AT+ESIMS") ||
 		     starts(command, "AT+EAPNACT=1,")) && !client_connected(s)) {
 			ret = -ECANCELED;
 			break;
@@ -548,8 +888,23 @@ int at_request(struct session *s, unsigned int slot, int role, const char *comma
 			ret = -ESTALE;
 			break;
 		}
+		/* EEA permits 182 UCS-2 units. The long form spans two
+		 * UIH frames with only one final CR. Never replay a prefix. */
+		size_t part = n - sent;
+
+		if (dialog && part > s->mux.n1[dlci])
+			part = s->mux.n1[dlci];
+		if (!part || part > BL_MUX_N1) {
+			ret = -EMSGSIZE;
+			break;
+		}
 		ret = s->pending[dlci] || s->lines[dlci].len || s->lines[dlci].continuation ?
-		      -EAGAIN : bl_mux_write(&s->mux, dlci, wire, n);
+		      -EAGAIN : bl_mux_write(&s->mux, dlci, wire + sent, part);
+		if (!ret) {
+			sent += part;
+			if (sent < n)
+				continue;
+		}
 		if (ret != -EAGAIN)
 			break;
 		ret = session_pump(s, 20);
@@ -557,11 +912,25 @@ int at_request(struct session *s, unsigned int slot, int role, const char *comma
 			break;
 	}
 	wipe(wire, sizeof(wire));
-	if (ret && s->mux.error)
-		result->sent = true; /* transport error, possibly partial */
+	if (ret && (s->mux.error || sent)) {
+		result->sent = true;
+		/* A partial line may still be in the modem's parser. Do not
+		 * let a later command complete that line. */
+		if (sent && !s->failed)
+			s->failed = ret;
+	}
 	if (ret)
 		return s->mux.error ? (s->failed = ret) : ret;
 	result->sent = true;
+	if (dialog) {
+		struct ussd_dialog *u = &s->slots[slot - 1].ussd;
+
+		wipe(u, sizeof(*u));
+		u->active = u->waiting = true;
+		u->status = -1;
+		u->serial = ++s->ussd_seq ?: ++s->ussd_seq;
+		u->until = session_now() + USSD_TTL;
+	}
 	s->pending[dlci] = &p;
 	limit = session_now() + timeout;
 	while (!result->complete && !s->failed) {

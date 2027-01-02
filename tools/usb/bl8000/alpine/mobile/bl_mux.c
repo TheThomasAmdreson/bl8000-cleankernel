@@ -50,11 +50,12 @@ enum {
 };
 
 /* Only data paths present on the 2-SIM build. The control channel is
- * private. Do not expose engineering, VT or unrelated MD channels.
+ * private. DLCI 26/27 is only used by the closed SS dispatcher. No
+ * raw terminal, engineering console or VT device is registered.
  */
 static bool permitted(int dlci)
 {
-	return (dlci >= 1 && dlci <= 10) ||
+	return (dlci >= 1 && dlci <= 10) || dlci == 26 || dlci == 27 ||
 	       (dlci >= 42 && dlci <= 45) ||
 	       (dlci >= 54 && dlci <= 61);
 }

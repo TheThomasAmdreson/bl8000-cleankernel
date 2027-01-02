@@ -9,6 +9,7 @@
 #include <linux/clk-provider.h>
 #include <linux/console.h>
 #include <linux/ctype.h>
+#include <linux/delay.h>
 #include <linux/fb.h>
 #include <linux/initrd.h>
 #include <linux/i2c.h>
@@ -35,6 +36,9 @@
 
 #include "bl8000-layout.h"
 #include "bl8000-scanout.h"
+#ifdef CONFIG_DRM_BL8000_NATIVE
+#include "bl8000-native-layout.h"
+#endif
 
 #define BL_PG_MASK		BIT(18)
 #define BL_UPDATE_MS		40
@@ -618,6 +622,12 @@ static int bl8000_present(const void *src, size_t size, u32 pitch,
 		goto out;
 	}
 #endif
+#ifdef BL8000_PANEL_DCS
+	if (bl8000_native_panel_dark()) {
+		ret = -EHOSTDOWN;
+		goto out;
+	}
+#endif
 	if (fb->preview || (preview && fb->kms_front)) {
 		ret = -EBUSY;
 		goto out;
@@ -993,6 +1003,9 @@ static void __init bl8000_connect(struct bl8000_fb *fb)
 		pr_warn("BL8000: KMS registration failed (%d), fbdev retained\n",
 			ret);
 #endif
+#ifdef CONFIG_DRM_BL8000_NATIVE
+	bl_direct_files(fb->dir);
+#endif
 	bl8000_refresh_register(fb->dir);
 start_console:
 	/* Registering fbcon can dirty the shadow before clocks/planes have
@@ -1070,6 +1083,9 @@ struct bl8000_sleep {
 	const char *stage;
 	unsigned int attempts, resumed, level, keep, slots;
 	bool armed, blocked, touch, dark, kms, saved, frozen;
+#ifdef BL8000_PANEL_DCS
+	bool panel_restore;
+#endif
 	int error, recovery, kms_error, pwm_error, touch_error, match;
 };
 
@@ -1265,6 +1281,16 @@ static int bl8000_sleep_restore(struct bl8000_fb *fb, struct bl8000_sleep *s)
 			ret = bl8000_dsi_retention(&s->after, &s->before);
 		}
 	}
+#ifdef BL8000_PANEL_DCS
+	/* Restore the console before exposing the first illuminated frame.
+	 * An already manually sleeping panel stays asleep across suspend. */
+	if (!ret && s->panel_restore) {
+		s->stage = "resume-dcs";
+		mutex_lock(&scan_lock);
+		ret = bl8000_panel_pm_exit();
+		mutex_unlock(&scan_lock);
+	}
+#endif
 	if (ret) {
 		s->blocked = true;
 		mutex_lock(&scan_lock);
@@ -1352,6 +1378,16 @@ int bl8000_display_suspend(int *restore)
 	ret = bl8000_sleep_freeze(fb, s);
 	if (ret)
 		goto fail;
+#ifdef BL8000_PANEL_DCS
+	/* Input and PWM have quiesced; DRM and fbcon are frozen. A failed
+	 * or cancelled entry uses the regular restore path below. */
+	s->stage = "suspend-dcs";
+	mutex_lock(&scan_lock);
+	ret = bl8000_panel_pm_enter(&s->panel_restore);
+	mutex_unlock(&scan_lock);
+	if (ret)
+		goto fail;
+#endif
 	s->stage = "retained";
 	smp_store_release(&s->armed, true);
 	goto out;
@@ -1416,5 +1452,106 @@ static void __init bl8000_sleep_register(struct kobject *dir)
 {
 	if (sysfs_create_file(dir, &sleep_attr.attr))
 		pr_warn("BL8000: display sleep diagnostics unavailable\n");
+}
+#endif
+
+#ifdef CONFIG_DRM_BL8000_NATIVE
+/* Opt-in via the dedicated boot image. Unknown or duplicate selections
+ * cannot convert a working console boot into an experimental DMA session.
+ */
+static bool native_seen __initdata;
+static bool native_requested __ro_after_init;
+
+static int __init bl8000_native_profile(char *arg)
+{
+	native_requested = !native_seen && arg && !strcmp(arg, "native");
+	native_seen = true;
+	return 1;
+}
+__setup("bl8000.kms=", bl8000_native_profile);
+
+bool bl8000_native_requested(void)
+{
+	return native_requested;
+}
+
+/* The DRM owner keeps its own mutex across a scanout transaction. This
+ * second lock also serializes with fbcon copy work, preview, and suspend.
+ * Successful callers must finish with bl8000_native_unlock(). No console
+ * lock is taken here. In particular the IRQ never takes this mutex.
+ */
+int bl8000_native_lock(struct bl8000_native_pool *pool, bool owned)
+{
+	struct bl8000_fb *fb = &main_fb;
+	unsigned int attempt;
+	int ret;
+
+	BUILD_BUG_ON(BL_FRAME != BL_NATIVE_FRAME);
+	BUILD_BUG_ON(BL_PITCH != BL_NATIVE_PITCH);
+	BUILD_BUG_ON(BL_WIDTH != BL_NATIVE_WIDTH || BL_HEIGHT != BL_NATIVE_HEIGHT);
+	BUILD_BUG_ON(BL_FRAME % PAGE_SIZE);
+	BUILD_BUG_ON(PAGE_SIZE != SZ_4K);
+	if (!native_requested || !pool)
+		return -EOPNOTSUPP;
+	mutex_lock(&scan_lock);
+	if (fb->result || !fb->info || !fb->staging || !fb->vram ||
+	    !fb->connected || !fb->first_frame ||
+	    fb->info->state != FBINFO_STATE_RUNNING)
+		ret = -ENOLINK;
+	else if (fb->preview || fb->kms_front != owned)
+		ret = -EBUSY;
+	else
+		ret = bl_native_layout(fb->layout.base, fb->layout.size,
+				       bl8000_scanout_slots(), pool);
+	if (!ret)
+		ret = bl8000_display_clocked();
+	if (!ret) {
+		const struct bl8000_panel_mode *m;
+
+		pool->hz = bl8000_native_rate_hz();
+		m = bl8000_panel_get_mode(fb->layout.panel, pool->hz);
+		if (!bl_native_rate(pool->hz) || !m ||
+		    m->hactive != BL_WIDTH || m->vactive != BL_HEIGHT)
+			ret = -ESTALE;
+		/* Keep the existing conservative reservation, including the
+		 * second layer's vote after retiring the boot overlay. */
+		else {
+			/* GPU power votes can leave DVFSRC's target pending briefly.
+			 * Retry only this read-only admission check; never change the
+			 * existing bandwidth or OPP limits to get past a transition.
+			 */
+			for (attempt = 0; attempt < 50; attempt++) {
+				ret = bl8000_rate_bandwidth(m);
+				if (ret != -EAGAIN)
+					break;
+				if (attempt + 1 < 50)
+					usleep_range(100, 200);
+			}
+			if (attempt)
+				pr_info("BL8000 native bandwidth admission retries=%u result=%d\n",
+					attempt, ret);
+		}
+	}
+	if (ret)
+		mutex_unlock(&scan_lock);
+	return ret;
+}
+
+void bl8000_native_unlock(bool retain, int error)
+{
+	struct bl8000_fb *fb = &main_fb;
+	bool redraw;
+
+	lockdep_assert_held(&scan_lock);
+	redraw = fb->kms_front && !retain;
+	fb->kms_front = retain;
+	fb->kms_error = error;
+	/* The board and DRM have confirmed the console address before
+	 * handback. Repaint all rows including changes lost while paused.
+	 * If release is uncertain the caller must retain ownership.
+	 */
+	if (redraw)
+		bl8000_dirty(fb->info, 0, BL_HEIGHT);
+	mutex_unlock(&scan_lock);
 }
 #endif

@@ -1007,6 +1007,8 @@ nicMediaStateChange(IN struct ADAPTER *prAdapter,
 		}
 		break;
 
+	case NETWORK_TYPE_P2P:
+		break;
 	default:
 		ASSERT(0);
 	}
@@ -1572,6 +1574,8 @@ uint32_t nicUpdateBssEx(IN struct ADAPTER *prAdapter,
 	DBGLOG(RSN, TRACE, "Update BSS BMC WlanIdx %u\n",
 	       rCmdSetBssInfo.ucBMCWlanIndex);
 
+	rCmdSetBssInfo.ucHiddenSsidMode =
+		prBssInfo->eHiddenSsidType;
 	rlmFillSyncCmdParam(&rCmdSetBssInfo.rBssRlmParam,
 			    prBssInfo);
 
@@ -1593,9 +1597,39 @@ uint32_t nicUpdateBssEx(IN struct ADAPTER *prAdapter,
 					    prConnSettings->fgWapiMode;
 	}
 	else {
-		rCmdSetBssInfo.ucAuthMode = (uint8_t) AUTH_MODE_WPA2_PSK;
-		rCmdSetBssInfo.ucEncStatus = (uint8_t)
-					     ENUM_ENCRYPTION3_KEY_ABSENT;
+		if (prAdapter->fgIsP2PRegistered) {
+			if (kalP2PGetCcmpCipher(prAdapter->prGlueInfo,
+				(uint8_t) prBssInfo->u4PrivateData)) {
+				rCmdSetBssInfo.ucAuthMode =
+				(uint8_t) AUTH_MODE_WPA2_PSK;
+				rCmdSetBssInfo.ucEncStatus =
+					(uint8_t)
+					ENUM_ENCRYPTION3_ENABLED;
+			} else if (kalP2PGetTkipCipher(prAdapter->prGlueInfo,
+					(uint8_t) prBssInfo->u4PrivateData)) {
+				rCmdSetBssInfo.ucAuthMode =
+					(uint8_t) AUTH_MODE_WPA_PSK;
+				rCmdSetBssInfo.ucEncStatus =
+					(uint8_t) ENUM_ENCRYPTION2_ENABLED;
+			} else if (kalP2PGetWepCipher(prAdapter->prGlueInfo,
+					(uint8_t) prBssInfo->u4PrivateData)) {
+				rCmdSetBssInfo.ucAuthMode =
+					(uint8_t) AUTH_MODE_OPEN;
+				rCmdSetBssInfo.ucEncStatus =
+					(uint8_t) ENUM_ENCRYPTION1_ENABLED;
+			} else {
+				rCmdSetBssInfo.ucAuthMode =
+					(uint8_t) AUTH_MODE_OPEN;
+				rCmdSetBssInfo.ucEncStatus =
+					(uint8_t) ENUM_ENCRYPTION_DISABLED;
+			}
+			/* Need the probe response to detect the PBC overlap */
+			rCmdSetBssInfo.ucIsApMode =
+				p2pFuncIsAPMode(
+					prAdapter->rWifiVar.prP2PConnSettings[
+					prBssInfo->u4PrivateData]);
+
+		}
 	}
 	rCmdSetBssInfo.ucDisconnectDetectThreshold = 0;
 
@@ -1653,6 +1687,13 @@ uint32_t nicUpdateBssEx(IN struct ADAPTER *prAdapter,
 			wlandioSetSGStatus(prAdapter,
 			ucSGEnable, 0xFF, ucDutNss);
 		}
+	}
+	else if ((prAdapter->fgIsP2PRegistered) &&
+		 (prBssInfo->eNetworkType == NETWORK_TYPE_P2P) &&
+		 (prBssInfo->eCurrentOPMode == OP_MODE_INFRASTRUCTURE)
+		 && (prBssInfo->prStaRecOfAP != NULL)) {
+		rCmdSetBssInfo.ucStaRecIdxOfAP =
+			prBssInfo->prStaRecOfAP->ucIndex;
 	}
 
 	else
@@ -1798,6 +1839,9 @@ uint32_t nicPmIndicateBssConnected(IN struct ADAPTER
 
 	if ((GET_BSS_INFO_BY_INDEX(prAdapter,
 		ucBssIndex)->eNetworkType == NETWORK_TYPE_AIS)
+	    || ((GET_BSS_INFO_BY_INDEX(prAdapter,
+				ucBssIndex)->eNetworkType == NETWORK_TYPE_P2P)
+		&& (prAdapter->fgIsP2PRegistered))
 	   ) {
 		if (prBssInfo->eCurrentOPMode == OP_MODE_INFRASTRUCTURE &&
 		    prBssInfo->prStaRecOfAP) {

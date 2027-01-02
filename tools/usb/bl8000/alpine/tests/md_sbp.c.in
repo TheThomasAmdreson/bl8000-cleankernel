@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Exercise the exact in-kernel parsers with synthetic inputs. */
+#include <assert.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+static u32 get_unaligned_le32(const u8 *p)
+{
+	return ((u32)p[3] << 24) | ((u32)p[2] << 16) | ((u32)p[1] << 8) | p[0];
+}
+#include "../../../../../fs/ext4/bl8000-sbp.h"
+
+static void cxp(const char *s, size_t n, int expected, u32 expected_value)
+{
+	u32 result = ~0U;
+	assert(sbp_cxp((const u8 *)s, n, &result) == expected);
+	assert(result == (expected ? ~0U : expected_value));
+}
+
+int main(void)
+{
+	/* The second MD word must never be selected. */
+	u8 buf[27] = { [0] = 0x34, [1] = 0x12, [8] = 0x67, [9] = 0x33,
+		       [24] = 0xaa, [25] = 0xbe };
+	u32 n = 0;
+	unsigned int i;
+
+	cxp("0", 1, 0, 0);
+	cxp("  +19\r\n", 7, 0, 19);
+	cxp("2\0\0", 3, 0, 2);
+	cxp("2\0x", 3, -EBADMSG, 0);
+	cxp("", 0, -ENOENT, 0);
+	cxp("-1", 2, -ENOENT, 0);
+	cxp("+", 1, -EBADMSG, 0);
+	cxp("12x", 3, -EBADMSG, 0);
+	cxp("2147483647", 10, 0, 2147483647);
+	cxp("2147483648", 10, -ERANGE, 0);
+	cxp("1111111111111111", 16, -EFBIG, 0);
+	for (i = 0; i < sizeof(buf); i++)
+		if (i != 24 && i != 26)
+			assert(sbp_nvm(buf, i, &n) == -EMSGSIZE && !n);
+	assert(!sbp_nvm(buf, 24, &n) && n == 0x1234);
+	n = 0;
+	assert(!sbp_nvm(buf, 26, &n) && n == 0x1234);
+	for (i = 0; i < 26; i++) {
+		buf[i] ^= 1;
+		n = 0;
+		assert(sbp_nvm(buf, 26, &n) == -EBADMSG && !n);
+		buf[i] ^= 1;
+	}
+	memset(buf, 0, 4);
+	assert(sbp_nvm(buf, 24, &n) == -ENOENT && !n);
+	buf[3] = 0x80;
+	assert(sbp_nvm(buf, 24, &n) == -ENOENT && !n);
+	puts("MD1 EEA startup selector formats, default, lengths and trailer verified");
+	return 0;
+}

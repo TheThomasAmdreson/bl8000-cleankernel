@@ -47,9 +47,11 @@ struct mt6877_conn {
 	void __iomem *src;
 	void __iomem *timeout;
 	void __iomem *commands;
+	unsigned int commands_offset;
 	phys_addr_t emi;
 	unsigned int size;
 	unsigned int fw_step;
+	bool fw_eea;
 	bool rc;
 	bool voted;
 	bool pins;

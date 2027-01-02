@@ -1,0 +1,778 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Offline BL8000/MT6877 panel model. No MMIO, device access or real time. */
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdbool.h>
+#include <sys/types.h>
+#include <stdlib.h>
+#include <string.h>
+#ifndef ENOLINK
+#define ENOLINK 67
+#endif
+#ifndef EHOSTDOWN
+#define EHOSTDOWN 112
+#endif
+#define CONFIG_DRM_BL8000_NATIVE 1
+#define CONFIG_DRM_BL8000_LK 1
+#define CONFIG_BL8000_DSI_BLANK 1
+#define CONFIG_BL8000_SYSTEM_SLEEP 1
+#define CONFIG_BACKLIGHT_BL8000 1
+#define CONFIG_TOUCHSCREEN_BL8000_ILI_LEGACY 1
+#define BL8000_PANEL_DCS 1
+#define IS_ENABLED(x) (x)
+#define __iomem
+#define __init
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define BUILD_BUG_ON(c) _Static_assert(!(c),#c)
+#define BIT(b) (1U<<(b))
+#define GENMASK(h,l) ((UINT32_MAX >> (31-(h))) & (UINT32_MAX<<(l)))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define smp_load_acquire(p) (*(p))
+#define smp_store_release(p,v) (*(p)=(v))
+#define IS_ERR_OR_NULL(x) (!(x))
+#define min(a,b) ((a)<(b)?(a):(b))
+#define U32_MAX UINT32_MAX
+#define PAGE_SIZE 4096
+#define CAP_SYS_ADMIN 1
+#define FB_BLANK_UNBLANK 0
+#define FB_BLANK_POWERDOWN 4
+#define BL_MAX 255
+#define pr_warn(...) ((void)0)
+#define pr_err(...) ((void)0)
+#define scnprintf snprintf
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int64_t s64,ktime_t;
+
+struct mutex { int held; };
+#define DEFINE_MUTEX(x) struct mutex x
+static bool mutex_trylock(struct mutex *m)
+{
+	if(m->held)return false;
+	m->held=1;return true;
+}
+static void mutex_lock(struct mutex *m){assert(mutex_trylock(m));}
+static void mutex_unlock(struct mutex *m){assert(m->held);m->held=0;}
+#define lockdep_assert_held(m) assert((m)->held)
+static DEFINE_MUTEX(access_lock);
+static DEFINE_MUTEX(scan_lock);
+static DEFINE_MUTEX(plane_lock);
+static DEFINE_MUTEX(sleep_lock);
+static bool admin, native_profile, gce_busy, irq_busy, power_lost;
+static unsigned int allocations, pwm_only, ms, us;
+static int duty, match;
+static bool input_enabled, touch_stopped;
+static struct kobject { int registered; } owner;
+struct kobj_attribute {
+	int attr;
+	ssize_t (*show)(struct kobject *, struct kobj_attribute *, char *);
+	ssize_t (*store)(struct kobject *, struct kobj_attribute *, const char *, size_t);
+};
+#define __ATTR(n,m,s,w) {m,s,w}
+static int sysfs_create_file(struct kobject *dir, int *mode)
+{
+	assert(dir==&owner && *mode==0600);
+	dir->registered++;return 0;
+}
+static bool capable(int cap){return cap==CAP_SYS_ADMIN && admin;}
+static bool sysfs_streq(const char *a,const char *b)
+{
+	size_t n=strlen(b);
+	return !strcmp(a,b)||(!strncmp(a,b,n)&&!strcmp(a+n,"\n"));
+}
+static int bl8000_display_clocked(void){return power_lost?-EHOSTDOWN:0;}
+static bool bl8000_native_requested(void){return native_profile;}
+static bool bl8000_gce_idle(void){return !gce_busy;}
+static bool bl_irq_owns_link(void){return irq_busy;}
+static void bl_irq_conflict(bool blank){pwm_only+=blank;}
+static unsigned int bl_direct_allocated(void){return allocations;}
+static void msleep(unsigned int n){ms+=n;}
+static void usleep_range(unsigned int lo,unsigned int hi){assert(lo<=hi);us+=lo;}
+static ktime_t ktime_get(void){return us;}
+static u64 ktime_get_boot_ns(void){return (u64)us*1000U;}
+static s64 ktime_us_delta(ktime_t a,ktime_t b){return a-b;}
+static int bl8000_rate_planes_check(void);
+static int bl8000_console_match(void);
+static int bl8000_console_begin(void);
+static int bl8000_kms_rate_begin(void);
+static void bl8000_console_end(void);
+static void bl8000_kms_rate_end(bool changed,bool blocked);
+static int bl8000_light_begin(void);
+static void bl8000_light_end(void);
+static bool bl_panel_manual(void);
+static int bl_panel_screen(bool on);
+
+/* PANEL */
+struct regmap { bool bad; };
+static struct regmap pins;
+static int regmap_read(struct regmap *m,u32 r,u32 *out)
+{
+	assert(m==&pins);
+	if(m->bad)return -EIO;
+	if(r==0x010 || r==0x110)*out=BIT(8);
+	else if(r==0x030 || r==0x130)*out=BIT(6)|BIT(12)|BIT(13);
+	else *out=0;
+	return 0;
+}
+static u32 rd[1024], ds[1024];
+static u32 readl(void *p);
+static void writel(u32 val,void *p);
+#define readl_poll_timeout(reg,value,cond,delay,limit) ({ \
+	int rc=-ETIMEDOUT; \
+	assert((limit)>=(delay)); \
+	for(int j=0;j<16;j++){(value)=readl(reg);if(cond){rc=0;break;}us+=(delay);} rc; \
+})
+#define readx_poll_timeout(fn,arg,val,cond,delay,limit) ({ \
+	int rc=-ETIMEDOUT; \
+	for(int j=0;j<(limit)/(delay);j++){(val)=fn(arg);if(cond){rc=0;break;}us+=(delay);} rc; \
+})
+#define BL_DSI_INTEN 8
+/* LINK */
+/* RATE */
+static bool bad_bw, foreign, stopped, bad_scan;
+static int bandwidth_eagain;
+static int bl8000_rate_bandwidth(const struct bl8000_panel_mode *m)
+{
+	assert(m==lcd.mode);
+	if(bad_bw)return -ERANGE;
+	if(bandwidth_eagain>0){bandwidth_eagain--;return -EAGAIN;}
+	return 0;
+}
+static int bl8000_rate_planes_check(void)
+{
+	assert(plane_lock.held);
+	return foreign?-ESTALE:0;
+}
+static int bl8000_rate_planes_begin(unsigned int freq)
+{
+	assert(freq==lcd.mode->hz && link_lock.held && scan_lock.held);
+	if(!mutex_trylock(&plane_lock))return -EBUSY;
+	if(foreign){mutex_unlock(&plane_lock);return -ESTALE;}
+	return 0;
+}
+static void bl8000_rate_planes_end(unsigned int freq)
+{
+	assert(freq==lcd.mode->hz);
+	mutex_unlock(&plane_lock);
+}
+
+struct bl8000_kms { struct mutex lock; bool front; };
+static struct bl8000_kms kms;
+static struct {
+	struct bl8000_kms *kms;
+	bool held,running,candidate,irq,referenced,qualified;
+	unsigned int failed,passes,acknowledged,cancelled,receipt,restores,index;
+	int error,cleanup;
+	struct { unsigned int home; } pool;
+} scan;
+static bool bl_direct_busy(void){return scan.held||scan.running;}
+/* KMS */
+static bool open_card, pm_gate;
+static int bl8000_kms_rate_begin(void)
+{
+	if(open_card||pm_gate||bl_direct_busy()||allocations)return -EBUSY;
+	return mutex_trylock(&access_lock)?0:-EBUSY;
+}
+static void bl8000_kms_rate_end(bool changed,bool blocked)
+{
+	assert(!changed&&!blocked);mutex_unlock(&access_lock);
+}
+static int bl8000_console_match(void)
+{
+	assert(scan_lock.held);return match;
+}
+static int bl8000_console_begin(void)
+{
+	assert(access_lock.held);
+	return mutex_trylock(&scan_lock)?0:-EBUSY;
+}
+static void bl8000_console_end(void){mutex_unlock(&scan_lock);}
+/* DCS */
+
+enum fault {
+	GOOD, HEADER_IGNORED, DATA_IGNORED, STICKY_ACK, NO_DONE, FAULT_IRQ,
+	BUS_LOST, BAD_HEADER, DIRTY_START, WRONG_DATA, CHANGED_VFP,
+	ACK_UNKNOWN, LOST_AFTER_ACK, STOP_AFTER_ACK, STUCK_START, FAILED_RESTORE
+};
+static enum fault fail;
+static int fail_cmd, arming, poll_count;
+static unsigned int triggers,writes,reads,data_writes;
+static unsigned int rdma_ack_writes;
+static bool rdma_reassert_after_ack,rdma_reasserted;
+static u32 history[32],time_ms[32];
+#define REG(a) ds[(a)/4]
+#define VM REG(DSI_VM_CMD_CON)
+#define ST REG(DSI_START)
+#define IS REG(DSI_INTSTA)
+#define PAYLOAD REG(BL_VM_DATA0)
+#define INTE REG(BL_DSI_INTEN)
+#define STALE (BIT(4)|BIT(2)|BIT(8))
+static bool at(unsigned int target)
+{
+	return fail_cmd>=0 && target==(unsigned int)fail_cmd;
+}
+static u32 readl(void *ptr)
+{
+	u32 *p=ptr;
+	reads++;
+	if((uintptr_t)p>=(uintptr_t)rd && (uintptr_t)p<(uintptr_t)(rd+1024)){
+		if(p==rd+RDMA_OUT_Y/4){
+			if(rdma_reassert_after_ack && rdma_ack_writes && !rdma_reasserted){
+				rd[RDMA_INTSTA/4]|=BIT(4);rdma_reasserted=true;
+			}
+			unsigned int frame=1000000U/lcd.mode->hz;
+			return stopped?123:bad_scan?3000:(us%frame)*2460U/frame;
+		}
+		return *p;
+	}
+	assert((uintptr_t)p>=(uintptr_t)ds && (uintptr_t)p<(uintptr_t)(ds+1024));
+	if(p==&REG(DSI_VM_STATE))return BIT((us/400u)%4);
+	if(p==&IS && arming && ++poll_count==3){
+		if(at(triggers) && fail==NO_DONE)return *p;
+		if(at(triggers) && fail==ACK_UNKNOWN)return U32_MAX;
+		if(at(triggers) && fail==FAULT_IRQ)IS|=BIT(12);
+		if(at(triggers) && fail==BAD_HEADER)VM^=BIT(15);
+		if(at(triggers) && fail==BUS_LOST)power_lost=true;
+		if(at(triggers) && fail==STUCK_START)ST|=BIT(9);
+		if(at(triggers) && fail==WRONG_DATA)PAYLOAD^=0x2;
+		if(at(triggers) && fail==CHANGED_VFP)REG(DSI_VFP)++;
+		if(at(triggers) && fail==LOST_AFTER_ACK)foreign=true;
+		if(at(triggers) && fail==STOP_AFTER_ACK)stopped=true;
+		IS|=DSI_VM_CMD_DONE;
+	}
+	return *p;
+}
+static void writel(u32 val,void *ptr)
+{
+	u32 *p=ptr;
+	if(p==rd+RDMA_INTSTA/4){
+		assert(scan_lock.held && link_lock.held && plane_lock.held && refresh_lock.held);
+		assert(val==(u32)~BIT(4));
+		rdma_ack_writes++;
+		*p&=val;
+		return;
+	}
+	assert(!duty && (!input_enabled || touch_stopped) && panel_pm.armed);
+	assert((access_lock.held || pm_gate || touch_stopped) &&
+	       scan_lock.held && link_lock.held && plane_lock.held && refresh_lock.held);
+	assert(!power_lost && !irq_busy && !gce_busy);
+	writes++;
+	if(p==&IS){
+		assert(val==(u32)~DSI_VM_CMD_DONE);
+		if(fail==STICKY_ACK && at(triggers+1))IS|=DSI_VM_CMD_DONE;
+		else IS&=val;
+		return;
+	}
+	if(p==&PAYLOAD){
+		assert(!arming);
+		data_writes++;
+		if(fail==DATA_IGNORED && at(triggers+1))return;
+		assert(val==BL_VM_PAGE0 || val==0x12345678U);
+		*p=val;return;
+	}
+	if(p==&VM){
+		assert(!arming);
+		if(fail==HEADER_IGNORED && at(triggers+1) && val!=BL_VM_IDLE)return;
+		if(fail==FAILED_RESTORE && at(triggers) && val==BL_VM_IDLE)return;
+		*p=val;return;
+	}
+	assert(p==&ST && !(val & ~(DSI_VM_START|BIT(0))));
+	assert((val&BIT(0))==(ST&BIT(0)));
+	if(val & DSI_VM_START){
+		assert(!(ST&DSI_VM_START) && !arming && !(IS&DSI_VM_CMD_DONE));
+		assert(triggers<ARRAY_SIZE(history));
+		if(VM==0x42923)assert(PAYLOAD==BL_VM_PAGE0);
+		history[triggers]=VM;
+		time_ms[triggers++]=ms;
+		poll_count=0;arming=1;
+	}else{
+		if(!arming && fail==DIRTY_START && at(triggers+1))val|=BIT(8);
+		arming=0;
+	}
+	ST=val;
+}
+
+static struct bl8000_panel_ops bl8000_active_ops;
+static int check_stream(struct bl8000_link *l){(void)l;assert(false);return -EINVAL;}
+/* SCREEN */
+struct bl8000_pwm { bool lit,blanked,sleeping,pm_failed; };
+struct backlight_device {
+	struct { int brightness,power; } props;
+	struct bl8000_pwm *p;
+};
+static struct bl8000_pwm pwm;
+static struct backlight_device bd;
+#define bl_get_data(d) ((d)->p)
+static int bl8000_level(struct bl8000_pwm *p){assert(p==&pwm);return duty;}
+static int bl8000_pwm_set(struct bl8000_pwm *p,unsigned int value)
+{
+	assert(p==&pwm && value<=BL_MAX);
+	if(value)assert(!bl8000_native_panel_dark()&&!panel_pm.asleep&&!panel_pm.blocked);
+	duty=value;return 0;
+}
+static void bl8000_touch_screen(bool lit)
+{
+	if(lit)assert(duty>0&&!bl8000_native_panel_dark());
+	input_enabled=lit;
+}
+static bool bl8000_dsi_screen_off_safe(void)
+{
+	return !panel_pm.blocked&&!panel_pm.asleep&&!panel_pm.cleanup;
+}
+/* PWM */
+
+/* Actual suspend/rollback code, with atomic-state, fbcon and PMIC
+ * dependencies modelled below. Device PM is never entered here. */
+struct bl8000_pm_video { int token; };
+struct bl8000_fb { bool restoring_kms,kms_front,connected; int link; void *info; };
+static struct bl8000_fb main_fb;
+#define BL_HEIGHT 2460
+#define BL8000_KEEP_TOUCH BIT(4)
+/* SLEEP_STATUS */
+static bool frozen, lost_video, failed_frame, failed_touch, failed_freeze;
+static unsigned int redraws,slept,returned;
+static int bl8000_sleep_preflight(struct bl8000_fb *fb,struct bl8000_sleep *s)
+{
+	assert(fb==&main_fb&&s==&display_sleep&&sleep_lock.held);
+	s->before.token=17;
+	return 0;
+}
+static int bl8000_touch_suspend(bool *active)
+{
+	assert(!touch_stopped);
+	*active=true;touch_stopped=true;return 0;
+}
+static int bl8000_touch_resume(bool ok)
+{
+	assert(touch_stopped&&!pwm.sleeping);
+	touch_stopped=false;
+	return ok&&!failed_touch?0:-EIO;
+}
+static int bl8000_light_suspend(unsigned int *level)
+{
+	assert(touch_stopped && !pwm.sleeping);
+	pwm.sleeping=true;
+	slept++;
+	*level=(unsigned int)duty;
+	pwm.lit=false;duty=0;
+	return 0;
+}
+static int bl8000_light_resume(bool ok)
+{
+	assert(touch_stopped&&pwm.sleeping&&!frozen);
+	if(ok && display_sleep.level)assert(!bl8000_native_panel_dark());
+	pwm.sleeping=false;
+	returned++;
+	if(!ok){pwm.pm_failed=true;bl8000_touch_screen(false);return -EIO;}
+	duty=display_sleep.level;
+	pwm.lit=duty>0;
+	bl8000_touch_screen(pwm.lit);
+	return 0;
+}
+static int bl8000_kms_suspend(bool *active)
+{
+	assert(touch_stopped && pwm.sleeping && !duty);
+	if(open_card)return -EBUSY;
+	pm_gate=true;*active=false;
+	return 0;
+}
+static int bl8000_kms_resume(bool ok)
+{
+	assert(pm_gate&&touch_stopped&&!frozen);
+	pm_gate=false;return ok?0:-EIO;
+}
+static int bl8000_sleep_freeze(struct bl8000_fb *fb,struct bl8000_sleep *s)
+{
+	assert(pm_gate && !frozen && !duty && s->dark && s->saved);
+	if(failed_freeze)return -EBUSY;
+	fb->connected=false;
+	frozen=true;s->frozen=true;
+	return 0;
+}
+static int bl8000_dsi_retention(struct bl8000_pm_video *s,const struct bl8000_pm_video *prev)
+{
+	assert(!duty && touch_stopped && prev->token==17);
+	s->token=prev->token;
+	return lost_video?-ESTALE:0;
+}
+static int bl8000_sleep_frame(struct bl8000_fb *fb,struct bl8000_sleep *s)
+{
+	assert(!fb->connected&&!pm_gate&&s->dark&&!frozen);
+	s->match=!failed_frame;
+	return failed_frame?-EIO:0;
+}
+static void bl8000_dirty(void *info, unsigned int from,unsigned int end)
+{
+	assert(info==main_fb.info && main_fb.connected && !from && end==BL_HEIGHT);
+	redraws++;
+}
+static void console_lock(void){}
+static void console_unlock(void){}
+static void fb_set_suspend(void *info,int v)
+{
+	assert(info==main_fb.info && !v && frozen);
+	frozen=false;
+}
+/* SLEEP */
+
+static void reset(enum bl8000_panel_id id,unsigned int hz)
+{
+	memset(ds,0,sizeof(ds));memset(rd,0,sizeof(rd));
+	memset(history,0,sizeof(history));memset(time_ms,0,sizeof(time_ms));
+	lcd=(struct bl8000_link){
+		.dsi=ds,.rdma=rd,.gpio=&pins,.panel=id,.sampled=true,
+		.state=LINK_VIDEO_ONLY,.read_only=true,.mismatch=NO_DSI_ENABLE,
+		.mode=bl8000_panel_get_mode(id,hz),
+	};
+	assert(lcd.mode);
+	rate=(struct bl8000_refresh){.stage="inherited"};
+	panel_pm=(struct bl_panel_session){.stage="idle",.source="none",.check="idle"};
+	bl8000_native_panel_inhibit(false);
+	main_fb=(struct bl8000_fb){.connected=true,.info=&main_fb};
+	display_sleep=(struct bl8000_sleep){.stage="idle"};
+	frozen=lost_video=failed_frame=failed_touch=failed_freeze=false;
+	admin=native_profile=input_enabled=true;
+	gce_busy=irq_busy=power_lost=bad_bw=foreign=stopped=bad_scan=false;
+	bandwidth_eagain=0;
+	touch_stopped=pins.bad=open_card=pm_gate=false;
+	slept=returned=redraws=allocations=pwm_only=ms=us=triggers=writes=reads=data_writes=0;
+	rdma_ack_writes=0;rdma_reassert_after_ack=rdma_reasserted=false;
+	fail=GOOD;fail_cmd=poll_count=arming=0;match=1;
+	pwm=(struct bl8000_pwm){.lit=true};
+	main_pwm=&pwm;
+	duty=50;
+	bd=(struct backlight_device){.props={50,FB_BLANK_UNBLANK},.p=&pwm};
+	memset(&scan,0,sizeof(scan));
+	scan.kms=&kms;scan.qualified=true;scan.passes=1;scan.restores=2;
+	scan.acknowledged=4;scan.receipt=100;kms.front=false;
+	REG(DSI_CON)=BIT(24);
+	REG(DSI_MODE)=2;
+	REG(DSI_TXRX)=0x1003c;
+	REG(DSI_PHY_LCCON)=0x1f1f01;
+	REG(DSI_PS)=0x02c050438;
+	REG(DSI_SIZE)=0x099c0168;
+	REG(DSI_HSA_WC)=8;REG(DSI_HBP_WC)=68;REG(DSI_HFP_WC)=56;
+	REG(DSI_VSA)=2;REG(DSI_VBP)=38;REG(DSI_VACT)=2460;REG(DSI_VFP)=40;
+	VM=BL_VM_IDLE;IS=0x80000790U|DSI_VM_CMD_DONE;
+	PAYLOAD=0x12345678;
+	rd[RDMA_SIZE0/4]=1080;rd[RDMA_SIZE1/4]=2460;
+	rd[RDMA_GLOBAL_CON/4]=0x101;rd[RDMA_INTSTA/4]=0x67;
+	rd[RDMA_GMC0/4]=0x83cb03a6;rd[RDMA_GMC1/4]=0x83a6035b;rd[RDMA_FIFO_CON/4]=0x88c00000;
+	capture_timing(&lcd);
+	lcd.boot=lcd.last;
+	REG(DSI_VFP)=lcd.mode->vfp;
+}
+static void balanced(void)
+{
+	assert(!light_lock.held&&!scan_lock.held&&!access_lock.held&&
+	       !refresh_lock.held&&!sleep_lock.held&&!link_lock.held&&
+	       !plane_lock.held&&!kms.lock.held);
+}
+static int request(const char *word)
+{
+	int ret=panel_sleep_attr.store(&owner,&panel_sleep_attr,word,strlen(word));
+	balanced();
+	return ret;
+}
+static void report(const char *text)
+{
+	char result[PAGE_SIZE];
+	unsigned int r=reads,w=writes;
+	int n=panel_sleep_attr.show(&owner,&panel_sleep_attr,result);
+	assert(n>0 && (unsigned int)n<sizeof(result) && !strstr(result,"0x") &&
+	       strstr(result,text) && result[n-1]=='\n' && reads==r && writes==w);
+	balanced();
+}
+static void arm_live(void)
+{
+	unsigned int start=writes;
+	assert(request("arm\n")==4);
+	report("mode=manual state=awake armed=1 blocked=0 stage=armed error=0 cleanup=0");
+	assert(writes==start && input_enabled && duty==50);
+}
+static int power(bool on)
+{
+	int old=bd.props.power,ret;
+	bd.props.power=on?FB_BLANK_UNBLANK:FB_BLANK_POWERDOWN;
+	ret=bl8000_update_status(&bd);
+	if(ret)bd.props.power=old;
+	balanced();return ret;
+}
+static void stream_unchanged(void)
+{
+	assert(VM==BL_VM_IDLE && PAYLOAD==0x12345678 && !(ST&DSI_VM_START));
+	assert((IS==0x80000790U || IS==(0x80000790U|DSI_VM_CMD_DONE)) &&
+	       INTE==0 && !arming);
+	assert(REG(DSI_CON)==BIT(24) && REG(DSI_VFP)==lcd.mode->vfp);
+	assert(lcd.state==LINK_VIDEO_ONLY && lcd.read_only && lcd.mismatch==NO_DSI_ENABLE);
+	assert(!strcmp(rate.stage,"inherited"));
+}
+static void stream_prepacket_unchanged(void)
+{
+	assert(VM==BL_VM_IDLE && PAYLOAD==0x12345678 && !(ST&DSI_VM_START));
+	assert((IS==0x80000790U || IS==(0x80000790U|DSI_VM_CMD_DONE)) &&
+	       INTE==0 && !arming);
+	assert(REG(DSI_CON)==BIT(24) && REG(DSI_VFP)==lcd.mode->vfp);
+	assert(lcd.state==LINK_VIDEO_ONLY && lcd.read_only && lcd.mismatch==NO_DSI_ENABLE);
+	assert(!strcmp(rate.stage,"inherited"));
+}
+static void cycle(enum bl8000_panel_id id,unsigned int hz,unsigned int start)
+{
+	const unsigned exp=id==BL8000_PANEL_LS?6:5;
+	reset(id,hz);ST=start;
+	/* Ordinary unarmed boot: PWM only, no writes or probes. */
+	assert(!power(false) && !duty && !input_enabled);
+	assert(!power(true) && duty==50 && input_enabled && !writes);
+	arm_live();
+	assert(!power(false));
+	assert(!duty && !input_enabled && pwm.blanked && panel_pm.asleep);
+	assert(bl8000_native_panel_dark() && panel_pm.sleeps==1 && triggers==2);
+	assert(history[0]==0x280521 && history[1]==0x100521);
+	assert(time_ms[1]-time_ms[0]==50 && ms-time_ms[1]==150);
+	report("state=asleep armed=1 blocked=0 stage=sleep-in");
+	stream_unchanged();
+	assert(request("disarm")<0);
+	assert(!power(false)&&triggers==2);
+	assert(!power(true));
+	assert(input_enabled&&duty==50&&!pwm.blanked&&!panel_pm.asleep);
+	assert(!bl8000_native_panel_dark() && panel_pm.wakes==1 && triggers==exp);
+	assert(history[2]==0x42923 && (exp!=6 || history[3]==0x351521));
+	assert(history[exp-2]==0x110521 && history[exp-1]==0x290521);
+	assert(time_ms[exp-1]-time_ms[exp-2]==120 && ms-time_ms[exp-1]==20);
+	assert(ST==start && panel_pm.done==exp && panel_pm.submitted==exp);
+	report("state=awake armed=1 blocked=0 stage=sleep-out");
+	stream_unchanged();
+	assert(!power(true)&&triggers==exp);
+	assert(request("disarm")==6 && !panel_pm.armed);
+	assert(!power(false)&&!power(true)&&triggers==exp);
+}
+
+static void negative(void)
+{
+	reset(BL8000_PANEL_DJ,120);
+	admin=false;assert(request("arm")==-EPERM);admin=true;
+	native_profile=false;assert(request("arm")==-EOPNOTSUPP);native_profile=true;
+	assert(request("sleep")==-EINVAL && request("")==-EINVAL);
+	assert(panel_sleep_attr.store(&owner,&panel_sleep_attr,"arm\0x",5)==-EINVAL);
+	assert(!writes);
+	for(int i=0;i<26;i++){
+		reset(BL8000_PANEL_DJ,120);
+		if(i==20)continue; /* stale underflow has dedicated W0C recovery cases */
+		switch(i){
+		case 0:open_card=true;break;
+		case 1:scan.qualified=false;break;
+		case 2:scan.acknowledged=3;break;
+		case 3:scan.kms=NULL;break;
+		case 4:allocations=1;break;
+		case 5:irq_busy=true;break;
+		case 6:gce_busy=true;break;
+		case 7:foreign=true;break;
+		case 8:pins.bad=true;break;
+		case 9:power_lost=true;break;
+		case 10:bad_bw=true;break;
+		case 11:bad_scan=true;break;
+		case 12:stopped=true;break;
+		case 13:match=0;break;
+		case 14:scan.cancelled=1;break;
+		case 15:INTE=BIT(4);break;
+		case 16:ST=DSI_VM_START;break;
+		case 17:IS|=BIT(12);break;
+		case 18:VM=1;break;
+		case 19:PAYLOAD=U32_MAX;break;
+		case 21:REG(DSI_CON)|=BIT(1);break;
+		case 22:REG(DSI_PHY_LCCON)^=1;break;
+		case 23:REG(DSI_VFP)++;break;
+		case 24:rate.blocked=true;break;
+		case 25:scan.failed=1;break;
+		}
+		assert(request("arm")<0 && !writes && !panel_pm.armed && duty==50);
+	}
+	reset(BL8000_PANEL_DJ,120);arm_live();
+	open_card=true;irq_busy=true;
+	assert(!power(false)&&!power(true)&&!writes&&input_enabled&&duty==50);
+	assert(panel_pm.pwm_only==1 && pwm_only==1 && !panel_pm.sleeps);
+	report("stage=pwm-only");
+	reset(BL8000_PANEL_DJ,120);arm_live();
+	/* No start was issued: relight only after the preconditions recover. */
+	bad_bw=true;
+	assert(power(false)<0 && duty==50 && !triggers && !panel_pm.blocked);
+	assert(!power(true)&&duty==50&&!triggers);
+	bad_bw=false;
+	assert(!power(true)&&duty==50&&!triggers);
+	reset(BL8000_PANEL_DJ,120);arm_live();bandwidth_eagain=2;
+	assert(!power(false)&&panel_pm.asleep&&panel_pm.sleeps==1&&triggers==2);
+	stream_unchanged();
+	reset(BL8000_PANEL_DJ,120);arm_live();bandwidth_eagain=3;
+	assert(power(false)==-EAGAIN&&duty==50&&!triggers&&!panel_pm.blocked);
+	reset(BL8000_PANEL_DJ,120);arm_live();fail=DATA_IGNORED;fail_cmd=1;
+	assert(power(false)<0 && duty==50 && !triggers && !panel_pm.blocked && data_writes>0);
+	assert(!power(true)&&duty==50&&!triggers);
+	reset(BL8000_PANEL_DJ,120);arm_live();fail=STICKY_ACK;fail_cmd=1;
+	assert(power(false)<0 && duty==50 && !triggers && !panel_pm.blocked);
+	reset(BL8000_PANEL_DJ,120);arm_live();fail=HEADER_IGNORED;fail_cmd=1;
+	assert(power(false)<0 && duty==50 && !triggers && !panel_pm.blocked);
+	reset(BL8000_PANEL_DJ,120);arm_live();fail=DIRTY_START;fail_cmd=1;
+	assert(power(false)<0 && !duty && !triggers && panel_pm.blocked);
+}
+static void failures(void)
+{
+	unsigned int cases=0;
+	for(int id=BL8000_PANEL_LS;id<=BL8000_PANEL_DJ;id++)
+	for(int cmd=1;cmd<=(id==BL8000_PANEL_LS?6:5);cmd++)
+	for(int f=HEADER_IGNORED;f<=FAILED_RESTORE;f++){
+		unsigned int w;
+		if((f==DATA_IGNORED || f==WRONG_DATA) && cmd!=3)continue;
+		if(f==STICKY_ACK || f==DIRTY_START || (f==HEADER_IGNORED && cmd==1))continue;
+		/* Failure before the first byte of wake can be retried safely. */
+		if((f==HEADER_IGNORED||f==DATA_IGNORED)&&cmd==3)continue;
+		reset((enum bl8000_panel_id)id,120);arm_live();
+		fail=(enum fault)f; fail_cmd=cmd;
+		if(cmd>2)assert(!power(false));
+		assert(power(cmd>2)<0);
+		assert(panel_pm.error && panel_pm.blocked && !input_enabled && !duty);
+		if(!bl8000_native_panel_dark()||triggers>(unsigned)cmd)
+			fprintf(stderr,"unexpected extra packet cmd=%d fault=%d starts=%u stage=%s\n",
+				cmd,f,triggers,panel_pm.stage);
+		assert(bl8000_native_panel_dark()&&triggers<=(unsigned int)cmd);
+		assert(panel_pm.submitted==triggers && panel_pm.done<=triggers);
+		report("state=unknown armed=1 blocked=1");
+		w=writes;
+		assert(power(false)<0 && power(true)<0 && request("disarm")<0);
+		assert(w==writes && !duty);
+		cases++;
+	}
+	printf("DCS owner: %u interrupted packet cases, no false wake or blind retries\n",cases);
+}
+static void pm(void)
+{
+	int old,undo=-1;
+	reset(BL8000_PANEL_DJ,120);
+	assert(!bl8000_display_suspend(&undo) && !undo && !duty && !writes);
+	assert(!bl8000_display_resume() && duty==50 && !writes && input_enabled);
+	balanced();
+	reset(BL8000_PANEL_DJ,120);arm_live();
+	assert(!bl8000_display_suspend(&undo) && !undo);
+	assert(panel_pm.asleep && panel_pm.pm_sleeps==1 && display_sleep.armed);
+	assert(!duty && pwm.sleeping && frozen && touch_stopped && pm_gate);
+	assert(display_sleep.panel_restore && triggers==2);
+	assert(!bl8000_display_resume() && !display_sleep.blocked);
+	assert(!panel_pm.asleep && panel_pm.pm_wakes==1 && triggers==5);
+	assert(!pwm.sleeping && !touch_stopped && !frozen && !pm_gate && duty==50);
+	assert(redraws==1 && display_sleep.resumed==1 && input_enabled);
+	assert(!bl8000_display_resume() && triggers==5);
+	balanced();
+	/* Manual blank predates system sleep. Preserve it across idle. */
+	assert(!power(false));old=triggers;
+	assert(!bl8000_display_suspend(&undo) && !display_sleep.panel_restore);
+	assert(!bl8000_display_resume() && !duty && !input_enabled);
+	assert(panel_pm.asleep && bl8000_native_panel_dark() && (int)triggers==old);
+	assert(!power(true) && duty==50 && !panel_pm.asleep);
+	assert(panel_pm.pm_sleeps==1 && panel_pm.pm_wakes==1);
+	balanced();
+	for(int i=0;i<5;i++){
+		reset(BL8000_PANEL_DJ,120);arm_live();
+		if(i==0)open_card=true;
+		if(i==1)failed_freeze=true;
+		if(i==2)foreign=true;
+		if(i==3)match=0;
+		if(i==4)bad_bw=true;
+		assert(bl8000_display_suspend(&undo)<0 && !undo);
+		assert(!display_sleep.armed&&!display_sleep.blocked);
+		assert(!touch_stopped && !frozen && !pm_gate && duty==50 && !writes);
+		balanced();
+	}
+	for(int i=0;i<5;i++){
+		reset(BL8000_PANEL_DJ,120);arm_live();
+		assert(!bl8000_display_suspend(&undo));
+		if(i==0)lost_video=true;
+		if(i==1)failed_frame=true;
+		if(i==2){fail=NO_DONE;fail_cmd=3;}
+		if(i==3){fail=FAULT_IRQ;fail_cmd=4;}
+		if(i==4){fail=NO_DONE;fail_cmd=5;}
+		assert(bl8000_display_resume()<0);
+		assert(display_sleep.blocked&&!display_sleep.resumed&&!duty&&!input_enabled);
+		assert(bl8000_native_panel_dark() && !touch_stopped && pwm.pm_failed);
+		if(i<2)assert(triggers==2);
+		assert(bl8000_display_suspend(&undo)<0);
+		balanced();
+	}
+	reset(BL8000_PANEL_DJ,120);arm_live();
+	fail=NO_DONE;fail_cmd=2;
+	assert(bl8000_display_suspend(&undo)<0 && undo<0);
+	assert(!duty&&!input_enabled&&!touch_stopped&&display_sleep.blocked&&panel_pm.blocked);
+	assert(triggers==2);
+	balanced();
+}
+static void payload_policy(void)
+{
+	struct bl_panel_sequence s={0};
+	u32 packet=0;
+	u8 bytes[4]={0xff,0x78,0x07,0};
+	reset(BL8000_PANEL_DJ,120);
+	for(unsigned int v=0;v<256;v++){
+		u8 first=v;
+		assert((bl_panel_packet(&s,true,&first,1,&packet)==0)==(v==0x28));
+	}
+	assert(bl_panel_packet(&s,true,NULL,1,&packet)==-EINVAL);
+	assert(bl_panel_packet(&s,false,bytes,4,&packet)==-EINVAL);
+	s.wake=true;
+	assert(!bl_panel_packet(&s,false,bytes,4,&packet));
+	assert(packet==0x42923);
+	for(unsigned int i=0;i<4;i++){
+		bytes[i]^=BIT(0);
+		assert(bl_panel_packet(&s,false,bytes,4,&packet)==-EINVAL);
+		bytes[i]^=BIT(0);
+	}
+	assert(bl_panel_packet(&s,false,bytes,3,&packet)==-EINVAL);
+	assert(bl_panel_packet(&s,true,bytes,4,&packet)==-EINVAL);
+}
+static void rdma_underflow_recovery(void)
+{
+	reset(BL8000_PANEL_DJ,120);
+	rd[RDMA_INTSTA/4]|=BIT(4);
+	arm_live();
+	assert(panel_pm.rdma_seen==BIT(4)&&panel_pm.rdma_acks==1&&rdma_ack_writes==1);
+	assert(!power(false)&&panel_pm.sleeps==1&&triggers==2);
+	assert(!power(true)&&panel_pm.wakes==1&&triggers==5);
+	balanced();
+
+	reset(BL8000_PANEL_DJ,120);
+	rd[RDMA_INTSTA/4]|=BIT(4);
+	rdma_reassert_after_ack=true;
+	assert(request("arm\n")<0);
+	assert(panel_pm.error==-EIO&&!panel_pm.armed&&!panel_pm.blocked);
+	assert(panel_pm.rdma_seen==BIT(4)&&panel_pm.rdma_acks==1&&triggers==0);
+	assert(rdma_ack_writes==1&&duty==50&&input_enabled);
+	stream_prepacket_unchanged();
+
+	reset(BL8000_PANEL_DJ,120);
+	rd[RDMA_INTSTA/4]|=BIT(3);
+	assert(request("arm\n")<0);
+	assert(panel_pm.error==-EIO&&!panel_pm.armed&&rdma_ack_writes==0&&triggers==0);
+	assert(panel_pm.rdma_seen==BIT(3));
+	stream_prepacket_unchanged();
+	puts("RDMA W0C: retired stale underflow only after four moving frames; recurring and abnormal faults refused");
+}
+int main(void)
+{
+	const int hz[]={60,90,120};
+	bl_panel_register(&owner);
+	assert(owner.registered==1);
+	payload_policy();
+	for(unsigned int rate_id=0;rate_id<ARRAY_SIZE(hz);rate_id++)
+		for(unsigned int start=0;start<2;start++){
+			cycle(BL8000_PANEL_DJ,hz[rate_id],start);
+			cycle(BL8000_PANEL_LS,hz[rate_id],start);
+		}
+	rdma_underflow_recovery();
+	negative();
+	failures();
+	pm();
+	puts("BL8000 panel: 12 retained DSI round-trips, bounded bandwidth EAGAIN retry, 25 guard failures, RDMA W0C recovery, PWM and s2idle rollback checked");
+	return 0;
+}

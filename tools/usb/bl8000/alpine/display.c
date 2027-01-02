@@ -92,6 +92,29 @@ static int set_level(int level)
 	return ret < 0 ? ret : ret == level ? 0 : -EIO;
 }
 
+/* PID 1 calls this once, before there can be a key, preview or shell
+ * owner. Never wake a blank panel or change a disputed LK handoff.
+ * The regular brightness command remains free to use 0..255.
+ */
+int display_boot_level(void)
+{
+	char value[16];
+	int actual, ret;
+
+	ret = get_power();
+	if (ret != FB_BLANK_UNBLANK)
+		return ret < 0 ? ret : 0;
+	actual = get_level();
+	if (actual <= 0)
+		return actual;
+	ret = attr_read(BL "brightness", value, sizeof(value));
+	if (ret)
+		return ret;
+	if (parse_level(value) != actual)
+		return -ESTALE;
+	return actual == BL_INITIAL_LEVEL ? 0 : set_level(BL_INITIAL_LEVEL);
+}
+
 static void field(const char *label, const char *path)
 {
 	char value[1024];
@@ -105,11 +128,17 @@ void display_info(void)
 	field("display", DIAG "status");
 	field("panel", DIAG "panel");
 	field("refresh", DIAG "refresh");
+	field("panel_sleep", DIAG "panel_sleep");
+	field("gbm", DIAG "gbm");
 	field("stream", DIAG "stream");
 	field("planes", DIAG "planes");
 	field("bandwidth", DIAG "bandwidth");
 	field("idle", DIAG "idle");
 	field("cadence", DIAG "cadence");
+	field("native", DIAG "native");
+	field("native_route", DIAG "native_route");
+	field("dsi_irq", DIAG "dsi_irq");
+	field("gce", DIAG "gce");
 	field("consoles", "/sys/class/tty/console/active");
 	field("VT", "/sys/class/tty/tty0/active");
 	field("DRM", "/sys/class/drm/card0-DSI-1/status");
@@ -227,6 +256,61 @@ int refresh_cmd(const char *op)
 	return ret;
 }
 
+/* arm only admits a later screen command. Never replay a DCS request
+ * here, even on a partial read or a stale success from a previous session. */
+int panel_sleep_cmd(const char *op)
+{
+	const char *const names[] = {
+		RUN "trial.lock", RUN "display.lock", RUN "preview.lock"
+	};
+	int held[] = { -1, -1, -1 };
+	char text[768];
+	const char *expect = NULL;
+	int ret = 0, status, i;
+
+	if (geteuid())
+		return 2;
+	if (op) {
+		if (!strcmp(op, "arm"))
+			expect = "mode=manual state=awake armed=1 blocked=0 stage=armed "
+				 "error=0 cleanup=0 source=control ";
+		else if (!strcmp(op, "disarm"))
+			expect = "mode=default state=awake armed=0 blocked=0 stage=disarmed "
+				 "error=0 cleanup=0 source=control ";
+		else
+			return 2;
+		for (i = 0; i < 3; i++) {
+			held[i] = open(names[i], O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+			if (held[i] < 0 || flock(held[i], (i ? LOCK_EX : LOCK_SH) | LOCK_NB)) {
+				ret = -errno;
+				goto done;
+			}
+		}
+		if (get_power() != FB_BLANK_UNBLANK || get_level() <= 0) {
+			ret = -EHOSTDOWN;
+			goto done;
+		}
+		ret = attr_write(DIAG "panel_sleep", op);
+	}
+	status = attr_read(DIAG "panel_sleep", text, sizeof(text));
+	if (!status) {
+		puts(text);
+		if (!ret && (expect ? strncmp(text, expect, strlen(expect)) != 0 :
+			     (!strstr(text, " blocked=0 ") || !strstr(text, " error=0 cleanup=0 "))))
+			ret = -EPROTO;
+	} else if (!ret) {
+		ret = status;
+	}
+done:
+	for (i = 2; i >= 0; i--)
+		if (held[i] >= 0)
+			close(held[i]);
+	if (ret)
+		fprintf(stderr, "panel-sleep: %s (%d). Preserve phone display.\n",
+			strerror(-ret), ret);
+	return ret != 0;
+}
+
 /* Preserve the kernel brightness request across power transitions. A
  * deliberately zero setting has no visible level to restore on wake.
  */
@@ -262,7 +346,7 @@ static int screen(const char *action)
 	    (on && power == FB_BLANK_UNBLANK && actual != target) ||
 	    (!on && power == FB_BLANK_POWERDOWN && actual)) {
 		if (on && !target)
-			target = 96;
+			target = BL_INITIAL_LEVEL;
 		snprintf(text, sizeof(text), "%u", (unsigned int)target);
 		ret = attr_write(BL "brightness", text);
 		if (ret)
@@ -376,6 +460,14 @@ int display_cmd(int argc, char **argv)
 				action = KMS_BARS;
 			else if (!strcmp(argv[2], "flip"))
 				action = KMS_FLIP;
+			else if (!strcmp(argv[2], "path"))
+				action = KMS_PATH;
+			else if (!strcmp(argv[2], "irq"))
+				action = KMS_IRQ;
+			else if (!strcmp(argv[2], "probe"))
+				action = KMS_PROBE;
+			else if (!strcmp(argv[2], "mali"))
+				action = KMS_MALI;
 			else
 				return 2;
 		}

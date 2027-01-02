@@ -5,7 +5,7 @@
 #include <linux/ioctl.h>
 #include <linux/types.h>
 
-/* Firmware MD1 V151. Only for the exclusive, already opened CCCI FS
+/* Firmware MD1 V151 and V155.P4. Only for the exclusive, already opened CCCI FS
  * stream. The ABI never accepts a path, block offset or arbitrary size. */
 #define BL_NV_RECORDS 156U
 #define BL_NV_MAX_BYTES (8U << 20)
@@ -25,11 +25,26 @@ struct bl_nv_copy {
 	__aligned_u64 destination;
 };
 
+/* Failure of the last unsuccessful BL_NV_INDEX on this open file,
+ * for the issuing thread only. Zero reserved word, NUL-terminated
+ * fixed tokens. No file metadata or calibration payload.
+ */
+struct bl_nv_status {
+	__s32 error;
+	__u32 reserved;
+	char step[24];
+	char detail[24];
+};
+
 #define BL_NV_INDEX _IOR(0xb8, 0x61, struct bl_nv_catalog)
 #define BL_NV_FETCH _IOW(0xb8, 0x62, struct bl_nv_copy)
 #define BL_NV_FINISH _IO(0xb8, 0x63)
+#define BL_NV_LAST_ERROR _IOR(0xb8, 0x64, struct bl_nv_status)
 
-/* Offsets below identify literal names in md1img.img, not sectors. */
+/* Literal offsets within the firmware file, never block addresses.
+ * Values below refer to V151. For V155.P4 add 0x8018 to each value.
+ * The ordered set of 156 names and the ABI are unchanged.
+ */
 #define BL_NV_NAMES(X) \
 	X(  0, "ML0B_000", 0x1f3fb38) \
 	X(  1, "ML4A_000", 0x1f3fc78) \

@@ -27,7 +27,6 @@
 #include <time.h>
 #include <unistd.h>
 #include "../char-node.h"
-#include "../../../../../include/uapi/linux/bl8000-nvdata.h"
 
 /* Linux UAPI, include/uapi/linux/falloc.h in the 4.19 target tree. */
 #ifndef FALLOC_FL_KEEP_SIZE
@@ -61,6 +60,13 @@
 #define FS_READ_ONLY UINT32_C(0x100)
 #define FS_CREATE UINT32_C(0x10000)
 #define FS_TRUNCATE UINT32_C(0x20000)
+#define FS_SYNC_CLOSE UINT32_C(0x01030000)
+#define FS_COPY 1U
+#define FS_KILL 2U
+#define FS_OVERWRITE UINT32_C(0x10000)
+#define FS_FILES 4U
+#define FS_DIRS 8U
+#define FS_RECURSE 16U
 #define ATTR_READ_ONLY 1U
 #define ATTR_DIR 16U
 
@@ -77,6 +83,7 @@ enum {
 	FS_DENIED = -16,
 	FS_IO = -18,
 	FS_NO_PATH = -19,
+	FS_READ_ONLY_FILE = -45,
 	FS_TOO_LONG = -49,
 };
 
@@ -84,7 +91,7 @@ struct object {
 	char name[FS_MAX_NAME + 1];
 	int parent;
 	bool directory, readonly, live;
-	unsigned int source; /* V151 manifest index + 1 until first data access */
+	unsigned int source; /* V151/V155.P4 manifest index + 1 until first access */
 	uint32_t size;
 	time_t modified, accessed, changed;
 };
@@ -92,7 +99,7 @@ struct object {
 struct handle {
 	int id;
 	uint32_t position;
-	bool open, search, writable;
+	bool open, search, writable, sync_close;
 	unsigned char require, exclude;
 	char pattern[FS_MAX_NAME + 1];
 };
@@ -324,7 +331,7 @@ static off_t where(int id, uint32_t offset)
 }
 
 /* NV_FETCH accepts a numeric ID only after the kernel saw a valid open
- * for this exact V151 record on the same CCCI stream. The private sparse
+ * for this exact record on the same CCCI stream. The private sparse
  * inode is the sole writable destination. No Linux path is built from MD. */
 static int materialize(struct bl_fs_private *p, int id)
 {
@@ -533,7 +540,25 @@ static int load_tree(struct bl_fs_private *p, int dir, int parent,
 	return ret;
 }
 
-static int calibration_index(struct bl_fs_private *p, int fd)
+static bool nv_label(const char *name, size_t size)
+{
+	const char *end = memchr(name, 0, size);
+
+	return end && end != name &&
+		strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789_") == (size_t)(end - name);
+}
+
+static int nv_local(struct bl_nv_status *v, const char *why, int error)
+{
+	if (error && !v->error) {
+		v->error = error;
+		memcpy(v->step, "client", sizeof("client"));
+		snprintf(v->detail, sizeof(v->detail), "%s", why);
+	}
+	return error;
+}
+
+static int calibration_index(struct bl_fs_private *p, int fd, struct bl_nv_status *v)
 {
 #define NV_NAME(i, name, offset) [i] = name,
 	static const char names[BL_NV_RECORDS][9] = { BL_NV_NAMES(NV_NAME) };
@@ -542,19 +567,34 @@ static int calibration_index(struct bl_fs_private *p, int fd)
 	unsigned int i;
 	int z, nv, cal;
 
-	if (ioctl(fd, BL_NV_INDEX, &index))
-		return -errno;
+	_Static_assert(sizeof(struct bl_nv_status) == 56, "BL_NV_LAST_ERROR layout");
+	if (ioctl(fd, BL_NV_INDEX, &index)) {
+		struct bl_nv_status status = {};
+		int original = -errno;
+
+		/* Query this open file before teardown. A diagnostic failure
+		 * never replaces the original errno or repeats the index.
+		 */
+		if (ioctl(fd, BL_NV_LAST_ERROR, &status))
+			return nv_local(v, "index_ioctl", original);
+		if (status.reserved || status.error >= 0 || status.error < -4095 ||
+		    !nv_label(status.step, sizeof(status.step)) ||
+		    !nv_label(status.detail, sizeof(status.detail)))
+			return nv_local(v, "index_reply", original);
+		*v = status;
+		return original;
+	}
 	if (index.layout != BL_NV_LAYOUT || !index.count || index.count > BL_NV_RECORDS)
-		return -EPROTO;
+		return nv_local(v, "index_layout", -EPROTO);
 	z = add_object(p, -1, "Z", true);
 	if (z < 0)
-		return z;
+		return nv_local(v, "index_root", z);
 	nv = add_object(p, z, "NVRAM", true);
 	if (nv < 0)
-		return nv;
+		return nv_local(v, "index_root", nv);
 	cal = add_object(p, nv, "CALIBRAT", true);
 	if (cal < 0)
-		return cal;
+		return nv_local(v, "index_root", cal);
 	for (i = 0; i < BL_NV_RECORDS; ++i) {
 		int id;
 
@@ -562,22 +602,29 @@ static int calibration_index(struct bl_fs_private *p, int fd)
 			continue;
 		if (index.size[i] > BL_NV_MAX_BYTES || index.size[i] > FS_CAPACITY - p->bytes ||
 		    !valid_name(names[i], false))
-			return -ERANGE;
+			return nv_local(v, "index_size", -ERANGE);
 		id = add_object(p, cal, names[i], false);
 		if (id < 0)
-			return id;
+			return nv_local(v, "index_object", id);
 		p->files[id].size = index.size[i];
 		p->files[id].source = i + 1;
 		p->bytes += index.size[i];
 		p->source_files++;
 	}
 	if ((unsigned int)p->source_files != index.count)
-		return -EBADMSG;
+		return nv_local(v, "index_count", -EBADMSG);
+	/* MD1 FS_Init creates V. Android post-fs-data creates U and
+	 * FS_CCCI_CreateDir repeats that step on demand. These are empty
+	 * scratch roots. A read of any absent record still fails.
+	 */
+	if (add_object(p, -1, "V", true) < 0 || add_object(p, -1, "U", true) < 0)
+		return nv_local(v, "index_root", -ENOSPC);
 	p->calibration_fd = fd;
 	return 0;
 }
 
-static int snapshot(struct bl_fs_private *p, const char *root, int calibration)
+static int snapshot(struct bl_fs_private *p, const char *root, int calibration,
+		    struct bl_nv_status *v)
 {
 	struct stat st, after;
 	char relative[FS_MAX_PATH + 1], *pos, *name;
@@ -611,7 +658,7 @@ static int snapshot(struct bl_fs_private *p, const char *root, int calibration)
 		goto out;
 	}
 	if (calibration >= 0) {
-		ret = calibration_index(p, calibration);
+		ret = calibration_index(p, calibration, v);
 		goto out;
 	}
 	memcpy(relative, root + 5, strlen(root + 5) + 1);
@@ -742,11 +789,17 @@ static int take_handle(struct bl_fs_private *p)
 static int drop_handle(struct bl_fs_private *p, uint32_t ref, bool search)
 {
 	int i = ref_index(p, ref, search);
+	int rc = 0;
 
 	if (i < 0)
 		return i;
+	/* EEA +0x1c3d4..0x1c444. This is the private tmpfs inode,
+	 * never an Android volume or the source file descriptor.
+	 */
+	if (p->handles[i].sync_close && fsync(p->store))
+		rc = linux_error();
 	p->handles[i] = (struct handle){ 0 };
-	return 0;
+	return rc;
 }
 
 static int empty_file(struct bl_fs_private *p, int id)
@@ -800,6 +853,7 @@ static int open_file(struct bl_fs_private *p, const struct packet *name,
 	}
 	p->handles[i] = (struct handle){
 		.id = id, .open = true, .writable = writeable,
+		.sync_close = !!(flags & FS_SYNC_CLOSE),
 	};
 	return i + 1;
 }
@@ -907,6 +961,42 @@ static unsigned int attributes(const struct object *obj)
 	       (obj->readonly ? ATTR_READ_ONLY : 0U);
 }
 
+static int drive_of(const struct bl_fs_private *p, int id)
+{
+	while (p->files[id].parent >= 0)
+		id = p->files[id].parent;
+	return id;
+}
+
+static bool in_use(const struct bl_fs_private *p, int id)
+{
+	int i;
+
+	for (i = 0; i < FS_HANDLES; ++i)
+		if (p->handles[i].open && p->handles[i].id == id)
+			return true;
+	return false;
+}
+
+static int remove_object(struct bl_fs_private *p, int id)
+{
+	int ret = empty_file(p, id);
+
+	if (!ret)
+		p->files[id] = (struct object){ 0 };
+	return ret;
+}
+
+/* The source index must remain tied to the name approved by the
+ * kernel. Never fetch a lazy record to satisfy a copy or a rename.
+ */
+static bool can_replace(const struct bl_fs_private *p, int id)
+{
+	const struct object *obj = &p->files[id];
+
+	return !obj->directory && !obj->readonly && !obj->source && !in_use(p, id);
+}
+
 static int change_entry(struct bl_fs_private *p, const struct request *r)
 {
 	struct path from, to;
@@ -919,35 +1009,41 @@ static int change_entry(struct bl_fs_private *p, const struct request *r)
 		return FS_DENIED;
 	if (r->op == 0x1007) {
 		if (from.id >= 0)
-			return p->files[from.id].directory ? 0 : FS_IO;
+			return FS_IO; /* EEXIST, EEA +0x1cf38..0x1cf68 */
 		return add_object(p, from.parent, from.leaf, true) < 0 ? FS_IO : 0;
 	}
 	if (from.id < 0)
 		return FS_NO_FILE;
 	obj = &p->files[from.id];
-	if (obj->readonly)
+	if (obj->readonly || in_use(p, from.id))
 		return FS_DENIED;
-	for (i = 0; i < FS_HANDLES; i++)
-		if (p->handles[i].open && p->handles[i].id == from.id)
-			return FS_DENIED;
 	if (r->op == 0x100b) {
-		int a = from.parent, b;
+		int b;
 
 		if (obj->source || (obj->directory && p->calibration_fd >= 0))
 			return FS_DENIED;
 		ret = resolve(p, &r->arg[1], &to, false);
 		if (ret)
 			return ret;
-		if (to.parent < 0 || !to.leaf[0] || to.id >= 0 ||
-		    p->files[to.parent].readonly)
+		if (to.parent < 0 || !to.leaf[0] || p->files[to.parent].readonly)
 			return FS_DENIED;
-		while (p->files[a].parent >= 0)
-			a = p->files[a].parent;
 		for (b = to.parent; p->files[b].parent >= 0; b = p->files[b].parent)
 			if (b == from.id)
 				return FS_DENIED;
-		if (a != b)
+		if (drive_of(p, from.parent) != b)
 			return FS_DENIED;
+		if (to.id == from.id)
+			return 0;
+		/* Android calls rename(), including replacement of a regular
+		 * file by a completed temporary file. All checks precede removal.
+		 */
+		if (to.id >= 0) {
+			if (obj->directory || !can_replace(p, to.id))
+				return FS_DENIED;
+			ret = remove_object(p, to.id);
+			if (ret)
+				return ret;
+		}
 		obj->parent = to.parent;
 		memcpy(obj->name, to.leaf, strlen(to.leaf) + 1);
 		obj->changed = time(NULL);
@@ -959,13 +1055,160 @@ static int change_entry(struct bl_fs_private *p, const struct request *r)
 		for (i = 0; i < p->count; i++)
 			if (p->files[i].live && p->files[i].parent == from.id)
 				return FS_DENIED;
-	} else {
-		ret = empty_file(p, from.id);
-		if (ret)
-			return ret;
 	}
-	*obj = (struct object){ 0 };
+	return remove_object(p, from.id);
+}
+
+/* FS_CCCI_Move is a copy when bit 0 is set. On this vendor build
+ * the bit-1 branch logs "kill ... NULL" and does not unlink the source.
+ * Keep a new slot invisible until its complete contents are available.
+ */
+static int copy_entry(struct bl_fs_private *p, const struct request *r,
+		      uint32_t flags)
+{
+	struct path from, to;
+	struct object *src, *dst;
+	int stage, ret;
+
+	if (!(flags & (FS_COPY | FS_KILL)) ||
+	    (flags & ~(FS_COPY | FS_KILL | FS_OVERWRITE)))
+		return FS_BAD_OP;
+	ret = resolve(p, &r->arg[0], &from, false);
+	if (!ret)
+		ret = resolve(p, &r->arg[1], &to, false);
+	if (ret)
+		return ret;
+	if (from.id < 0)
+		return FS_NO_FILE;
+	if (from.id == to.id)
+		return FS_BAD_OP;
+	if (from.parent < 0 || to.parent < 0 || !to.leaf[0] ||
+	    drive_of(p, from.parent) != drive_of(p, to.parent) ||
+	    p->files[to.parent].readonly)
+		return FS_DENIED;
+	src = &p->files[from.id];
+	if (src->directory || src->source)
+		return FS_DENIED;
+	if ((flags & FS_KILL) && src->readonly)
+		return FS_READ_ONLY_FILE;
+	if (!(flags & FS_COPY))
+		return FS_IO;
+	if (to.id >= 0) {
+		if ((flags & FS_OVERWRITE) && p->files[to.id].readonly)
+			return FS_READ_ONLY_FILE;
+		if (!can_replace(p, to.id))
+			return FS_DENIED;
+	}
+	if (src->size > FS_CAPACITY - p->bytes)
+		return FS_IO;
+	stage = add_object(p, -1, "", false);
+	if (stage < 0)
+		return FS_IO;
+	dst = &p->files[stage];
+	while (dst->size < src->size) {
+		size_t part = src->size - dst->size;
+		ssize_t n;
+
+		if (part > sizeof(p->transfer))
+			part = sizeof(p->transfer);
+		n = pread(p->store, p->transfer, part, where(from.id, dst->size));
+		if (n != (ssize_t)part) {
+			ret = n < 0 ? linux_error() : FS_IO;
+			goto cancel;
+		}
+		n = pwrite(p->store, p->transfer, part, where(stage, dst->size));
+		if (n > 0) {
+			dst->size += (uint32_t)n;
+			p->bytes += (uint32_t)n;
+		}
+		if (n != (ssize_t)part) {
+			ret = n < 0 ? linux_error() : FS_IO;
+			goto cancel;
+		}
+	}
+	if (to.id >= 0) {
+		ret = remove_object(p, to.id);
+		if (ret)
+			goto cancel;
+	}
+	dst->parent = to.parent;
+	memcpy(dst->name, to.leaf, strlen(to.leaf) + 1);
+	src->accessed = dst->modified = dst->changed = time(NULL);
 	return 0;
+cancel:
+	/* If punching out a failed staging extent fails too, its slot stays
+	 * anonymous, charged to the quota and unavailable for reuse.
+	 */
+	return remove_object(p, stage) ? FS_IO : ret;
+}
+
+/* EEA +0x22238..0x2269c, +0x24798..0x248dc. Select the entire operation
+ * before removing anything. A directory with any unselected child is
+ * not empty. No recursion on the process stack or host filesystem.
+ */
+static int xdelete(struct bl_fs_private *p, const struct packet *name,
+		   uint32_t flags)
+{
+	unsigned char level[FS_MAX_FILES] = { 0 };
+	struct path path;
+	unsigned int depth, maximum = 0;
+	int i, count = 0, ret;
+	const uint32_t all = FS_FILES | FS_DIRS | FS_RECURSE;
+
+	if (!flags || (flags & ~all))
+		return FS_BAD_OP;
+	ret = resolve(p, name, &path, false);
+	if (ret)
+		return ret;
+	if (path.id < 0)
+		return FS_NO_FILE;
+	if (path.parent < 0)
+		return FS_DENIED;
+	if (!p->files[path.id].directory)
+		return FS_BAD_OP;
+	for (i = 0; i < p->count; ++i) {
+		const struct object *obj = &p->files[i];
+		int a = i;
+
+		if (!obj->live || obj->parent < 0 ||
+		    !(flags & (obj->directory ? FS_DIRS : FS_FILES)))
+			continue;
+		if (i == path.id && !(flags & FS_RECURSE))
+			continue;
+		if (i != path.id && obj->parent != path.id && !(flags & FS_RECURSE))
+			continue;
+		depth = 1;
+		while (a >= 0 && a != path.id) {
+			a = p->files[a].parent;
+			if (++depth > FS_MAX_DEPTH + 2)
+				return FS_DENIED;
+		}
+		if (a < 0)
+			continue;
+		if (obj->source || obj->readonly || p->files[obj->parent].readonly ||
+		    in_use(p, i))
+			return FS_DENIED;
+		level[i] = (unsigned char)depth;
+		if (depth > maximum)
+			maximum = depth;
+	}
+	for (i = 0; i < p->count; ++i) {
+		const struct object *obj = &p->files[i];
+
+		if (obj->live && obj->parent >= 0 && level[obj->parent] && !level[i])
+			return FS_IO;
+	}
+	for (depth = maximum; depth; --depth) {
+		for (i = 0; i < p->count; ++i) {
+			if (level[i] != depth)
+				continue;
+			ret = remove_object(p, i);
+			if (ret)
+				return ret;
+			++count;
+		}
+	}
+	return count;
 }
 
 static int get_size(struct bl_fs_private *p, uint32_t ref, uint32_t *size)
@@ -1303,7 +1546,7 @@ static int directory_total(struct bl_fs_private *p, int id, uint32_t flags,
 	return result > INT_MAX ? FS_IO : (int)result;
 }
 
-static int process(struct bl_fs *s, const struct request *r, int *result)
+static int dispatch(struct bl_fs *s, const struct request *r, int *result)
 {
 	struct bl_fs_private *p = s->private_data;
 	struct reply *out = &p->answer;
@@ -1364,6 +1607,14 @@ static int process(struct bl_fs *s, const struct request *r, int *result)
 	case 0x100f: /* CreateDir, RemoveDir, Rename, Delete */
 		if (r->count == (r->op == 0x100b ? 2U : 1U))
 			rc = change_entry(p, r);
+		break;
+	case 0x100c: /* Move: two path arguments and a flag word */
+		if (r->count == 3 && WORD(2))
+			rc = copy_entry(p, r, NUMBER(2));
+		break;
+	case 0x1018: /* XDelete: directory path and selection mask */
+		if (r->count == 2 && WORD(1))
+			rc = xdelete(p, &a[0], NUMBER(1));
 		break;
 	case 0x1009: /* GetFileSize */
 		if (r->count != 1 || !WORD(0))
@@ -1475,6 +1726,129 @@ static int process(struct bl_fs *s, const struct request *r, int *result)
 #undef WORD
 	*result = rc;
 	return value(out, (uint32_t)rc);
+}
+
+/* Diagnostics must not resolve names, touch storage, enable an access or
+ * inspect file data. Only use the drive prefix of known path arguments,
+ * or the actual handle for writes. A denied operation is still an attempt.
+ */
+static unsigned int path_drive(const struct packet *a)
+{
+	if (a->length < 6 || (a->length & 1) || a->data[1] ||
+	    a->data[2] != ':' || a->data[3])
+		return 0;
+	return a->data[0];
+}
+
+static unsigned int handle_drive(struct bl_fs_private *p, uint32_t ref)
+{
+	int i = ref_index(p, ref, false);
+
+	return i < 0 ? 0 : (unsigned int)p->files[drive_of(p, p->handles[i].id)].name[0];
+}
+
+static bool protected_drive(unsigned int d)
+{
+	return d == 'X' || d == 'Y';
+}
+
+static bool nv_drive(unsigned int d)
+{
+	return d == 'Z' || d == 'V' || d == 'S';
+}
+
+static void account_request(struct bl_fs *s, const struct request *r)
+{
+	const struct packet *a = r->arg;
+	unsigned int first, second = 0;
+	bool modify = false, destination = false;
+
+	if (!r->count)
+		return;
+	switch (r->op) {
+	case 0x1001:
+	case 0x1011:
+		if (r->count < 2 || a[1].length != 4)
+			return;
+		first = path_drive(&a[0]);
+		modify = (le32(a[1].data) & (FS_CREATE | FS_TRUNCATE)) != 0;
+		break;
+	case 0x1004:
+		if (r->count != 3 || a[0].length != 4 || a[2].length != 4)
+			return;
+		first = handle_drive(s->private_data, le32(a[0].data));
+		modify = true;
+		break;
+	case 0x1007:
+	case 0x1008:
+	case 0x100f:
+	case 0x1018:
+	case 0x1021: /* Restore would replace the selected destination. */
+		first = path_drive(&a[0]);
+		modify = true;
+		break;
+	case 0x100b:
+	case 0x100c:
+		if (r->count < 2)
+			return;
+		first = path_drive(&a[0]);
+		second = path_drive(&a[1]);
+		modify = r->op == 0x100b;
+		destination = true;
+		break;
+	case 0x100e:
+	case 0x101b:
+		first = a[0].length == 4 ? le32(a[0].data) : path_drive(&a[0]);
+		break;
+	case 0x100a:
+	case 0x100d:
+	case 0x1010:
+	case 0x1012:
+	case 0x1022:
+	case 0x1025:
+		first = path_drive(&a[0]);
+		break;
+	case 0x1024: {
+		uint32_t ref, mask;
+
+		if (r->count != 3 || a[1].length != 36)
+			return;
+		mask = le32(a[1].data);
+		ref = le32(a[1].data + 32);
+		modify = (mask & 32) != 0;
+		if (ref <= INT32_MAX) {
+			/* The supplied name is ignored when reusing a handle. */
+			first = handle_drive(s->private_data, ref);
+		} else if (mask & 1) {
+			first = path_drive(&a[0]);
+			modify = modify || !!(le32(a[1].data + 12) & (FS_CREATE | FS_TRUNCATE));
+		} else {
+			return;
+		}
+		break;
+	}
+	default:
+		return;
+	}
+	if (protected_drive(first) || protected_drive(second))
+		s->protect_ops++;
+	if ((modify && protected_drive(first)) || (destination && protected_drive(second)))
+		s->protect_write_ops++;
+	if ((modify && nv_drive(first)) || (destination && nv_drive(second)))
+		s->nv_write_ops++;
+}
+
+static int process(struct bl_fs *s, const struct request *r, int *result)
+{
+	int ret;
+
+	account_request(s, r);
+	ret = dispatch(s, r, result);
+	if (!ret && *result < 0 && !s->first_failed_op) {
+		s->first_failed_op = r->op >= 0x1001 && r->op <= 0x1025 ? r->op : 0xffff;
+		s->first_failed_result = *result;
+	}
+	return ret;
 }
 
 static int wait_port(int fd, short events, int64_t deadline)
@@ -1740,19 +2114,23 @@ static int start_source(struct bl_fs *s, const char *root, bool nvdata)
 		return -EPERM;
 	p = calloc(1, sizeof(*p));
 	if (!p)
-		return -ENOMEM;
+		return nvdata ? nv_local(&s->nv, "index_alloc", -ENOMEM) : -ENOMEM;
 	p->store = -1;
 	p->calibration_fd = -1;
 	s->owner = getpid();
 	s->private_data = p;
-	ret = nvdata ? 0 : snapshot(p, root, -1);
+	ret = nvdata ? 0 : snapshot(p, root, -1, NULL);
 	if (!ret) {
 		ret = acquire_port();
 		if (ret >= 0) {
 			s->fd = ret;
-			ret = nvdata ? snapshot(p, NULL, s->fd) : 0;
+			ret = nvdata ? snapshot(p, NULL, s->fd, &s->nv) : 0;
+			if (ret && nvdata)
+				nv_local(&s->nv, "index_tmpfs", ret);
 			if (!ret && nvdata)
 				s->nv_indexed = (unsigned int)p->source_files;
+		} else if (nvdata) {
+			nv_local(&s->nv, "index_port", ret);
 		}
 	}
 	if (ret < 0) {

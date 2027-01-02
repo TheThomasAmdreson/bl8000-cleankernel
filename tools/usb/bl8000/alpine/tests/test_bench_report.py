@@ -210,3 +210,140 @@ assert "СТОП." in output(newest.replace("cleanup_error=0", "cleanup_error=-5
 assert "СТОП." in output(newest.replace("thermal_valid=1", "thermal_valid=0"))
 assert "СТОП." in output(newest.replace("khz=385000", "khz=474000"))
 assert "PRIVATE_TOKEN" not in output(newest.replace("state=armed", "state=PRIVATE_TOKEN"))
+
+# The bench may obtain the status successfully after the device failed.
+old_md = ("lk=header-v6 lk_error=-8 stage=idle state=0 ready=0 prepared=0 fs=0 "
+          "power=0 power_error=0 grant=0 session=0 failed_at=none error=0 cleanup=0")
+old_wifi = ("state=off bound=1 driver=1 registered=1 grant=0 power=0 stage=20 "
+            "driver_error=0 error=-5 cleanup=0 reset=-61 recoveries=0 parked=0 resumes=0")
+old_gpu = ("state=off mode=min clients=0 khz=0 ceiling_khz=0 dynamic_mw=0 "
+           "reason=silicon error=-19 cleanup_error=0")
+observed = current.replace("-0.5.1\n", "-0.12\n").replace(
+    "end missing_sections=0",
+    f"--- phone modem ---\n{old_md}\nresult=ok\n--- phone wifi ---\n{old_wifi}\nresult=ok\n"
+    f"--- phone gpu ---\n{old_gpu}\nresult=ok\nend missing_sections=0")
+summary = output(observed)
+assert "lk_error=-8" in summary and "Оба этапа" not in summary
+assert "silicon" in summary and "ошибка -19" in summary and "ошибка WMT -5" in summary
+assert "Первую причину" in summary
+
+now = observed.replace("-0.12\n", "-0.13\n").replace(
+    old_wifi, old_wifi + " attempt=7 first_step=ufs_tur first_error=-5 first_driver=0 "
+    "nv_step=scsi_reset nv_error=-5").replace(
+        old_gpu, old_gpu + " opp_table=0 power_step=none").replace(
+            "ibus_ua=400000 online=1", "ibus_ua=400000 raw_die=113 raw_vbus=792 "
+            "raw_ibus=160 elapsed_ms=319 online=1")
+summary = output(now)
+assert "ufs_tur (-5)" in summary and "scsi_reset" in summary and "таблица частот 0" in summary
+assert report.describe(now.splitlines())[1].power == 1.98
+for key in ("silicon", "ufs_tur", "scsi_reset", "header-v6", "power_step=none"):
+    assert "PRIVATE_TOKEN" not in output(now.replace(key, key.split("=")[0]+"=PRIVATE_TOKEN"
+                                        if "=" in key else "PRIVATE_TOKEN"))
+for bad in ("raw_ibus=1", "raw_ibus=160 raw_ibus=160", "raw_ibus=65535", "x=1"):
+    assert report.describe(now.replace("raw_ibus=160", bad).splitlines())[1].power is None
+
+md = ("lk=verified lk_error=0 stage=ready state=4 ready=1 prepared=1 fs=1 power=1 "
+      "power_error=0 grant=1 session=3 failed_at=none error=0 cleanup=0 "
+      "lk_header=ok lk_bank=ok lk_slots=ok lk_dpmaif=guarded lk_nc=ok lk_cache=ok "
+      "dma_check=ok dma_error=0 ccif_only=0")
+online = now.replace(old_md, md)
+assert "Оба этапа" in output(online)
+eea = online.replace("dma_check=ok", "dma_mode=eea md_profile=eea155 eea_pack=1 dma_check=eea-visible")
+assert "Оба этапа" in output(eea) and "Скрытые флаги" in output(eea)
+for change in ("dma_mode=strict", "dma_mode=none", "md_profile=v151", "eea_pack=0",
+               "dma_check=emi-swlock-shape", "dma_error=-95", "ccif_only=1"):
+    field = change.split("=")[0] + "="
+    val = next(x for x in eea.split() if x.startswith(field))
+    wrong = output(eea.replace(val, change))
+    assert "СТОП." in wrong and "Оба этапа" not in wrong, change
+
+assert "CCIF без IP" in output(online.replace("ccif_only=0", "ccif_only=1"))
+for source, changed in (("dma_error=0", "dma_error=-13"), ("power=1 power_error", "power=0 power_error"),
+                        ("lk_slots=ok", "lk_slots=alias"), ("lk_error=0", "lk_error=-8")):
+    bad = output(online.replace(source, changed))
+    assert "СТОП." in bad and "Оба этапа" not in bad
+line = "stage=restore error=-110 blocked=1 channel=8 elapsed_ms=201 detail=report cleanup=-16"
+lines, watts, die = report.meter_summary([line, "result=unavailable rc=1"], True)
+assert watts is None and die is None and "cleanup=-16" in " ".join(lines) and "СТОП." in " ".join(lines)
+sticky = "stage=conversion error=-11 blocked=0 channel=8 elapsed_ms=173 detail=sticky cleanup=0"
+for suffix in ("", " pause=clear", " pause=PRIVATE_TOKEN"):
+    notes, power, temp = report.meter_summary([sticky + suffix, "result=unavailable rc=1"], True)
+    assert power is None and temp is None and "IBUS" in " ".join(notes)
+    assert "PRIVATE_TOKEN" not in " ".join(notes)
+
+# 0.13.1 separates a permission mismatch from unavailable lock evidence.
+patch = now.replace("-0.13\n", "-0.13.1\n").replace("scsi_reset", "upiu_good_segment")
+assert "upiu_good_segment" in output(patch)
+paired = patch.replace("power_step=none", "power_step=pair_ramp rail_entry=paired "
+                       "initial_core_uv=750000 initial_sram_uv=750000 rail_return=restored")
+assert "750000/750000" in output(paired) and "pair_ramp" in output(paired)
+assert "СТОП." in output(paired.replace("rail_return=restored", "rail_return=failed"))
+assert "PRIVATE_TOKEN" not in output(paired.replace("rail_entry=paired", "rail_entry=PRIVATE_TOKEN"))
+blocked = md.replace("dma_check=ok dma_error=0", "dma_check=emi-swlock-shape dma_error=-95")
+assert "программной блокировки" in output(patch.replace(old_md, blocked))
+assert "Оба этапа" not in output(patch.replace(old_md, blocked))
+index_line = ("nv_indexed=0 nv_fetched=0 scan=-74 stop=0 nv_step=gpt_primary "
+              "nv_detail=header_crc nv_error=-74")
+assert "header_crc" in " ".join(report.index_summary([index_line]))
+assert "PRIVATE_TOKEN" not in " ".join(report.index_summary([index_line.replace("header_crc", "PRIVATE_TOKEN")]))
+assert "СТОП." in " ".join(report.index_summary([index_line.replace("nv_fetched=0", "nv_fetched=1")]))
+assert "до ext4" in " ".join(report.index_summary([index_line.replace("header_crc", "header_id")]))
+assert "до ext4" in " ".join(report.wifi_summary(
+    ["state=off first_step=gpt_primary first_error=-74 nv_step=header_id nv_error=-74"], True))
+assert "слота A" in " ".join(report.gpt_note("gpt_select", "factory_layout"))
+assert not report.gpt_note("ext4", "header_id")
+assert "0.13.2" in " ".join(report.gpt_note("gpt_backup", "array_window"))
+assert "EEA" in " ".join(report.gpt_note("gpt_select", "slot_offset"))
+assert "SGPT" in " ".join(report.ufs_marks({"lu2_sgpt": "1"}))
+assert not report.ufs_marks({"lu2_sgpt": "0"})
+assert "OVL" in " ".join(report.handoff_summary([
+    "planes    stage=verify-done err=-11 status=live write=1 retired=0"]))
+assert "RDMA 2" in " ".join(report.handoff_summary([
+    "planes    stage=linux err=0 status=live write=1 retired=1 verify_retries=2"]))
+assert not report.handoff_summary(["planes   stage=linux err=0 write=1 retired=0 verify_retries=0"])
+
+ibus = "stage=conversion error=-110 blocked=0 channel=5 elapsed_ms=777 detail=deadline cleanup=0 pause=none"
+telemetry = (" timeout=channel at=before_poll polls=5 ready=1 tagged=5 matched=1 "
+             "fenced=1 candidate=0 prev_pauses=3 retry=none die_ms=220 vbus_ms=225 "
+             "fail_ms=774 phase_ms=329 armed_ms=244 guard_ms=79 first_ms=82 ack_ms=83")
+for s, prefix in (("", "окно канала IBUS"), (telemetry, "Опросов 5"),
+                  (telemetry.replace("ready=1", "ready=0"), "противоречат"),
+                  (telemetry.replace("at=before_poll", "at=PRIVATE_TOKEN"), "Неполная"),
+                  (telemetry.replace("candidate=0", "candidate=1"), "отброшен")):
+    notes, power, temp = report.meter_summary([ibus + s, "result=unavailable rc=1"], True)
+    assert power is None and temp is None and prefix in " ".join(notes)
+    assert "PRIVATE_TOKEN" not in " ".join(notes)
+
+# 0.13.12. A cached kernel receipt and live owner must describe one WMT
+# session. Missing or malicious fields never reach the operator's terminal.
+role_keys = "context change ap_request ap_fail beacon grant stale carrier ap_stop discovery scan_done scan_abort roc ready expired mgmt_tx mgmt_ack mgmt_rx pbc gc_request gc_up gc_fail gc_lost peer_in peer_out ptk key_ready gtk authorize data_rx data_tx blocked".split()
+assert role_keys == report.ROLE_COUNTERS
+role_active = {"context", "ap_request", "beacon", "grant", "carrier",
+               "peer_in", "ptk", "key_ready", "gtk", "authorize"}
+role_receipt = "wlan_roles=1 attempt=7 first=none error=0 " + " ".join(
+    f"{key}={int(key in role_active)}" for key in role_keys)
+role_live = [
+    "wlan=online profile=wpa2 internet=0 up=1 associated=0 dhcp=1 address=1 subnet=1 default=0 dns=none error=0 cleanup=0",
+    "wlan_role=ap peers=0 negotiated=0 group=0 authorized=0 dhcp_server=1 leases=1",
+    "wlan_attempt=7 mode=wpa2 phase=online step=online carrier=1",
+    "wlan_security=verified pairwise=ccmp group=ccmp", "result=ok",
+]
+role_snapshot = {"wifi": ["state=on attempt=7", "result=ok"],
+                 "wifi roles": [role_receipt, "result=ok"], "wifi link": role_live}
+assert "владелец сеанса сообщил ap" in " ".join(report.wifi_roles_summary(role_snapshot))
+for bad_role in (role_receipt + " ssid=PRIVATE_TOKEN", role_receipt + " gtk=3",
+                 role_receipt.replace("attempt=7", "attempt=8"),
+                 role_receipt.replace("first=none", "first=PRIVATE_TOKEN"),
+                 role_receipt.replace("ptk=1", "ptk=99999")):
+    summary = " ".join(report.wifi_roles_summary(
+        dict(role_snapshot, **{"wifi roles": [bad_role, "result=ok"]})))
+    assert "PRIVATE_TOKEN" not in summary and "неполны" in summary
+for field_before, field_after in (("wlan_role=ap", "wlan_role=PRIVATE_TOKEN"),
+                                  ("wlan_attempt=7", "wlan_attempt=8"),
+                                  ("leases=1", "leases=33"),
+                                  ("group=ccmp", "group=tkip"),
+                                  ("dhcp_server=1", "dhcp_server=0")):
+    edited = [line.replace(field_before, field_after) for line in role_live]
+    summary = " ".join(report.wifi_roles_summary(dict(role_snapshot, **{"wifi link": edited})))
+    assert "PRIVATE_TOKEN" not in summary and "не подтверждено" in summary
+assert not report.wifi_roles_summary({})

@@ -319,31 +319,31 @@ void asicConnac2xWfdmaReInit(
 	asicConnac2xWfdmaDummyCrRead(prAdapter, &fgResult);
 	if (fgResult) {
 
-	{
-		struct GL_HIF_INFO *prHifInfo;
-		uint32_t u4Idx;
+		{
+			struct GL_HIF_INFO *prHifInfo;
+			uint32_t u4Idx;
 
-		DBGLOG(INIT, TRACE, "WFDMA reinit after bk/sr(deep sleep)\n");
-		prHifInfo = &prAdapter->prGlueInfo->rHifInfo;
-		for (u4Idx = 0; u4Idx < NUM_OF_TX_RING; u4Idx++) {
-			/* Swwfdma should not reset txring */
-			if (prSwWfdmaInfo->fgIsEnSwWfdma &&
-			    u4Idx == prSwWfdmaInfo->u4PortIdx)
-				continue;
+			DBGLOG(INIT, TRACE, "WFDMA reinit after bk/sr(deep sleep)\n");
+			prHifInfo = &prAdapter->prGlueInfo->rHifInfo;
+			for (u4Idx = 0; u4Idx < NUM_OF_TX_RING; u4Idx++) {
+				/* Swwfdma should not reset txring */
+				if (prSwWfdmaInfo->fgIsEnSwWfdma &&
+				    u4Idx == prSwWfdmaInfo->u4PortIdx)
+					continue;
 
-			prHifInfo->TxRing[u4Idx].TxSwUsedIdx = 0;
-			prHifInfo->TxRing[u4Idx].u4UsedCnt = 0;
-			prHifInfo->TxRing[u4Idx].TxCpuIdx = 0;
+				prHifInfo->TxRing[u4Idx].TxSwUsedIdx = 0;
+				prHifInfo->TxRing[u4Idx].u4UsedCnt = 0;
+				prHifInfo->TxRing[u4Idx].TxCpuIdx = 0;
+			}
+
+			if (halWpdmaGetRxDmaDoneCnt(prAdapter->prGlueInfo,
+				RX_RING_EVT_IDX_1)) {
+				prAdapter->u4NoMoreRfb |= BIT(RX_RING_EVT_IDX_1);
+			}
 		}
-
-		if (halWpdmaGetRxDmaDoneCnt(prAdapter->prGlueInfo,
-			RX_RING_EVT_IDX_1)) {
-			prAdapter->u4NoMoreRfb |= BIT(RX_RING_EVT_IDX_1);
-		}
-	}
-	/* Write sleep mode magic num to dummy reg */
-	if (prBusInfo->setDummyReg)
-		prBusInfo->setDummyReg(prAdapter->prGlueInfo);
+		/* Write sleep mode magic num to dummy reg */
+		if (prBusInfo->setDummyReg)
+			prBusInfo->setDummyReg(prAdapter->prGlueInfo);
 
 		asicConnac2xWfdmaDummyCrWrite(prAdapter);
 	}
@@ -975,13 +975,18 @@ uint32_t downloadImgByDynMemMap(struct ADAPTER *ad, u32 addr, u32 bytes,
 	struct mt66xx_chip_info *chip;
 	u32 reg, aperture;
 
-	/* Fixed N9 tailer regions, verified again before changing AP2WF. */
+	/* EEA .text+15fc64..15fc84 and +15c950..15c960 use the length
+	 * from the N9 region. Bind it to the verified pair before AP2WF.
+	 */
 	if (!ad || !ad->prGlueInfo || !src || image != IMG_DL_IDX_N9_FW ||
-	    !bl8000_wlan_owns_power() ||
-	    !((addr == 0x00904000 && bytes == 0x1310) ||
-	      (addr == 0x02201c00 && bytes == 0x00c0) ||
-	      (addr == 0x00404000 && bytes == 0x78b0)))
+	    !bl8000_wlan_owns_power()) {
+		bl8000_wlan_fail(BL_WLAN_N9_SECTION, -ENODEV);
 		return WLAN_STATUS_FAILURE;
+	}
+	if (!bl8000_wlan_fw_region(addr, bytes, false)) {
+		bl8000_wlan_fail(BL_WLAN_N9_SECTION, -EBADMSG);
+		return WLAN_STATUS_FAILURE;
+	}
 	chip = ad->chip_info;
 	reg = chip->bus_info->ap2wf_remap_1;
 	if (!halChipToStaticMapBusAddr(chip, CONN_INFRA_CFG_AP2WF_BUS_ADDR,

@@ -10,6 +10,8 @@
 #include <net/cfg80211.h>
 
 struct GLUE_INFO;
+struct bl_p2p_store;
+struct ADAPTER;
 
 /* Vendor internal encoding. No WEXT operations are registered. */
 #ifndef IW_AUTH_ALG_FT
@@ -26,6 +28,11 @@ struct GLUE_INFO;
 struct bl8000_sta {
 	struct GLUE_INFO *glue;
 	struct wireless_dev wdev;
+	struct bl_p2p_store *role;
+	atomic64_t role_cookie;
+	atomic_t role_probes;
+	atomic_t role_actions;
+	bool role_fault;
 	struct task_struct *main, *hif, *rx;
 	struct delayed_work multicast;
 	struct ieee80211_supported_band band[2];
@@ -50,6 +57,8 @@ struct bl8000_sta {
 	bool auth_completing;
 	bool external;
 };
+
+#include "bl_roles.h"
 
 extern const struct cfg80211_ops bl8000_sta_ops;
 extern const struct ieee80211_txrx_stypes

@@ -107,9 +107,13 @@
 void authAddIEChallengeText(IN struct ADAPTER *prAdapter,
 			    IN OUT struct MSDU_INFO *prMsduInfo);
 
-uint32_t authSendAuthFrame(IN struct ADAPTER *prAdapter,
-			   IN struct STA_RECORD *prStaRec,
-			   IN uint16_t u2TransactionSeqNum);
+uint32_t
+authSendAuthFrame(IN struct ADAPTER *prAdapter,
+			  IN struct STA_RECORD *prStaRec,
+			  IN uint8_t uBssIndex,
+			  IN struct SW_RFB *prFalseAuthSwRfb,
+			  IN uint16_t u2TransactionSeqNum,
+			  IN uint16_t u2StatusCode);
 
 uint32_t authCheckTxAuthFrame(IN struct ADAPTER *prAdapter,
 			IN struct MSDU_INFO *prMsduInfo,

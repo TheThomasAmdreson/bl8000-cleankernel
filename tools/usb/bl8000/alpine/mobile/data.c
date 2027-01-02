@@ -35,6 +35,8 @@ struct event {
 struct mobile_data {
 	unsigned int slot, card, count;
 	struct leg leg[MAX_LEGS];
+	struct leg shared;
+	int eif_mtu;
 	struct event events[MAX_EIF];
 	struct resolver dns;
 	struct leg *release_target, *confirm_target;
@@ -158,16 +160,49 @@ static struct leg *by_aid(struct mobile_data *d, int aid)
 	return NULL;
 }
 
+/* One default APN owns one local interface, including a split v4/v6
+ * result. Never infer common ownership from the numeric suffix alone. */
+static struct leg *endpoint(struct mobile_data *d)
+{
+	return d->count > 1 ? &d->shared : &d->leg[0];
+}
+
 static struct leg *by_trans(struct mobile_data *d, int trans)
 {
-	unsigned int i;
+	struct leg *path = endpoint(d);
 
-	if (trans < 0)
+	/* finish() clears have_ifst, but retains the full ID for a late down. */
+	if (!d->count || !path->ctx.candidate || trans < 0 || path->ctx.trans_id != trans)
 		return NULL;
-	for (i = 0; i < d->count; i++)
-		if (d->leg[i].ctx.trans_id == trans)
-			return &d->leg[i];
-	return NULL;
+	return path;
+}
+
+static int sync_path(struct mobile_data *d)
+{
+	struct leg *path = endpoint(d);
+	unsigned int i;
+	int ret;
+
+	if (d->count == 1)
+		return 0;
+	if (d->count != 2)
+		return -EOPNOTSUPP;
+	for (i = 0; i < d->count; ++i)
+		if (!d->leg[i].owned || d->leg[i].lost || d->leg[i].disputed ||
+		    d->leg[i].ctx.released)
+			return -ESTALE;
+	if (path->down || path->lost || path->disputed)
+		return -ENOLINK;
+	ret = bl_pdn_shared_link(&path->ctx, &d->leg[0].ctx, &d->leg[1].ctx);
+	if (ret)
+		return ret;
+	path->epdn_addresses = d->leg[0].epdn_addresses | d->leg[1].epdn_addresses;
+	path->owned = true;
+	if (d->eif_mtu) {
+		path->ctx.mtu = d->eif_mtu;
+		path->ctx.mtu4 = path->ctx.mtu6 = -1;
+	}
+	return 0;
 }
 
 static bool revoked(const struct mobile_data *d, int aid)
@@ -226,6 +261,10 @@ bool data_event(struct session *s, int dlci, unsigned int slot, const char *text
 		    (e.kind == BL_EIF_IFUP && (leg->down || leg->lost)))) {
 			leg->disputed = true;
 			leg->owned = false;
+			for (i = 0; i < d->count; ++i) {
+				d->leg[i].owned = false;
+				d->leg[i].disputed = true;
+			}
 			d->uncertain = true;
 			d->error = -ESTALE;
 		}
@@ -253,6 +292,8 @@ bool data_event(struct session *s, int dlci, unsigned int slot, const char *text
 		if (leg) {
 			leg->lost = true;
 			leg->owned = false;
+			endpoint(d)->lost = true;
+			endpoint(d)->owned = false;
 		}
 	} else if (r.kind == BL_PDN_RECHECK) {
 		d->recheck = true;
@@ -260,6 +301,8 @@ bool data_event(struct session *s, int dlci, unsigned int slot, const char *text
 		if (leg && (!d->activating || r.kind == BL_PDN_NW_ACT || leg->lost)) {
 			leg->disputed = true;
 			leg->owned = false;
+			endpoint(d)->disputed = true;
+			endpoint(d)->owned = false;
 			d->error = -ESTALE;
 			d->uncertain = true;
 		} else if (!leg && (!d->activating || r.kind == BL_PDN_NW_ACT ||
@@ -274,21 +317,15 @@ bool data_event(struct session *s, int dlci, unsigned int slot, const char *text
 static int unlink_local(struct mobile_data *d)
 {
 	struct bl_eif_link verified = {};
-	unsigned int i;
+	struct leg *path = endpoint(d);
 	int ret = resolver_clear(&d->dns);
+	int rc = path->link.cleared ? 0 : bl_link_clear(&path->link, &verified);
 
-	for (i = 0; i < d->count; i++) {
-		struct leg *leg = &d->leg[i];
-		int rc = leg->link.cleared ? 0 : bl_link_clear(&leg->link, &verified);
-
-		if (!rc)
-			leg->configured = false;
-		else if (!ret)
-			ret = rc;
-	}
+	if (!rc)
+		path->configured = false;
 	d->active = false;
-	d->cleanup = ret;
-	return ret;
+	d->cleanup = ret ?: rc;
+	return d->cleanup;
 }
 
 static bool bound(const struct session *s, const struct mobile_data *d)
@@ -411,6 +448,7 @@ static int process_event(struct session *s, struct mobile_data *d,
 	case BL_EIF_MTU:
 		if (d->closing || leg->lost || leg->down)
 			return -ESTALE;
+		d->eif_mtu = e->mtu;
 		leg->ctx.mtu = e->mtu;
 		leg->ctx.mtu4 = leg->ctx.mtu6 = -1;
 		return apply_leg(leg);
@@ -541,7 +579,7 @@ void data_service(struct session *s)
 		}
 	}
 	for (i = 0; i < d->count; i++)
-		if ((d->leg[i].lost || d->leg[i].down) && !d->closing && !d->error)
+		if ((d->leg[i].lost || endpoint(d)->down) && !d->closing && !d->error)
 			d->error = -ENOLINK;
 	if (d->error && !d->closing && d->active)
 		unlink_local(d);
@@ -556,12 +594,12 @@ static int refine(struct session *s, struct mobile_data *d, struct leg *leg,
 	unsigned int i, matched = 0;
 	int ret;
 
-	if (!bound(s, d) || !leg->owned || leg->lost || leg->down)
+	if (!bound(s, d) || !leg->owned || leg->lost || endpoint(d)->down)
 		return -ESTALE;
 	ret = transaction(s, d->slot, op, leg->ctx.aid, NULL, &list, NULL);
 	if (ret)
 		return ret;
-	if (!bound(s, d) || !leg->owned || leg->lost || leg->down)
+	if (!bound(s, d) || !leg->owned || leg->lost || endpoint(d)->down)
 		return -ESTALE;
 	if (d->error)
 		return d->error;
@@ -588,21 +626,12 @@ static int refine(struct session *s, struct mobile_data *d, struct leg *leg,
 	return 0;
 }
 
-static int bind_leg(struct session *s, struct mobile_data *d, struct leg *leg)
+static int provision_path(struct session *s, struct mobile_data *d)
 {
-	unsigned int i;
-	int ret;
+	int ret = sync_path(d);
 
-	ret = refine(s, d, leg, BL_PDN_IFST);
-	if (ret)
-		return ret;
-	for (i = 0; i < d->count; i++)
-		if (&d->leg[i] != leg && d->leg[i].ctx.have_ifst &&
-		    d->leg[i].ctx.net_if == leg->ctx.net_if)
-			return -EEXIST;
-	/* NetAgent can send ifup before the DATA command completes. There
-	 * is no requirement that a notification arrive before EPDN new. */
-	ret = apply_leg(leg);
+	if (!ret)
+		ret = apply_leg(endpoint(d));
 	if (ret && ret != -EAGAIN)
 		return ret;
 	events(s, d);
@@ -613,15 +642,14 @@ static int configure_leg(struct session *s, struct mobile_data *d, struct leg *l
 {
 	int ret;
 
-	if (!leg->configured ||
+	if (!endpoint(d)->configured ||
 	    (leg->epdn_addresses & leg->ctx.family) != (unsigned int)leg->ctx.family) {
 		ret = refine(s, d, leg, BL_PDN_ADDR);
 		if (ret && ret != -EREMOTEIO && ret != -ENODATA)
 			return ret;
-		ret = apply_leg(leg);
+		ret = provision_path(s, d);
 		if (ret)
 			return ret;
-		events(s, d);
 	}
 	ret = refine(s, d, leg, BL_PDN_BEARER);
 	if (ret)
@@ -631,10 +659,7 @@ static int configure_leg(struct session *s, struct mobile_data *d, struct leg *l
 		if (ret)
 			return ret;
 	}
-	ret = apply_leg(leg);
-	if (!ret)
-		events(s, d);
-	return ret ?: d->error;
+	return provision_path(s, d);
 }
 
 static int teardown(struct session *s, struct mobile_data *d)
@@ -707,12 +732,10 @@ static int teardown(struct session *s, struct mobile_data *d)
 	 * No unsolicited EIF confirmation is sent in its absence. */
 	limit = session_now() + 1500;
 	while (bound(s, d) && session_now() < limit) {
-		bool wait = false;
+		bool wait;
 
 		events(s, d);
-		for (i = 0; i < d->count; ++i)
-			if (d->leg[i].ack_up && !d->leg[i].ack_down)
-				wait = true;
+		wait = endpoint(d)->ack_up && !endpoint(d)->ack_down;
 		if (!wait || session_pump(s, 100))
 			break;
 	}
@@ -748,56 +771,59 @@ static int add_dns(struct mobile_data *d, const struct bl_pdn_context *c)
 static int install_routes(struct session *s, struct mobile_data *d,
 			  enum bl_pdn_family wanted)
 {
+	struct leg *path = endpoint(d);
+	struct bl_eif_link observed = {};
 	unsigned int i, families = 0;
 	int ret, netlock;
 
 	ret = refresh_list(s, d);
+	if (!ret)
+		ret = sync_path(d);
 	if (ret)
 		return ret;
+	if (path->down || path->lost || path->disputed || !path->configured)
+		return -ENOLINK;
 	for (i = 0; i < d->count; ++i) {
-		struct leg *leg = &d->leg[i];
-		struct bl_pdn_context *c = &leg->ctx;
+		const struct leg *leg = &d->leg[i];
+		const struct bl_pdn_context *c = &leg->ctx;
 		unsigned int got;
 
-		if (!leg->owned || leg->lost || leg->down || !leg->configured)
+		if (!leg->owned || leg->lost || leg->disputed)
 			return -ENOLINK;
 		ret = bl_pdn_ready(c, BL_PDN_ANY);
 		if (ret)
 			return ret;
 		got = (c->ip.have_v4 ? BL_PDN_V4 : 0) | (c->ip.have_v6 ? BL_PDN_V6 : 0);
-		/* EIF can prompt an early IFST, but only the slot-specific
-		 * EPDN responses can authorize routable source addresses. */
+		/* An early EIF may prompt IFST. Only the matching EPDN on
+		 * the solicited slot can authorize a routable address. */
 		if ((leg->epdn_addresses & got) != got)
 			return -EADDRNOTAVAIL;
 		if (families & got)
 			return -EEXIST;
 		families |= got;
-		ret = add_dns(d, c);
-		if (ret)
-			return ret;
 	}
-	if (!families || (families & wanted) != (unsigned int)wanted)
+	if ((families & wanted) != (unsigned int)wanted)
 		return -EAFNOSUPPORT;
-	if (!bound(s, d) || d->error)
+	if (families != ((path->ctx.ip.have_v4 ? BL_PDN_V4 : 0U) |
+			 (path->ctx.ip.have_v6 ? BL_PDN_V6 : 0U)))
+		return -EADDRNOTAVAIL;
+	ret = bl_pdn_ready(&path->ctx, wanted);
+	if (!ret)
+		ret = add_dns(d, &path->ctx);
+	if (ret)
+		return ret;
+	if (!bound(s, d) || d->error || path->down_pending)
 		return d->error ?: -ESTALE;
-	/* Only serialize route ownership and the resolver install.
-	 * No radio, DHCP or supplicant wait under this lock.
-	 */
+	/* Serialize route ownership and the resolver install, never
+	 * a radio round trip, DHCP or supplicant wait. */
 	netlock = wl_network_lock();
 	if (netlock < 0)
 		return netlock;
-	for (i = 0; i < d->count; ++i) {
-		struct leg *leg = &d->leg[i];
-		struct bl_eif_link observed = {};
-
-		ret = bl_link_routes(&leg->link, &leg->ctx);
-		if (!ret)
-			ret = bl_link_verify(&leg->link, &observed);
-		if (ret || !observed.up || !observed.verified) {
-			ret = ret ?: -EIO;
-			break;
-		}
-	}
+	ret = bl_link_routes(&path->link, &path->ctx);
+	if (!ret)
+		ret = bl_link_verify(&path->link, &observed);
+	if (!ret && (!observed.up || !observed.verified))
+		ret = -EIO;
 	if (!ret)
 		ret = resolver_install(&d->dns);
 	close(netlock);
@@ -807,9 +833,10 @@ static int install_routes(struct session *s, struct mobile_data *d,
 	if (s->failed || d->error || !bound(s, d))
 		return s->failed ?: d->error ?: -ESTALE;
 	for (i = 0; i < d->count; ++i)
-		if (!d->leg[i].owned || d->leg[i].lost || d->leg[i].down ||
-		    !d->leg[i].configured || !d->leg[i].link.routes)
+		if (!d->leg[i].owned || d->leg[i].lost || d->leg[i].disputed)
 			return -ENOLINK;
+	if (!path->configured || !path->link.routes || path->down || path->down_pending)
+		return -ENOLINK;
 	d->active = true;
 	return 0;
 }
@@ -884,10 +911,13 @@ static int activate(struct session *s, const struct request *r, struct mobile_da
 	 * An early EIF for the second leg must not wait for bearer/MTU
 	 * exchanges for the first. */
 	for (i = 0; i < d->count; ++i) {
-		ret = bind_leg(s, d, &d->leg[i]);
+		ret = refine(s, d, &d->leg[i], BL_PDN_IFST);
 		if (ret)
 			return ret;
 	}
+	ret = provision_path(s, d);
+	if (ret)
+		return ret;
 	for (i = 0; i < d->count; ++i) {
 		ret = configure_leg(s, d, &d->leg[i]);
 		if (ret)
@@ -912,17 +942,38 @@ static int describe(struct mobile_data *d, struct response *out)
 			  d->dns.existing ? "existing" : "none", d->error, d->cleanup,
 			  d->uncertain ? 1U : 0U, d->ignored);
 	for (i = 0; !ret && i < d->count; ++i) {
-		const struct leg *leg = &d->leg[i];
+		const struct leg *leg = &d->leg[i], *path = endpoint(d);
 
 		ret = print_reply(out, "context=%u owned=%u net_if=%d up=%u mtu=%d "
 				  "v4=%u v6=%u routes=%u ifup_ack=%u ifdown_ack=%u error=%d\n",
 				  i, leg->owned ? 1U : 0U, leg->ctx.net_if,
-				  leg->configured ? 1U : 0U, leg->link.mtu,
+				  path->configured ? 1U : 0U, path->link.mtu,
 				  leg->ctx.ip.have_v4 ? 1U : 0U,
-				  leg->ctx.ip.have_v6 ? 1U : 0U, (unsigned int)leg->link.routes,
-				  leg->ack_up ? 1U : 0U, leg->ack_down ? 1U : 0U, leg->error);
+				  leg->ctx.ip.have_v6 ? 1U : 0U, path->link.routes &
+				  ((leg->ctx.ip.have_v4 ? BL_PDN_V4 : 0U) |
+				   (leg->ctx.ip.have_v6 ? BL_PDN_V6 : 0U)),
+				  path->ack_up ? 1U : 0U, path->ack_down ? 1U : 0U,
+				  leg->error ?: path->error);
 	}
 	return ret;
+}
+
+/* One cached receipt for phone-check. Never query addresses, DNS or
+ * the kernel here, even if an APN is currently active. */
+int data_cached(struct session *s, struct response *out)
+{
+	struct mobile_data *d = s->data;
+	struct leg *path;
+
+	if (!d)
+		return print_reply(out, "cell_data=%s\n", s->ccif_only ? "ccif-only" : "idle");
+	path = endpoint(d);
+	return print_reply(out, "cell_data=%s slot=%u contexts=%u routes=%u "
+		"ifst_up=%u ifst_down=%u resolver=%u error=%d cleanup=%d uncertain=%u\n",
+		d->active ? "configured" : "inactive", d->slot, d->count, path->link.routes,
+		(unsigned int)path->ack_up, (unsigned int)path->ack_down,
+		(unsigned int)(d->dns.owned || d->dns.existing), d->error, d->cleanup,
+		(unsigned int)d->uncertain);
 }
 
 bool data_busy(struct session *s)
@@ -935,7 +986,7 @@ bool data_busy(struct session *s)
 	if (d->active || d->activating || d->cleanup || d->uncertain || d->changing)
 		return true;
 	for (i = 0; i < d->count; ++i)
-		if (d->leg[i].owned || d->leg[i].configured)
+		if (d->leg[i].owned || endpoint(d)->configured)
 			return true;
 	return false;
 }
@@ -963,23 +1014,18 @@ int data_dispatch(struct session *s, const struct request *r, struct response *o
 
 	if (r->op == OP_DATA_STATUS) {
 		if (d && d->active) {
-			unsigned int i;
+			struct bl_eif_link v = {};
 
 			ret = resolver_verify(&d->dns);
 			if (ret) {
 				print_reply(out, "data=unverified dns=changed\n");
 				return ret;
 			}
-			for (i = 0; i < d->count; ++i) {
-				struct bl_eif_link v = {};
-
-				ret = bl_link_verify(&d->leg[i].link, &v);
-				if (ret || !v.verified || !v.up) {
-					/* A status read must never change the network. */
-					print_reply(out, "data=unverified slot=%u context=%u\n",
-						    d->slot, i);
-					return ret ?: -EIO;
-				}
+			ret = bl_link_verify(&endpoint(d)->link, &v);
+			if (ret || !v.verified || !v.up) {
+				/* A status read must never change the network. */
+				print_reply(out, "data=unverified slot=%u context=0\n", d->slot);
+				return ret ?: -EIO;
 			}
 		}
 		rc = describe(d, out);

@@ -178,6 +178,13 @@ void rlmObssScanDone(struct ADAPTER *prAdapter, struct MSG_HDR *prMsgHdr)
 
 	cnmMemFree(prAdapter, prMsgHdr);
 
+	/* AP mode */
+	if ((prAdapter->fgIsP2PRegistered) &&
+	    (IS_NET_ACTIVE(prAdapter, prBssInfo->ucBssIndex)) &&
+	     (prBssInfo->eCurrentOPMode == OP_MODE_ACCESS_POINT)) {
+		return;
+	}
+
 	/* STA mode */
 	if (prBssInfo->eCurrentOPMode != OP_MODE_INFRASTRUCTURE ||
 	    !RLM_NET_PARAM_VALID(prBssInfo) ||
@@ -297,6 +304,19 @@ static void rlmObssScanTimeout(struct ADAPTER *prAdapter,
 
 	prBssInfo = (struct BSS_INFO *) ulParamPtr;
 	ASSERT(prBssInfo);
+
+	/* AP mode */
+	if (prAdapter->fgIsP2PRegistered &&
+	    (IS_NET_ACTIVE(prAdapter, prBssInfo->ucBssIndex)) &&
+	     (prBssInfo->eCurrentOPMode == OP_MODE_ACCESS_POINT)) {
+
+		prBssInfo->fgObssActionForcedTo20M = FALSE;
+
+		/* Check if Beacon content need to be updated */
+		rlmUpdateParamsForAP(prAdapter, prBssInfo, FALSE);
+
+		return;
+	}
 
 	/* STA mode */
 	if (prBssInfo->eCurrentOPMode != OP_MODE_INFRASTRUCTURE ||

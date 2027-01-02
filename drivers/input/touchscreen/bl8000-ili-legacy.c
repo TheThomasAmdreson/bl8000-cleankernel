@@ -35,7 +35,7 @@ struct ili_panel {
 	bool paused, blocked;
 #ifdef CONFIG_BL8000_SYSTEM_SLEEP
 	int irq, irq_gpio;
-	bool sleeping, wait_lift, await_report;
+	bool sleeping, wait_lift, await_report, blanked_in_flight;
 	unsigned int drained;
 #endif
 };
@@ -74,6 +74,16 @@ static void ili_release(struct ili_panel *p)
 void bl8000_touch_screen(bool lit)
 {
 	mutex_lock(&ili_event_lock);
+#ifdef CONFIG_BL8000_SYSTEM_SLEEP
+	/* A held contact must not trigger a fresh action when Power
+	 * restores the panel. Keep draining and honour an all-up report.
+	 * Mark even a transfer whose entire dark interval races one IRQ. */
+	if (!lit && ili_main) {
+		ili_main->blanked_in_flight = true;
+		if (ili_main->active)
+			ili_main->wait_lift = true;
+	}
+#endif
 	if (ili_lit != lit)
 		ili_epoch++;
 	ili_lit = lit;
@@ -111,6 +121,8 @@ static irqreturn_t ili_interrupt(int irq, void *arg)
 #ifdef CONFIG_BL8000_SYSTEM_SLEEP
 	if (p->sleeping || p->blocked)
 		goto out;
+	/* IRQF_ONESHOT serialises transfers for this controller. */
+	p->blanked_in_flight = !ili_lit;
 #endif
 	epoch = ili_epoch;
 	allowed = p == ili_main && ili_lit && !p->paused && !p->blocked;
@@ -118,8 +130,21 @@ static irqreturn_t ili_interrupt(int irq, void *arg)
 	ret = ili_read_ap43(p);
 	mutex_lock(&ili_event_lock);
 #ifdef CONFIG_BL8000_SYSTEM_SLEEP
-	if (p->sleeping)
+	if (p->sleeping) {
+		/* An SPI transfer can complete while suspend waits in
+		 * disable_irq(). It consumed that report, so include its
+		 * contact state in the same policy as the resume drain. */
+		if (!ret)
+			ret = bl8000_ili_decode_ap43(p->rx + ILI_HEADER,
+						    BL8000_ILI_AP43_SIZE, 0, &frame);
+		if (ret)
+			p->wait_lift = true;
+		else {
+			p->drained++;
+			p->wait_lift = !!frame.active;
+		}
 		goto out;
+	}
 #endif
 	if (p != ili_main || p->blocked)
 		goto out;
@@ -149,7 +174,7 @@ static irqreturn_t ili_interrupt(int irq, void *arg)
 	p->frames++;
 #ifdef CONFIG_BL8000_SYSTEM_SLEEP
 	p->await_report = false;
-	if (p->wait_lift) {
+	if (p->wait_lift || p->blanked_in_flight || !ili_lit) {
 		p->wait_lift = !!frame.active;
 		p->dark++;
 		goto out;
@@ -648,6 +673,8 @@ int bl8000_touch_suspend(bool *active)
 	if (ret)
 		goto out;
 	p->sleeping = true;
+	if (p->active)
+		p->wait_lift = true;
 	ili_epoch++;
 	ili_release(p);
 	mutex_unlock(&ili_event_lock);

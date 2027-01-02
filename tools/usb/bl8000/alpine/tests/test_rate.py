@@ -114,6 +114,12 @@ def check_model():
     kms = (tree / "drivers/gpu/drm/bl8000-kms.c").read_text()
     light = (tree / "drivers/video/backlight/bl8000.c").read_text()
     controls = extract(dsi, "struct bl8000_refresh {", "static struct kobj_attribute refresh_attr")
+    # The IRQ implementation has a separate model. Exercise the ownership
+    # checks here, plus the complete GCE rate transaction and recovery.
+    require(controls.count('#include "bl8000-vfp.inc"') == 1 and
+            controls.count('#include "bl8000-dsi-irq.inc"') == 1, "native DSI hooks")
+    controls = controls.replace('#include "bl8000-vfp.inc"', (fb / "bl8000-vfp.inc").read_text())
+    controls = controls.replace('#include "bl8000-dsi-irq.inc"', '')
     require(re.findall(r"\b(?:write[blwq]|iowrite\w+|regmap_write)\s*\(([^;]*)\);",
                        controls) == ["next->vfp, l->dsi + DSI_VFP"], "write whitelist")
     require("bl8000_rate_planes_begin" in controls and "bl8000_rate_bandwidth" in controls,

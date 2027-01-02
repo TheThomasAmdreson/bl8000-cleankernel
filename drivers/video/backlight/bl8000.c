@@ -275,6 +275,11 @@ static int bl8000_apply_level(struct backlight_device *bd)
 		ret = bl8000_dsi_screen(false);
 		if (!ret)
 			bl->blanked = true;
+		else if (bl8000_dsi_screen_off_safe())
+			/* The panel rejected Sleep In before any packet left.
+			 * It is still awake; restore the user's requested light.
+			 */
+			bl8000_fade(bl, 0, level);
 		return ret;
 	}
 	if (bl->blanked || (!actual && level)) {

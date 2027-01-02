@@ -168,13 +168,6 @@ int conninfra_pwr_on(enum consys_drv_type drv_type)
 	ret = mt6877_conn_start(c);
 	if (ret)
 		goto out;
-	c->commands = devm_ioremap(c->dev, c->emi + CN_CMD_OFFSET, CN_CMD_LEN);
-	if (!c->commands) {
-		ret = -ENOMEM;
-		if (mt6877_conn_stop(c))
-			c->fault = true;
-		goto out;
-	}
 	spin_lock_irqsave(&state_lock, flags);
 	if (draining || starting != cancellation ||
 	    (phase == CN_POST && cancelled))
@@ -183,13 +176,12 @@ int conninfra_pwr_on(enum consys_drv_type drv_type)
 		ret = -EIO;
 	else {
 		c->fw_step = 0;
+		c->fw_eea = false;
 		c->active = true;
 		cancelled = false;
 	}
 	spin_unlock_irqrestore(&state_lock, flags);
 	if (ret) {
-		devm_iounmap(c->dev, c->commands);
-		c->commands = NULL;
 		if (mt6877_conn_stop(c))
 			c->fault = true;
 	}
@@ -222,8 +214,10 @@ int conninfra_pwr_off(enum consys_drv_type drv_type)
 	c->active = false;
 	spin_unlock_irqrestore(&state_lock, flags);
 	if (c->commands) {
-		devm_iounmap(c->dev, c->commands);
+		iounmap(c->commands);
 		c->commands = NULL;
+		release_mem_region(c->emi + c->commands_offset, CN_CMD_LEN);
+		c->commands_offset = 0;
 	}
 	ret = mt6877_conn_stop(c);
 	c->fault = !!ret;
@@ -290,22 +284,40 @@ EXPORT_SYMBOL_GPL(connectivity_export_pmic_ldo_vfe28_lp);
  */
 int conninfra_wlan_cmd_window(unsigned int offset, size_t len, void __iomem **out)
 {
+	struct mt6877_conn *c;
 	unsigned long flags;
 	int ret = -EHOSTDOWN;
 
 	if (!out)
 		return -EINVAL;
 	*out = NULL;
-	if (offset != CN_CMD_OFFSET || len != CN_CMD_LEN)
+	if (len != CN_CMD_LEN || !offset || !IS_ALIGNED(offset, sizeof(u32)))
 		return -ERANGE;
+	mutex_lock(&power_lock);
 	spin_lock_irqsave(&state_lock, flags);
-	if (live && !live->closing && live->active && !live->suspended &&
-	    !draining && !READ_ONCE(live->oc) && live->commands &&
-	    (phase == CN_IDLE || (phase == CN_POST && !cancelled))) {
-		*out = live->commands;
+	c = live;
+	if (c && !c->closing && c->active && !c->suspended && !draining &&
+	    !c->fault && !READ_ONCE(c->oc) && !c->commands &&
+	    (phase == CN_IDLE || (phase == CN_POST && !cancelled)))
 		ret = 0;
-	}
 	spin_unlock_irqrestore(&state_lock, flags);
+	if (!ret) {
+		if (offset >= c->size || len > c->size - offset)
+			ret = -ERANGE;
+		else if (!request_mem_region(c->emi + offset, len, "WIFI-SW-WFDMA"))
+			ret = -EBUSY;
+		else {
+			c->commands = ioremap(c->emi + offset, len);
+			if (!c->commands) {
+				release_mem_region(c->emi + offset, len);
+				ret = -ENOMEM;
+			} else {
+				c->commands_offset = offset;
+				*out = c->commands;
+			}
+		}
+	}
+	mutex_unlock(&power_lock);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(conninfra_wlan_cmd_window);

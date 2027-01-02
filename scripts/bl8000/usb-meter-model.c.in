@@ -26,7 +26,8 @@ struct device_attribute {
 struct i2c_adapter { int nr; };
 struct i2c_client { struct device dev; unsigned int addr; struct i2c_adapter *adapter; };
 struct of_phandle_args { struct device_node *np; unsigned int args_count, args[1]; };
-struct irq_domain { int owner; };
+typedef unsigned long irq_hw_number_t;
+struct irq_domain { int owner; void *host_data; };
 
 #define PAGE_SIZE 4096
 #define scnprintf snprintf
@@ -56,11 +57,23 @@ struct irq_domain { int owner; };
 #define disable_irq(i) assert(0)
 #define enable_irq(i) assert(0)
 struct irq_data { int hwirq; bool disabled; };
-static struct irq_data irq4;
+static struct irq_data irq4, irq44;
+static int mt6360_pmu_irq_chip;
+static void handle_simple_irq(void) {}
+static void irq_set_chip_data(unsigned int virq,void *data){assert(virq==144);}
+static void irq_set_chip_and_handler(unsigned int virq,int *chip,void (*fn)(void))
+{
+	assert(virq==144);
+	assert((chip==&mt6360_pmu_irq_chip&&fn==handle_simple_irq)||(!chip&&!fn));
+}
+static void irq_set_nested_thread(unsigned int virq,bool on){assert(virq==144&&on);}
+static void irq_set_parent(unsigned int virq,int parent){assert(virq==144&&parent==206);}
+static void irq_set_noprobe(unsigned int virq){assert(virq==144);}
 static bool wake_capable, wake_armed, fail_wake;
 static int gpio4, hard_wakes;
 static struct irq_data *irq_get_irq_data(int irq)
 {
+	if(irq==144)return &irq44;
 	assert(irq==206);
 	return &irq4;
 }
@@ -106,7 +119,15 @@ enum {
 	DT_IRQ_ID, DT_IO_NAMES, DT_IO_SIZE, DT_ARGS, DT_ID, DT_CELLS, DT_PROVIDER, NO_ATTR,
 	NO_CAP, BAD_PM, SHORT_READ, DROP_DONE, EARLY_ONLY, FROZEN, LATE, SLOW, BAD_RESULT, BAD_CHANNEL,
 	UNMASK, CLAIM, STICKY, NEW_OWNER, NEW_SELECT, BAD_CONTROL, CHANGE_LIMIT, CHANGE_LINK,
-	ATTACH_RACE, DETECT_RACE, PARALLEL_WDT, OUTSTANDING, PERSISTENT, BROKEN_ROLLBACK
+	ATTACH_RACE, DETECT_RACE, PARALLEL_WDT, OUTSTANDING, PERSISTENT, BROKEN_ROLLBACK,
+	QUIET_DRIFT, QUIET_MASK, QUIET_CABLE, LATE_IDLE, LATE_SELECT, SELECT_RACE,
+	IBUS_LIMIT, MAP_DURING, NEW_PROVIDER,
+	REASSERT, PAUSE_OWNER, PAUSE_IRQ, PAUSE_CABLE, PAUSE_LATE,
+	RESUME_STALE, RESUME_SILENT, RESUME_EARLY, RESERVE_CHANNEL, RESERVE_TOTAL, PAUSE_AGAIN,
+	IBUS_GAP, IBUS_GAP_SILENT, IBUS_GAP_CABLE, IBUS_GAP_OWNER, IBUS_GAP_RACE,
+	IBUS_GAP_SHORT, IBUS_GAP_AICR, IBUS_EMPTY, IBUS_TAG_ONLY, IBUS_LATE_POLL,
+	IBUS_LATE_REPORT, IBUS_IO_TIMEOUT, IBUS_LATE_CTRL, IBUS_LATE_STATE,
+	IBUS_AFTER_PAUSES
 };
 static bool capable(int cap) { assert(cap==CAP_SYS_ADMIN);return fault!=NO_CAP; }
 static void mutex_lock(struct mutex *m){assert(m->held++==0);}
@@ -118,6 +139,7 @@ static void pm_relax(struct device *d){assert(d==&client.dev&&awake--==1);}
 static int pm_runtime_get_sync(struct device *d)
 {
 	assert(d==&client.dev);runtime++;
+	if(fault==RESERVE_TOTAL)now+=1030*NSEC_PER_MSEC;
 	return fault==BAD_PM?-EIO:1;
 }
 static void pm_runtime_put(struct device *d){assert(d==&client.dev&&runtime-->0);}
@@ -192,6 +214,16 @@ static struct mt6360_pmu pmu;
 static char line[PAGE_SIZE];
 static u8 reg[256], idle[3], pref;
 static unsigned int sequence[3], periods, writes, ops, fail_at, dropped, wdt, events;
+static unsigned int settles, late_reads, selector_reads, claims, acks;
+static unsigned int pauses, resumes, resume_waits;
+static bool reassert(void)
+{
+	return (fault>=REASSERT&&fault<=PAUSE_AGAIN)||
+	       (fault==IBUS_AFTER_PAUSES&&dropped<3);
+}
+static unsigned int gap_reads;
+static bool quiet_case(void) { return fault>=IBUS_GAP && fault<=IBUS_GAP_AICR; }
+static bool foreign;
 static int channel;
 static u16 generated[11];
 static bool lost;
@@ -224,12 +256,37 @@ static int i2c_smbus_read_i2c_block_data(struct i2c_client *c,u8 addr,u8 size,u8
 		if(addr==0xd5||addr==0xf5)assert(pmu.mask_lock.held);
 	}
 	if(err)return fault==SHORT_READ?size-1:-EIO;
+	if(fault==LATE_IDLE&&addr==0xd5&&channel<0&&dropped==1&&
+	   pmu.meter_tail_report&&++late_reads==2)reg[0xd5]|=0x10;
+	if(fault==SELECT_RACE&&addr==0x5a&&channel<0&&++selector_reads==3)
+		reg[0x5a]^=0x10;
+	if(channel==5&&fault==IBUS_GAP_RACE&&periods==7&&addr==0xd5&&++gap_reads==2){
+		/* A fresh report between the empty poll and the pause check. */
+		reg[0xd5]|=0x10;
+		reg[0x5b]=generated[5]>>8;reg[0x5c]=(u8)generated[5];
+	}
+	if(channel==5&&fault==IBUS_LATE_CTRL&&addr==0x56&&size==2)
+		now+=240*NSEC_PER_MSEC;
+	if(channel==5&&fault==IBUS_LATE_STATE&&addr==0xd5&&periods==1&&!gap_reads++)
+		now+=165*NSEC_PER_MSEC;
 	if(addr==0x5a&&size==3){
 		assert(channel>=0&&periods>=2&&!in_irq&&reg[0xd5]&0x10);
+		if(reassert())
+			assert(resume_waits==dropped&&resumes==dropped&&
+			       (fault==REASSERT||(fault==IBUS_AFTER_PAUSES&&channel!=5)));
+		if(channel==5){
+			assert(fault!=IBUS_EMPTY&&fault!=IBUS_TAG_ONLY&&fault!=IBUS_GAP_SILENT);
+			if(quiet_case()&&fault!=IBUS_GAP_RACE&&fault!=IBUS_GAP_SHORT)
+				assert(resume_waits==1&&resumes==1&&pauses==1);
+			if(fault==IBUS_LATE_REPORT)now+=160*NSEC_PER_MSEC;
+			if(fault==IBUS_IO_TIMEOUT)return -ETIMEDOUT;
+		}
 		/* A stale conversion or one before the wait must never be accepted. */
 		assert(fault!=EARLY_ONLY&&fault!=DROP_DONE&&fault!=FROZEN&&fault!=LATE);
 	}
 	memcpy(dst,reg+addr,size);
+	if(addr==0x13&&fault==IBUS_LIMIT&&channel==5&&periods==2)dst[0]^=0x40;
+	if(addr==0x13&&fault==IBUS_GAP_AICR&&channel==5&&periods==9)dst[0]^=0x40;
 	if(addr==0x56&&channel>=0&&size==2&&fault==BAD_CONTROL)dst[1]^=0x08;
 	if(addr==0x5a&&size==3&&fault==BAD_RESULT)dst[0]^=0x10;
 	return size;
@@ -248,27 +305,51 @@ static int i2c_smbus_write_i2c_block_data(struct i2c_client *c,u8 addr,u8 size,c
 		}
 		return err?-EIO:0;
 	}
-	assert(pmu.meter_lock.held&&awake);
+	assert(pmu.meter_lock.held&&awake&&pmu.mask_lock.held&&!foreign);
 	writes++;
 	if(addr==0xd5){
 		assert(size==1&&data[0]==0x10&&pmu.mask_lock.held);
+		assert(dropped&&fault!=BAD_CHANNEL);
+		assert((reg[0x5a]&15)==sequence[dropped-1]);
+		acks++;
 		assert(reg[0xf5]&0x10);
-		if(fault!=STICKY)reg[addr]&=~0x10;
+		/* Separate a persistent latch from a new event only while
+		 * the selected channel is still converting.
+		 */
+		if(fault!=STICKY&&!(reassert()&&channel>=0))reg[addr]&=~0x10;
 	}else if(addr==0x5a){
 		assert(size==1&&((data[0]^reg[addr])&15)==0);
 		assert(channel<0);
 		reg[addr]=data[0];
+		if(fault==LATE_SELECT&&dropped==1&&(data[0]>>4)==1)
+			reg[0xd5]|=0x10;
 	}else{
 		assert(addr==0x56&&size==2);
 		if(!memcmp(data,idle,2)){
 			if(fault==BROKEN_ROLLBACK)return -EIO;
 			assert(fault!=NEW_OWNER||channel<0);
+			if(fault==IBUS_LATE_REPORT&&channel==5)now+=19*NSEC_PER_MSEC;
 			channel=-1;
 		}else{
-			assert(channel<0&&dropped<3);
+			assert(channel<0);
 			channel=reg[0x5a]>>4;
 			assert(channel==8||channel==1||channel==5);
-			sequence[dropped++]=channel;periods=0;
+			if(reassert()&&dropped&&sequence[dropped-1]==(unsigned int)channel){
+				assert(resumes+1==dropped&&pauses==dropped);
+				assert(!(reg[0xd5]&0x10)&&periods==1);
+				assert(pmu.meter_reserved&&pmu.masks[5]&0x10&&reg[0xf5]&0x10);
+				assert((reg[0x5a]&15)==channel);
+				resumes++;
+				if(fault==RESUME_STALE)reg[0xd5]|=0x10;
+			}else if(quiet_case()&&dropped==3){
+				assert(!resumes&&pauses==1&&periods==7&&channel==5);
+				assert(reg[0x5a]==0x55&&!(reg[0xd5]&0x10)&&pmu.meter_reserved);
+				assert(pmu.masks[5]&0x10&&reg[0xf5]&0x10);
+				resumes++;
+			}else{
+				assert(dropped<3);
+				sequence[dropped++]=channel;periods=0;
+			}
 			assert(data[0]==(0x80|(channel==8))&&data[1]==(channel==8?0U:1U<<channel));
 		}
 		memcpy(reg+addr,data,size);
@@ -287,18 +368,40 @@ static void update_adc(unsigned int elapsed)
 	if(fault!=FROZEN)now+=(u64)(fault==LATE?300:elapsed)*NSEC_PER_MSEC;
 	periods++;
 	if(periods==1) {
+		if(fault==MAP_DURING){
+			assert(mt6360_pmu_irq_domain_map(&irqdom,144,44)==-EBUSY);
+			assert(!pmu.meter_irq_mapped);
+			claims++;
+		}
+		if(fault==NEW_PROVIDER)pmu.meter_irq_mapped=true;
 		if(fault==CHANGE_LIMIT)reg[0x13]^=0x40;
 		if(fault==CHANGE_LINK)reg[0xe7]^=0x10;
 		if(fault==NEW_OWNER)reg[0x57]|=0x80;
 		if(fault==NEW_SELECT)reg[0x5a]^=0x10;
 		if(fault==SLOW)now+=1300*NSEC_PER_MSEC;
+		if(fault==RESERVE_CHANNEL)now+=70*NSEC_PER_MSEC;
 		if(fault==UNMASK)reg[0xf5]&=~0x10;
 		if(fault==CLAIM)irqdom.owner=1;
+		if(fault==NEW_OWNER||fault==NEW_SELECT||fault==UNMASK||
+		   fault==CLAIM||fault==NEW_PROVIDER)foreign=true;
 	}
-	if(fault!=DROP_DONE&&(fault!=EARLY_ONLY||periods==1)){
+	if(channel==5){
+		if(fault==IBUS_EMPTY||fault==IBUS_AFTER_PAUSES)return;
+		if(fault==IBUS_TAG_ONLY){reg[0x5a]=0x55;return;}
+		if(fault==IBUS_LATE_POLL&&periods==2)now+=160*NSEC_PER_MSEC;
+		if(quiet_case()){
+			if(fault==IBUS_GAP_SHORT&&periods==1)now+=35*NSEC_PER_MSEC;
+			if(periods>1&&fault==IBUS_GAP_SILENT)return;
+			if(periods>1&&!resumes&&!(fault==IBUS_GAP_SHORT&&periods>=8))return;
+		}
+	}
+	if(fault!=DROP_DONE&&(fault!=EARLY_ONLY||periods==1)&&
+	   !(fault==RESUME_SILENT&&resumes)){
 		u16 x=periods==1?0x00ad:generated[channel];
 		reg[0xd5]|=0x10;
 		reg[0x5a]=(reg[0x5a]&0xf0)|(fault==BAD_CHANNEL?(channel^1):channel);
+		if(fault==PAUSE_AGAIN&&periods==3)
+			reg[0x5a]^=1;
 		reg[0x5b]=x>>8;reg[0x5c]=(u8)x;
 	}
 	if(periods==1&&(fault==ATTACH_RACE||fault==DETECT_RACE||fault==PARALLEL_WDT)){
@@ -316,7 +419,40 @@ static void update_adc(unsigned int elapsed)
 		assert(mt6360_pmu_i2c_suspend(&client.dev)==-EBUSY);
 	}
 }
-static void msleep(unsigned int delay){assert(delay==76);update_adc(delay);}
+static void msleep(unsigned int delay)
+{
+	if(delay==26){
+		if(quiet_case()){
+			assert(channel==5&&periods==7&&dropped==3&&resumes==1);
+		}else assert(reassert()&&channel>=0&&resumes==dropped&&periods==1);
+		assert(++resume_waits==resumes&&!(reg[0xd5]&0x10));
+		update_adc(fault==RESUME_EARLY?25:delay);
+		return;
+	}
+	assert(delay==76);
+	if(channel>=0){update_adc(delay);return;}
+	assert(pmu.meter_lock.held&&!pmu.mask_lock.held&&!pmu.io_lock.held);
+	assert(!memcmp(idle,reg+0x56,3));
+	if(reassert()&&dropped&&dropped==resumes+1){
+		assert(++pauses==dropped&&pmu.meter_reserved&&reg[0xd5]&0x10);
+		assert(reg[0x56]==0x80&&!reg[0x57]);
+		assert((reg[0x5a]&15)==sequence[dropped-1]);
+		if(fault==PAUSE_CABLE)pmu.cable_epoch++;
+		if(fault==PAUSE_LATE)now+=200*NSEC_PER_MSEC;
+		if(fault==PAUSE_IRQ){irqdom.owner=1;foreign=true;}
+		if(fault==PAUSE_OWNER){reg[0x56]=0x81;foreign=true;}
+	}else if(quiet_case()&&dropped==3){
+		assert(!pauses&&!resumes&&periods==7&&pmu.meter_reserved);
+		assert(reg[0x56]==0x80&&!reg[0x57]&&reg[0x5a]==0x55&&!(reg[0xd5]&0x10));
+		pauses++;
+		if(fault==IBUS_GAP_CABLE)pmu.cable_epoch++;
+		if(fault==IBUS_GAP_OWNER){reg[0x57]=0x20;foreign=true;}
+	}else assert(++settles<=3);
+	if(fault==QUIET_DRIFT)reg[0x58]=1;
+	if(fault==QUIET_MASK)reg[0xf5]&=~0x10;
+	if(fault==QUIET_CABLE)pmu.cable_epoch++;
+	now+=(u64)delay*NSEC_PER_MSEC;
+}
 static void usleep_range(unsigned int a,unsigned int b){assert(a==4000&&b==5000);update_adc(5);}
 static void setup(int error)
 {
@@ -325,7 +461,8 @@ static void setup(int error)
 	client=(struct i2c_client){.dev={&sub,NULL,&pmu},.addr=0x34,.adapter=&adapter};
 	adapter.nr=5;node.parent=&bus;sub.parent=&bus;adc.parent=&node;chg.parent=&node;
 	pdev.dev=(struct device){&chg,&client.dev,NULL};
-	irqdom.owner=0;
+	irqdom.owner=0;irqdom.host_data=&pmu;
+	irq44=(struct irq_data){.hwirq=44};
 	pmu.client=&client;pmu.chg=&pdev;pmu.domain=&irqdom;pmu.irq=206;
 	pmu.gpio=4;pmu.wake_wired=true;
 	irq4=(struct irq_data){.hwirq=4};
@@ -337,6 +474,8 @@ static void setup(int error)
 	reg[0]=0x53;reg[0x11]=0x3f;reg[0x13]=0x20;reg[0xe7]=0x10;
 	reg[0xd5]=0xa5;reg[0x56]=0x80;reg[0x5a]=0xf7;
 	wdt=events=ops=writes=periods=dropped=fail_at=0;
+	settles=late_reads=selector_reads=claims=acks=0;foreign=false;
+	pauses=resumes=resume_waits=gap_reads=0;
 	lost=false;channel=-1;
 	generated[1]=800; generated[5]=170; generated[8]=105;
 	now=12345000000ULL;
@@ -348,11 +487,14 @@ static int read_meter(void)
 	memcpy(idle,reg+0x56,3);pref=reg[0x5a]&0xf0;
 	memset(line,0,sizeof(line));n=usb_meter_show(&pdev.dev,NULL,line);
 	assert(!refs&&!runtime&&!awake&&!pmu.io_lock.held&&!pmu.mask_lock.held&&!pmu.meter_lock.held);
+	assert(!pmu.meter_reserved);
 	if(n<0)return n;
 	assert((size_t)n==strlen(line)&&n>=1&&line[n-1]=='\n');
+	assert(n<512);
 	if(strstr(line,"stage=ok "))return 0;
 	assert(!strstr(line,"die_c=")&&!strstr(line,"vbus_uv=")&&!strstr(line,"ibus_ua="));
 	assert(!strstr(line,"raw_")&&strstr(line,"error=-"));
+	assert(strstr(line," detail=")&&strstr(line," cleanup="));
 	return 1;
 }
 static void restored(void)
@@ -392,6 +534,59 @@ static void check_preflight(void)
 	setup(NORMAL);reg[0xf5]&=~0x10;assert(read_meter()==1&&!writes);
 	setup(NORMAL);reg[0xd5]|=0x10;assert(read_meter()==1&&!writes);
 	setup(NORMAL);irqdom.owner=1;assert(read_meter()==1&&!writes);
+}
+static void check_handoff(void)
+{
+	static const int drift[]={QUIET_DRIFT,QUIET_MASK,QUIET_CABLE};
+	unsigned int i;
+
+	setup(NORMAL);reg[0x58]=10;
+	assert(!read_meter()&&settles==3&&dropped==3&&acks==6);restored();
+	assert(strstr(line,"elapsed_ms=471 ")&&reg[0x58]==10);
+	setup(NORMAL);reg[0x58]=1;
+	assert(read_meter()==1&&!writes&&strstr(line,"detail=timer "));
+	setup(NORMAL);reg[0x56]|=0x40;
+	assert(read_meter()==1&&!writes&&strstr(line,"detail=zcv "));
+	setup(NORMAL);reg[0x56]|=8;
+	assert(read_meter()==1&&!writes&&strstr(line,"detail=auxiliary "));
+	setup(NORMAL);reg[0x5a]=0x11;reg[0xd5]|=0x10;
+	assert(!read_meter()&&settles==1&&dropped==3&&acks==6);restored();
+	assert(strstr(line,"elapsed_ms=319 "));
+	/* Same bytes without the one-time handoff do not grant ownership. */
+	reg[0x5a]=0x11;reg[0xd5]|=0x10;writes=0;
+	assert(read_meter()==1&&!writes&&strstr(line,"detail=pending "));
+	setup(NORMAL);reg[0x5a]=0xf1;reg[0xd5]|=0x10;
+	assert(read_meter()==1&&!writes&&strstr(line,"detail=pending "));
+	setup(NORMAL);reg[0x5a]=0x11;reg[0x58]=10;reg[0xd5]|=0x10;
+	assert(read_meter()==1&&!writes&&strstr(line,"detail=pending "));
+	for(i=0;i<ARRAY_SIZE(drift);i++){
+		setup(drift[i]);reg[0x5a]=0x11;reg[0xd5]|=0x10;
+		assert(read_meter()==1&&settles==1&&!writes&&(reg[0xd5]&0x10));
+		assert(strstr(line,"stage=idle ")&&strstr(line,"blocked=0 "));
+	}
+	for(int f=LATE_IDLE;f<=LATE_SELECT;f++){
+		setup(f);assert(!read_meter()&&settles==1&&acks==6);restored();
+		assert(strstr(line,"elapsed_ms=319 "));
+	}
+	setup(SELECT_RACE);
+	assert(read_meter()==1&&!writes&&strstr(line,"detail=selector "));
+	setup(IBUS_LIMIT);
+	assert(read_meter()==1&&strstr(line,"stage=conversion error=-11 "));
+	assert(strstr(line,"detail=source cleanup=0"));restored();
+	setup(NORMAL);mt6360_meter_register(&pmu,&node,0x53);fault=DT_BUSY;
+	assert(created==1&&read_meter()==1&&!writes&&strstr(line,"detail=adc_owner "));
+
+	/* Between the domain callbacks and publication/removal of the
+	 * reverse mapping, either observation alone must deny the meter. */
+	setup(NORMAL);
+	assert(!mt6360_pmu_irq_domain_map(&irqdom,144,44));
+	assert(pmu.meter_irq_mapped&&read_meter()==1&&!writes);
+	assert(strstr(line,"detail=irq_claimed "));
+	irqdom.owner=1;
+	mt6360_pmu_irq_domain_unmap(&irqdom,144);
+	assert(!pmu.meter_irq_mapped&&read_meter()==1&&!writes);
+	irqdom.owner=0;assert(!read_meter());restored();
+	setup(MAP_DURING);assert(!read_meter()&&claims==3);restored();
 }
 static void check_wake(void)
 {
@@ -451,7 +646,7 @@ static void check_samples(void)
 	unsigned int raw, aicr, normal_ops, n, writes_before, operations_before;
 	static const int errors[]={DROP_DONE, EARLY_ONLY, FROZEN, LATE, SLOW, BAD_RESULT,
 		BAD_CHANNEL, UNMASK, CLAIM, STICKY, NEW_OWNER, NEW_SELECT, BAD_CONTROL,
-		CHANGE_LIMIT, CHANGE_LINK, ATTACH_RACE, DETECT_RACE};
+		CHANGE_LIMIT, CHANGE_LINK, ATTACH_RACE, DETECT_RACE, NEW_PROVIDER};
 	for(raw=0;raw<=65535;raw++){
 		assert(mt6360_meter_temp(raw)==((int)raw*105-8000)/100);
 		for(aicr=0;aicr<=255;aicr++)assert(mt6360_meter_ibus(raw,aicr)==(int)raw*(aicr<24?1900:2500));
@@ -473,7 +668,12 @@ static void check_samples(void)
 			int error;
 			assert(sscanf(line,"stage=conversion error=%d",&error)==1&&error==-ETIMEDOUT);
 		}
-		if(fault==UNMASK||fault==CLAIM||fault==STICKY||fault==NEW_OWNER||fault==NEW_SELECT)
+		if(fault==BAD_CHANNEL){
+			assert(strstr(line,"stage=restore error=-110 blocked=1"));
+			assert(strstr(line,"detail=report cleanup=-16"));
+			assert((reg[0xd5]&0x10)&&!acks&&pmu.meter_blocked);
+		}else if(fault==UNMASK||fault==CLAIM||fault==STICKY||fault==NEW_OWNER||
+			 fault==NEW_SELECT||fault==NEW_PROVIDER)
 			assert(pmu.meter_blocked&&strstr(line,"blocked=1"));
 		else restored();
 	}
@@ -500,4 +700,148 @@ static void check_samples(void)
 	assert(writes_before==writes&&operations_before==ops);
 	printf("MT6360: DT, masks, 3 channels, 256 AICRs, 65536 raw codes, %u fault sites, stale events, suspend, unplug, WDT and cleanup passed.\n",normal_ops);
 }
-int main(void){check_board();check_preflight();check_wake();check_samples();return 0;}
+static void check_pause(void)
+{
+	struct mt6360_meter_reading s={.stage="pm",.online=-1};
+	unsigned int elapsed, operations;
+	bool blocked;
+
+	setup(REASSERT);
+	assert(!read_meter());restored();
+	assert(pauses==3&&resumes==3&&resume_waits==3&&acks==9);
+	assert(dropped==3&&sequence[0]==8&&sequence[1]==1&&sequence[2]==5);
+	assert(strstr(line,"raw_die=105 raw_vbus=800 raw_ibus=170 elapsed_ms=549 online=1"));
+	operations=ops;
+	/* All channel-local I/O failures, including a lost write ACK, must
+	 * return an error even when cleanup recovers the idle configuration.
+	 */
+	for(unsigned int i=1;i<=operations;i++)
+		for(unsigned int j=0;j<2;j++){
+			setup(REASSERT);fail_at=i;lost=!!j;
+			assert(read_meter()==1);restored();
+		}
+	setup(REASSERT);reg[0x5a]=0x11;reg[0xd5]|=0x10;
+	assert(!read_meter()&&settles==1&&pauses==3&&resumes==3);restored();
+	assert(strstr(line,"elapsed_ms=625 online=1"));
+
+	/* No extra transition for the charging consumer, a disconnected
+	 * source or ADC_EN initially clear. A truly stuck latch stays fatal.
+	 */
+	setup(REASSERT);memcpy(idle,reg+0x56,3);pref=reg[0x5a]&0xf0;
+	assert(mt6360_meter_capture(&pmu,&s,&elapsed,&blocked)==-EAGAIN);
+	assert(!blocked&&!s.cleanup&&!pauses&&!resumes&&!strcmp(s.detail,"sticky"));
+	restored();
+	setup(REASSERT);reg[0xe7]=0;
+	assert(read_meter()==1&&!pauses&&!resumes);restored();
+	setup(REASSERT);reg[0x56]=0;
+	assert(read_meter()==1&&!pauses&&!resumes);restored();
+	setup(STICKY);
+	assert(read_meter()==1&&pmu.meter_blocked&&!resumes);
+	assert(strstr(line,"stage=restore error=-11 blocked=1")&&strstr(line,"detail=sticky cleanup=-11"));
+	assert(strstr(line," pause=clear\n"));
+	setup(PAUSE_OWNER);
+	assert(read_meter()==1&&pmu.meter_blocked&&foreign&&!resumes&&reg[0x56]==0x81);
+	setup(PAUSE_IRQ);
+	assert(read_meter()==1&&pmu.meter_blocked&&foreign&&!resumes);
+	setup(PAUSE_CABLE);
+	assert(read_meter()==1&&!resumes&&strstr(line,"detail=source cleanup=0"));restored();
+	assert(strstr(line," pause=settle\n"));
+	setup(PAUSE_LATE);
+	assert(read_meter()==1&&!resumes&&strstr(line,"detail=deadline cleanup=0"));restored();
+	setup(RESUME_STALE);
+	assert(read_meter()==1&&resumes==1&&!resume_waits&&strstr(line,"detail=unstable cleanup=0"));restored();
+	assert(strstr(line," pause=rearm\n"));
+	setup(RESUME_SILENT);
+	assert(read_meter()==1&&resumes==1&&strstr(line,"error=-110 "));restored();
+	setup(RESUME_EARLY);
+	assert(read_meter()==1&&resumes==1&&strstr(line,"detail=age cleanup=0"));restored();
+	assert(strstr(line," pause=guard\n"));
+	setup(PAUSE_AGAIN);
+	assert(read_meter()==1&&pauses==1&&resumes==1&&strstr(line,"detail=sticky cleanup=0"));restored();
+	assert(strstr(line," pause=fresh\n"));
+	puts("MT6360: bounded pause, fresh report, persistent faults and cleanup checked.");
+}
+static void check_ibus_wait(void)
+{
+	struct mt6360_meter_reading s={.stage="pm",.online=-1};
+	unsigned int elapsed, operations;
+	bool blocked;
+
+	/* Only the first IBUS event arrives. It contains the discard value.
+	 * Only the post-pause event contains the expected 170. */
+	setup(IBUS_GAP);
+	assert(!read_meter());restored();
+	assert(pauses==1&&resumes==1&&resume_waits==1&&acks==6);
+	assert(dropped==3&&sequence[0]==8&&sequence[1]==1&&sequence[2]==5);
+	assert(strstr(line,"raw_die=105 raw_vbus=800 raw_ibus=170 elapsed_ms=375 online=1"));
+	operations=ops;
+	for(unsigned int i=1;i<=operations;i++)
+		for(unsigned int j=0;j<2;j++){
+			setup(IBUS_GAP);fail_at=i;lost=!!j;
+			assert(read_meter()==1);restored();
+		}
+	setup(IBUS_GAP_RACE);
+	assert(!read_meter()&&!pauses&&!resumes&&gap_reads==2);restored();
+	setup(IBUS_GAP_SHORT);
+	assert(!read_meter()&&!pauses&&!resumes);restored();
+	setup(IBUS_GAP_AICR);
+	assert(read_meter()==1&&resumes==1&&strstr(line,"detail=source cleanup=0"));restored();
+	setup(IBUS_GAP_CABLE);
+	assert(read_meter()==1&&pauses==1&&!resumes&&strstr(line,"detail=source cleanup=0"));restored();
+	setup(IBUS_GAP_OWNER);
+	assert(read_meter()==1&&foreign&&pmu.meter_blocked&&reg[0x57]==0x20&&!resumes);
+	setup(IBUS_GAP_SILENT);
+	assert(read_meter()==1&&pauses==1&&resumes==1&&strstr(line," pause=fresh\n"));
+	assert(strstr(line,"timeout=channel at=before_poll")&&strstr(line,"retry=quiet "));
+	assert(strstr(line,"candidate=0 ")&&strstr(line,"guard_ms=76 first_ms=76 ack_ms=76"));restored();
+
+	/* A non-manual consumer cannot take the new path. */
+	setup(IBUS_GAP);memcpy(idle,reg+0x56,3);pref=reg[0x5a]&0xf0;
+	assert(mt6360_meter_capture(&pmu,&s,&elapsed,&blocked)==-ETIMEDOUT);
+	assert(!blocked&&!s.cleanup&&!pauses&&!resumes&&s.channel==5);
+	assert(!strcmp(s.trace.timeout,"polls")&&s.trace.matched==1);restored();
+
+	/* A matching report number without an event never authorizes
+	 * a write to the event register, a rearm or a sample. */
+	setup(IBUS_EMPTY);
+	assert(read_meter()==1&&!resumes&&!pauses&&acks==4);restored();
+	assert(strstr(line,"timeout=polls at=poll_limit polls=26 ready=0 tagged=0 matched=0"));
+	setup(IBUS_TAG_ONLY);
+	assert(read_meter()==1&&!resumes&&!pauses&&acks==4);restored();
+	assert(strstr(line,"polls=26 ready=0 tagged=26 matched=0"));
+	setup(IBUS_AFTER_PAUSES);
+	assert(read_meter()==1&&resumes==2&&pauses==2&&strstr(line," pause=none\n"));
+	assert(strstr(line,"prev_pauses=3 retry=none die_ms=183 vbus_ms=183 "));restored();
+	setup(BAD_CHANNEL);
+	assert(read_meter()==1&&strstr(line,"timeout=polls at=poll_limit polls=26 ready=26 tagged=0 matched=0"));
+	assert(!acks&&pmu.meter_blocked);
+
+	setup(IBUS_LATE_CTRL);
+	assert(read_meter()==1&&strstr(line,"timeout=channel at=before_guard polls=0 "));restored();
+	setup(IBUS_LATE_POLL);
+	assert(read_meter()==1&&strstr(line,"timeout=channel at=before_poll polls=1 "));
+	assert(strstr(line,"matched=1 fenced=1 candidate=0 "));restored();
+	setup(IBUS_LATE_STATE);
+	assert(read_meter()==1&&strstr(line,"timeout=channel at=after_poll polls=1 "));restored();
+	setup(IBUS_LATE_REPORT);
+	assert(read_meter()==1&&strstr(line,"channel=5 elapsed_ms=422 detail=deadline cleanup=0"));
+	assert(strstr(line,"timeout=channel at=after_report")&&strstr(line,"candidate=1 "));
+	assert(strstr(line,"die_ms=81 vbus_ms=81 fail_ms=403 phase_ms=241 armed_ms=241 "));restored();
+	setup(IBUS_IO_TIMEOUT);
+	assert(read_meter()==1&&strstr(line,"detail=io cleanup=0 timeout=external at=conversion "));restored();
+	setup(SLOW);
+	assert(read_meter()==1&&strstr(line,"timeout=total at=guard polls=0 "));restored();
+	setup(RESERVE_CHANNEL);
+	assert(read_meter()==1&&!pauses&&!resumes&&strstr(line,"timeout=channel_reserve at=pause "));restored();
+	setup(RESERVE_TOTAL);
+	assert(read_meter()==1&&!pauses&&!resumes&&strstr(line,"timeout=total_reserve at=pause "));restored();
+	setup(FROZEN);
+	assert(read_meter()==1&&strstr(line,"timeout=age at=guard polls=0 "));restored();
+	puts("MT6360: IBUS event gap, late reports, missing events and timing provenance checked.");
+}
+int main(void)
+{
+	check_board();check_preflight();check_handoff();check_wake();check_samples();
+	check_pause();check_ibus_wait();
+	return 0;
+}

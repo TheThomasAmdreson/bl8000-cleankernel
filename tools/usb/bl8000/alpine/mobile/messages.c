@@ -45,7 +45,9 @@ struct report {
 	int mr, status;
 };
 
-enum ack_kind { ACK_SMS, ACK_STATUS, ACK_INVALID, ACK_MEMORY, ACK_STATUS_MEMORY };
+enum ack_kind {
+	ACK_SMS, ACK_STATUS, ACK_INVALID, ACK_STATUS_INVALID, ACK_MEMORY, ACK_STATUS_MEMORY,
+};
 
 struct ack {
 	enum ack_kind kind;
@@ -407,7 +409,9 @@ void sms_receive(struct session *s, unsigned int slot, const struct line *line,
 	}
 	a = &b->queue[(b->head + b->count) % QUEUE];
 	a->due = now + ACK_ISSUE_MS;
-	a->kind = ACK_INVALID;
+	/* Select the ACK family from the URC even on a malformed PDU.
+	 * EEA +0x416bbc..+0x416c24 distinguishes negative CDS replies. */
+	a->kind = line->continuation == 2 ? ACK_STATUS_INVALID : ACK_INVALID;
 	if (b->count || b->ack_inflight || !line->tpdu_size) {
 		b->rejected++;
 		b->count++;
@@ -450,6 +454,7 @@ static void pump_slot(struct session *s, unsigned int slot, int64_t now)
 		[ACK_SMS] = "AT+CNMA=1, 2, \"0000\"\r",
 		[ACK_STATUS] = "AT+ECDSCNMA=1, 2, \"0000\"\r",
 		[ACK_INVALID] = "AT+CNMA=2, 3, \"00FF00\"\r",
+		[ACK_STATUS_INVALID] = "AT+ECDSCNMA=2, 3, \"00FF00\"\r",
 		[ACK_STATUS_MEMORY] = "AT+ECDSCNMA=2, 3, \"00D300\"\r",
 		[ACK_MEMORY] = "AT+CNMA=2, 3, \"00D300\"\r",
 	};
@@ -567,11 +572,14 @@ static int configure_delivery(struct session *s, unsigned int slot, bool on)
 	static const unsigned int direct[] = { 1, 2, 0, 1, 0 };
 	static const unsigned int muted[] = { 0, 0, 0, 0, 0 };
 	const unsigned int *want = on ? direct : muted;
-	struct mailbox *b = mailbox(s, slot);
-	unsigned int before[5], after[5], cap[5], available[4], i;
-	unsigned int generation = s->slots[slot - 1].generation;
+	struct mailbox *b;
+	unsigned int before[5], after[5], cap[5], available[4], i, generation;
 	int ret;
 
+	if (!slot || slot > SLOTS)
+		return -EINVAL;
+	b = mailbox(s, slot);
+	generation = s->slots[slot - 1].generation;
 	if (!s->subscribed[slot - 1])
 		return -EOPNOTSUPP;
 	if (b && (b->ack_inflight || b->count))
@@ -662,7 +670,7 @@ uncertain:
 	return ret ?: -EIO;
 }
 
-static int show_status(const struct session *s, unsigned int slot, struct response *out)
+int sms_cached(const struct session *s, unsigned int slot, struct response *out)
 {
 	const struct mailbox *b;
 
@@ -885,16 +893,19 @@ static int read_or_forget(struct mailbox *b, uint32_t id, bool forget, struct re
 
 int sms_dispatch(struct session *s, const struct request *r, struct response *out)
 {
-	struct mailbox *b = mailbox(s, r->slot);
+	struct mailbox *b;
 	int ret, rc;
 
+	if (!r->slot || r->slot > SLOTS)
+		return -EINVAL;
+	b = mailbox(s, r->slot);
 	switch (r->op) {
 	case OP_SMS_STATUS:
-		return show_status(s, r->slot, out);
+		return sms_cached(s, r->slot, out);
 	case OP_SMS_ON:
 	case OP_SMS_OFF:
 		ret = configure_delivery(s, r->slot, r->op == OP_SMS_ON);
-		rc = show_status(s, r->slot, out);
+		rc = sms_cached(s, r->slot, out);
 		return ret ?: rc;
 	case OP_SMS_SEND:
 		return send_message(s, r, out);
@@ -951,6 +962,8 @@ int sms_command(int argc, char **argv)
 		return 2;
 	if (argc == 4 && !strcmp(argv[2], "status"))
 		r.op = OP_SMS_STATUS;
+	else if (argc == 4 && !strcmp(argv[2], "storage"))
+		r.op = OP_SMS_STORAGE;
 	else if (argc == 4 && !strcmp(argv[2], "on"))
 		r.op = OP_SMS_ON;
 	else if (argc == 4 && !strcmp(argv[2], "off"))

@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* For the bench computer. No networking, terminal input or real profiles. */
+#include "wlan.h"
+#include <assert.h>
+#include <errno.h>
+#include <string.h>
+
+static int parse(struct wl_progress *p, const char *text, enum wl_mode mode)
+{
+	char reply[512];
+
+	assert(strlen(text) < sizeof(reply));
+	strcpy(reply, text);
+	return wl_progress_status(p, reply, mode);
+}
+
+int main(void)
+{
+	struct wl_progress p = { .attempt = 17, .phase = WL_JOINING,
+				 .step = WL_STEP_JOIN, .selected = true, .monitor = 1 };
+	const char mixed[] = "id=0\npairwise_cipher=CCMP\ngroup_cipher=TKIP\n"
+			     "key_mgmt=WPA2-PSK\nwpa_state=COMPLETED\n";
+	const char psk[] = "pairwise_cipher=CCMP\ngroup_cipher=CCMP\nid=0\nkey_mgmt=WPA2-PSK\nwpa_state=COMPLETED\n";
+	const char sae[] = "pairwise_cipher=CCMP\ngroup_cipher=CCMP\nwpa_state=COMPLETED\nkey_mgmt=SAE\nid=0\n";
+	struct wl_progress invalid = {};
+
+	assert(parse(&p, "wpa_state=SCANNING\n", WL_MODE_WPA2) == 0);
+	assert(parse(&p, "wpa_state=ASSOCIATED\n", WL_MODE_WPA2) == 0);
+	assert(parse(&p, "wpa_state=4WAY_HANDSHAKE\n", WL_MODE_WPA2) == 0);
+	assert(parse(&p, "wpa_state=DISCONNECTED\nssid=PRIVATE_TOKEN\n", WL_MODE_WPA2) == 0);
+	assert(p.samples == 4 && p.peak == WL_WPA_FOUR && p.last == WL_WPA_DISCONNECTED);
+	assert(parse(&invalid, "ssid=wpa_state=COMPLETED\n", WL_MODE_WPA2) == -EPROTO);
+	assert(parse(&invalid, "wpa_state=COMPLETED\nid=1\nkey_mgmt=WPA2-PSK\n", WL_MODE_WPA2) == -EPROTO);
+	assert(parse(&invalid, "wpa_state=COMPLETED\nid=0\n", WL_MODE_WPA2) == -EPROTO);
+	assert(parse(&invalid, "wpa_state=COMPLETED\nid=0\nid=1\nkey_mgmt=SAE\n", WL_MODE_WPA3) == -EPROTO);
+	assert(parse(&invalid, "wpa_state=COMPLETED\nwpa_state=SCANNING\n", WL_MODE_WPA3) == -EPROTO);
+	assert(parse(&invalid, sae, WL_MODE_WPA2) == -EPROTO);
+	assert(parse(&invalid, psk, WL_MODE_WPA3) == -EPROTO);
+	assert(parse(&invalid, sae, WL_MODE_WPA3) == 1);
+	assert(parse(&invalid, psk, WL_MODE_WPA2) == 1);
+	assert(parse(&invalid, mixed, WL_MODE_WPA2_GROUP_TKIP) == 1);
+	assert(parse(&invalid, mixed, WL_MODE_WPA2) == -EPROTO);
+	assert(parse(&invalid, mixed, WL_MODE_WPA3) == -EPROTO);
+	assert(parse(&invalid, psk, WL_MODE_WPA2_GROUP_TKIP) == -EPROTO);
+	assert(parse(&invalid, "id=0\npairwise_cipher=TKIP\ngroup_cipher=TKIP\nkey_mgmt=WPA2-PSK\nwpa_state=COMPLETED\n",
+		     WL_MODE_WPA2_GROUP_TKIP) == -EPROTO);
+	assert(parse(&invalid, "id=0\nkey_mgmt=WPA2-PSK\npairwise_cipher=CCMP\ngroup_cipher=TKIP\ngroup_cipher=CCMP\nwpa_state=COMPLETED\n",
+		     WL_MODE_WPA2) == -EPROTO);
+	assert(parse(&invalid, "wpa_state=PRIVATE_TOKEN\n", WL_MODE_WPA2) == 0);
+	assert(invalid.last == WL_WPA_OTHER);
+	wl_progress_event(&p, "<3>CTRL-EVENT-SCAN-RESULTS ");
+	wl_progress_event(&p, "<3>CTRL-EVENT-ASSOC-REJECT PRIVATE_TOKEN");
+	wl_progress_event(&p, "<3>CTRL-EVENT-SSID-TEMP-DISABLED ssid=PRIVATE_TOKEN");
+	wl_progress_event(&p, "<3>CTRL-EVENT-SCAN-RESULTS-FAKE ");
+	wl_progress_event(&p, "<3>unknown <3>CTRL-EVENT-CONNECTED ");
+	wl_progress_event(&p, "<3>CTRL-EVENT-CONNECTED-FAKE ");
+	wl_progress_event(&p, "");
+	wl_progress_event(&p, "<");
+	assert(p.event[WL_EVENT_RESULTS] == 1 && p.event[WL_EVENT_ASSOC_REJECT] == 1);
+	assert(p.event[WL_EVENT_DISABLED] == 1 && !p.event[WL_EVENT_CONNECTED]);
+	p.event[WL_EVENT_SCAN] = UINT16_MAX;
+	wl_progress_event(&p, "<3>CTRL-EVENT-SCAN-STARTED ");
+	assert(p.event[WL_EVENT_SCAN] == UINT16_MAX);
+	wl_show_progress(&p, WL_MODE_WPA2);
+	return 0;
+}

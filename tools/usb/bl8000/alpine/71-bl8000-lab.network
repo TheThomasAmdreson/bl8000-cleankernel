@@ -1,0 +1,13 @@
+# Optional on the Arch lab PC if it already uses systemd-networkd.
+[Match]
+Driver=cdc_ncm
+MACAddress=02:42:4c:80:00:01
+
+[Link]
+RequiredForOnline=no
+
+[Network]
+DHCP=no
+Address=192.168.77.1/30
+LinkLocalAddressing=no
+IPv6AcceptRA=no

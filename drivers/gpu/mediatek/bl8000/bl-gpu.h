@@ -21,7 +21,10 @@ struct bl_gpu_opp {
 
 struct bl_gpu_policy {
 	const struct bl_gpu_opp *opp;
+	unsigned int table_id;
 	unsigned int top;
+	/* Paired boot rails cannot raise VGPU above their entry voltage. */
+	unsigned int rail_top;
 	unsigned int prev_util;
 	u64 valid_until;
 };
@@ -33,6 +36,13 @@ enum bl_gpu_clk {
 
 struct bl_gpu_hw {
 	struct device *dev;
+	/* Owned by owner_lock. Keep the last power-up step across unwind. */
+	const char *power_step;
+	const char *rail_entry;
+	const char *rail_return;
+	const struct bl_gpu_opp *paired;
+	unsigned int pair_start, pair_at, pair_next;
+	bool pair_written, rail_fault;
 	struct clk *clk[BL_NR_CLK];
 	struct clk *old_parent;
 	struct clk *sub_mux;
@@ -77,7 +87,9 @@ u32 bl_gpu_dynamic_mw(const struct bl_gpu_opp *opp);
 int bl_gpu_limit(struct bl_gpu_policy *policy, bool dynamic, unsigned int *cap);
 int bl_gpu_next(struct bl_gpu_policy *policy, int old, int load, int cap);
 int bl_gpu_resources(struct bl_gpu_hw *hw, struct device *dev);
-int bl_gpu_power_up(struct bl_gpu_hw *hw, const struct bl_gpu_opp *opp);
+int bl_gpu_power_up(struct bl_gpu_hw *hw, struct bl_gpu_policy *policy);
+int bl_gpu_restore_permit(void);
+void bl_gpu_rail_fault(void);
 int bl_gpu_power_down(struct bl_gpu_hw *hw);
 int bl_gpu_change(struct bl_gpu_hw *hw, const struct bl_gpu_opp *table,
 		  unsigned int idx);

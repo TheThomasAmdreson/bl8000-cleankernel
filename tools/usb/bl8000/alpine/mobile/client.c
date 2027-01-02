@@ -46,6 +46,18 @@ static int private_process(void)
 	return 0;
 }
 
+/* Survey output is transient and may reveal the user's surroundings.
+ * Require the same controlling terminal on all three descriptors. */
+static bool survey_terminal(void)
+{
+	struct stat in, out, err;
+
+	return isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && isatty(STDERR_FILENO) &&
+	       !fstat(STDIN_FILENO, &in) && !fstat(STDOUT_FILENO, &out) &&
+	       !fstat(STDERR_FILENO, &err) && in.st_rdev == out.st_rdev &&
+	       in.st_rdev == err.st_rdev && tcgetpgrp(STDIN_FILENO) == getpgrp();
+}
+
 static int peer(int fd)
 {
 	struct ucred u = { 0 };
@@ -268,6 +280,10 @@ static int launch(unsigned int major)
 	close(ready[0]);
 done:
 	close(lock);
+	if (ret == -EXDEV)
+		fputs("Main protocol mismatch. No slot switched. Check the DSDS mapping.\n", stderr);
+	if (!major && ret == -ENODATA)
+		fputs("No matching pair of ES3G replies. Primary SIM is unknown.\n", stderr);
 	if (ret)
 		fprintf(stderr, "Radio attach failed (%d)\n", ret);
 	return ret;
@@ -282,6 +298,8 @@ int radio_exchange(struct request *r, unsigned int timeout)
 	ret = private_process();
 	if (ret)
 		return ret;
+	if ((r->op == OP_SCAN || r->op == OP_USSD_READ) && !survey_terminal())
+		return -ENOTTY;
 	fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	if (fd < 0)
 		return -errno;
@@ -307,6 +325,10 @@ int radio_exchange(struct request *r, unsigned int timeout)
 		ret = -EPROTO;
 		goto ambiguous;
 	}
+	if ((r->op == OP_SCAN || r->op == OP_USSD_READ) && !survey_terminal()) {
+		ret = -ENOTTY;
+		goto done;
+	}
 	if (answer.size && fwrite(answer.text, 1, answer.size, stdout) != answer.size) {
 		ret = -EIO;
 		goto ambiguous;
@@ -317,6 +339,8 @@ int radio_exchange(struct request *r, unsigned int timeout)
 		r->service_epoch = answer.service_epoch;
 		r->card_generation = answer.card_generation;
 		r->primary = answer.primary;
+		r->changes = answer.changes;
+		r->rings = answer.rings;
 	}
 	goto done;
 ambiguous:
@@ -338,6 +362,8 @@ int check_card_before_input(struct request *r, bool pin)
 	r->service_epoch = guard.service_epoch;
 	r->card_generation = guard.card_generation;
 	r->primary = guard.primary;
+	r->changes = guard.changes;
+	r->rings = guard.rings;
 	return 0;
 }
 
@@ -441,12 +467,154 @@ int read_uint(const char *text, unsigned int maximum, uint32_t *result)
 	return 0;
 }
 
+struct call_action {
+	const char *name;
+	enum operation op;
+	bool pair;
+	const char *confirm;
+};
+
+static int additional_call(struct request *r, int argc, char **argv)
+{
+	static const struct call_action actions[] = {
+		{ "tone", OP_TONE, false, NULL },
+		{ "hold", OP_HOLD, false, NULL },
+		{ "resume", OP_RESUME, false, NULL },
+		{ "swap", OP_SWAP, true, NULL },
+		{ "take", OP_TAKE, true, NULL },
+		{ "dismiss", OP_DISMISS, true, NULL },
+		{ "merge", OP_MERGE, true, "JOIN" },
+		{ "private", OP_PRIVATE, false, NULL },
+		{ "transfer", OP_TRANSFER, true, "TRANSFER" },
+		{ "second", OP_SECOND, false, NULL },
+		{ "replace", OP_REPLACE, true, "REPLACE" },
+	};
+	const struct call_action *item = NULL;
+	size_t i;
+	int ret;
+
+	for (i = 0; i < sizeof(actions) / sizeof(*actions); ++i)
+		if (!strcmp(argv[2], actions[i].name)) {
+			item = &actions[i];
+			break;
+		}
+	if (!item || argc != (item->pair ? 6 : 5) ||
+	    read_uint(argv[4], 255, &r->arg) || !r->arg)
+		return -EINVAL;
+	if (item->pair && (read_uint(argv[5], 255, &r->flags) ||
+			   !r->flags || r->arg == r->flags))
+		return -EINVAL;
+	r->op = item->op;
+	ret = check_card_before_input(r, false);
+	if (ret)
+		return ret;
+	if (r->op == OP_TONE) {
+		ret = read_line_private(r->data, 2, "Tone (one digit, * or #):", true);
+		if (ret)
+			return ret;
+		if (!r->data[0] || !strchr("0123456789*#", r->data[0]))
+			return -EINVAL;
+		r->size = 1;
+	} else if (r->op == OP_SECOND) {
+		return read_line_private(r->address, sizeof(r->address), "Second number:", true);
+	} else if (item->confirm) {
+		char answer[16] = {};
+
+		if (!survey_terminal())
+			return -ENOTTY;
+		fprintf(stderr, "SIM %u: %s calls %u and %u. Operator charges may apply.\n",
+			r->slot, item->name, r->arg, r->flags);
+		fprintf(stderr, "Type %s to confirm. ", item->confirm);
+		ret = read_line_private(answer, sizeof(answer), "Confirmation:", false);
+		if (!ret && strcmp(answer, item->confirm))
+			ret = -ECANCELED;
+		wipe(answer, sizeof(answer));
+	}
+	return ret;
+}
+
 static int arguments(struct request *r, int argc, char **argv)
 {
 	const char *op = argc > 2 ? argv[2] : "status";
 	bool call = !strcmp(argv[1], "call");
 	int ret;
 
+	if (argc == 3 && !strcmp(argv[1], "radio") && !strcmp(op, "report")) {
+		r->op = OP_CELL_REPORT;
+		return 0;
+	}
+	if (!strcmp(argv[1], "ussd")) {
+		char confirm[12] = {};
+
+		if ((argc != 4 && argc != 5) || read_uint(argv[3], SLOTS, &r->slot) ||
+		    !valid_slot(r->slot))
+			return -EINVAL;
+		if (argc == 4 && !strcmp(op, "status")) {
+			r->op = OP_USSD_STATUS;
+			return 0;
+		}
+		if (!survey_terminal())
+			return -ENOTTY;
+		if (argc == 4 && !strcmp(op, "start"))
+			r->op = OP_USSD_START;
+		else if (argc == 5 && !read_uint(argv[4], UINT_MAX, &r->arg) && r->arg) {
+			if (!strcmp(op, "read"))
+				r->op = OP_USSD_READ;
+			else if (!strcmp(op, "reply"))
+				r->op = OP_USSD_REPLY;
+			else if (!strcmp(op, "cancel"))
+				r->op = OP_USSD_CANCEL;
+			else
+				return -EINVAL;
+		} else {
+			return -EINVAL;
+		}
+		ret = check_card_before_input(r, false);
+		if (ret || r->op == OP_USSD_READ || r->op == OP_USSD_CANCEL)
+			return ret;
+		ret = read_line_private(r->data, USSD_MAX_DIGITS + 1, "USSD (digits, * and #):", true);
+		if (!ret) {
+			r->size = strlen(r->data);
+			fprintf(stderr, "SIM %u. Service changes or charges are possible.\n", r->slot);
+			ret = read_line_private(confirm, sizeof(confirm), "Type USSD to send:", false);
+		}
+		if (!ret && strcmp(confirm, "USSD"))
+			ret = -ECANCELED;
+		wipe(confirm, sizeof(confirm));
+		return ret;
+	}
+	if (!strcmp(argv[1], "ims")) {
+		if (argc != 4 || read_uint(argv[3], SLOTS, &r->slot) || !valid_slot(r->slot))
+			return -EINVAL;
+		if (!strcmp(op, "status"))
+			r->op = OP_IMS_STATUS;
+		else if (!strcmp(op, "probe"))
+			r->op = OP_IMS_PROBE;
+		else if (!strcmp(op, "watch"))
+			r->op = OP_IMS_WATCH;
+		else if (!strcmp(op, "on") || !strcmp(op, "off")) {
+			char word[12] = {};
+			bool enable = !strcmp(op, "on");
+
+			if (!survey_terminal())
+				return -ENOTTY;
+			r->op = enable ? OP_IMS_ON : OP_IMS_OFF;
+			ret = check_card_before_input(r, false);
+			if (ret)
+				return ret;
+			fprintf(stderr, "SIM %u: request IMS %s. Service and charges may change.\n",
+				r->slot, op);
+			ret = read_line_private(word, sizeof(word), enable ? "Type IMS-ON:" :
+						"Type IMS-OFF:", false);
+			if (!ret && strcmp(word, enable ? "IMS-ON" : "IMS-OFF"))
+				ret = -ECANCELED;
+			wipe(word, sizeof(word));
+			return ret;
+		} else {
+			return -EINVAL;
+		}
+		return 0;
+	}
 	if (!strcmp(argv[1], "voice")) {
 		if (argc <= 3 && !strcmp(op, "status"))
 			r->op = OP_VOICE_STATUS;
@@ -454,11 +622,13 @@ static int arguments(struct request *r, int argc, char **argv)
 			r->op = OP_VOICE_PREPARE;
 		else if (argc == 3 && !strcmp(op, "stop"))
 			r->op = OP_VOICE_QUIET;
-		else if (argc == 5 && !strcmp(op, "start")) {
+		else if (argc == 5 && (!strcmp(op, "start") || !strcmp(op, "group") ||
+				       !strcmp(op, "ims"))) {
 			if (read_uint(argv[3], 2, &r->slot) || !valid_slot(r->slot) ||
 			    read_uint(argv[4], 255, &r->arg) || !r->arg)
 				return -EINVAL;
-			r->op = OP_VOICE_START;
+			r->op = !strcmp(op, "group") ? OP_VOICE_GROUP :
+				!strcmp(op, "ims") ? OP_VOICE_IMS : OP_VOICE_START;
 		} else if (argc == 4 && !strcmp(op, "mute")) {
 			r->op = OP_VOICE_MUTE;
 			if (!strcmp(argv[3], "mic"))
@@ -499,12 +669,47 @@ static int arguments(struct request *r, int argc, char **argv)
 			r->op = OP_MODES;
 		else if (argc == 4 && !strcmp(op, "access"))
 			r->op = OP_ACCESS;
-		else if (argc == 5 && !strcmp(op, "mode")) {
+		else if (argc == 4 && !strcmp(op, "scan")) {
+			if (!survey_terminal())
+				return -ENOTTY;
+			r->op = OP_SCAN;
+			ret = check_card_before_input(r, false);
+			if (ret)
+				return ret;
+			fputs("Operator scan may occupy the radio service for 15 minutes. "
+			      "Keep this terminal private. No network will be selected.\n", stderr);
+		} else if (argc == 5 && !strcmp(op, "mode")) {
 			r->op = OP_SET_MODE;
 			return read_uint(argv[4], 33, &r->arg);
 		} else if (argc == 4 && !strcmp(op, "auto"))
 			r->op = OP_AUTO;
-		else if (argc == 4 && !strcmp(op, "pin")) {
+		else if ((argc == 4 || argc == 5) && !strcmp(op, "manual")) {
+			/* The optional AcT is kept separate from the operator.
+			 * Do not put the latter in argv or shell history. */
+			r->op = OP_MANUAL;
+			if (argc == 5) {
+				r->flags = 1;
+				if (!strcmp(argv[4], "gsm"))
+					r->arg = 0;
+				else if (!strcmp(argv[4], "umts"))
+					r->arg = 2;
+				else if (!strcmp(argv[4], "lte"))
+					r->arg = 7;
+				else if (!strcmp(argv[4], "nr"))
+					r->arg = 11;
+				else
+					return -EINVAL;
+			}
+			ret = check_card_before_input(r, false);
+			if (ret)
+				return ret;
+			ret = read_line_private(r->data, 7, "Operator MCC+MNC (5 or 6 digits)", false);
+			if (ret)
+				return ret;
+			r->size = (uint32_t)strlen(r->data);
+			if (!bl_radio_plmn_valid(r->data, r->size))
+				return -EINVAL;
+		} else if (argc == 4 && !strcmp(op, "pin")) {
 			r->op = OP_PIN;
 			ret = check_card_before_input(r, true);
 			if (ret)
@@ -517,6 +722,16 @@ static int arguments(struct request *r, int argc, char **argv)
 			return -EINVAL;
 		}
 		return 0;
+	}
+	if (argc == 4 && !strcmp(op, "watch")) {
+		r->op = OP_CALL_WATCH;
+		return check_card_before_input(r, false);
+	}
+	if (argc == 5 && (!strcmp(op, "admit") || !strcmp(op, "decline"))) {
+		if (read_uint(argv[4], UINT32_MAX, &r->arg) || !r->arg)
+			return -EINVAL;
+		r->op = !strcmp(op, "admit") ? OP_ADMIT : OP_DECLINE;
+		return check_card_before_input(r, false);
 	}
 	if (argc == 4 && !strcmp(op, "list"))
 		r->op = OP_CALLS;
@@ -534,7 +749,7 @@ static int arguments(struct request *r, int argc, char **argv)
 		r->op = OP_HANGUP;
 		return read_uint(argv[4], 255, &r->arg);
 	} else {
-		return -EINVAL;
+		return additional_call(r, argc, argv);
 	}
 	return 0;
 }
@@ -547,7 +762,8 @@ int radio_command(int argc, char **argv)
 	if (private_process())
 		return 2;
 	if (argc == 4 && !strcmp(argv[1], "radio") && !strcmp(argv[2], "start")) {
-		if (read_uint(argv[3], 2, &r.arg) || !valid_slot(r.arg))
+		if (strcmp(argv[3], "auto") &&
+		    (read_uint(argv[3], 2, &r.arg) || !valid_slot(r.arg)))
 			return 2;
 		ret = launch(r.arg);
 		if (ret)
@@ -561,7 +777,18 @@ int radio_command(int argc, char **argv)
 			return 2;
 		}
 	}
-	ret = radio_exchange(&r, 300000);
+	if (r.op == OP_CELL_REPORT) {
+		struct stat st;
+
+		if (lstat(endpoint.sun_path, &st) && errno == ENOENT) {
+			puts("radio=offline");
+			return 0;
+		}
+		ret = radio_exchange(&r, 8000);
+	} else {
+		ret = radio_exchange(&r, r.op == OP_SCAN || r.op == OP_MANUAL || r.op == OP_AUTO ?
+				     OPERATOR_CLIENT_MS : 300000U);
+	}
 	wipe(&r, sizeof(r));
 	if (ret)
 		fprintf(stderr, "Radio operation failed (%d)\n", ret);

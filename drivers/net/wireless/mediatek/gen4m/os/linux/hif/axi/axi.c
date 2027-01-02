@@ -18,10 +18,11 @@
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/soc/mediatek/mt6877-emi.h>
 
 #define BL_WIFI_BASE 0x18000000U
 #define BL_WIFI_SIZE 0x700000U
-#define BL_POOL_SIZE 0xf20000U
+#define BL_POOL_SIZE MT6877_WLAN_POOL_BYTES
 #define BL_TX_BYTES ALIGN(AXI_TX_MAX_SIZE_PER_FRAME + 32U, 8)
 
 static probe_card pfWlanProbe;
@@ -31,8 +32,15 @@ static struct GLUE_INFO *irq_glue;
 static void __iomem *csr;
 static int main_irq, sw_irq;
 static bool probed;
+/* The failed callback already freed its private wiphy and netdev. */
+static bool probe_unwound;
 static bool driver_registered;
-static bool pool_attached;
+enum bl_pool_owner {
+	BL_POOL_NONE,
+	BL_POOL_PLATFORM,
+	BL_POOL_DRIVER,
+};
+static enum bl_pool_owner pool_attached;
 static DEFINE_MUTEX(axi_bind_lock);
 
 static struct HIF_PREALLOC_MEM grMem;
@@ -41,6 +49,9 @@ static struct bl_pool_chunk {
 	void *cpu;
 	size_t bytes;
 } chunks[5];
+static const u32 bl_chunk_sizes[] = {
+	0x800000, 0x400000, 0x200000, 0x100000, 0x20000,
+};
 
 static struct mt66xx_chip_info *bl_chip(void)
 {
@@ -86,7 +97,8 @@ static int carve(struct HIF_MEM *slots, u32 count, u32 bytes)
 {
 	u32 i, n = ALIGN(bytes, 8);
 
-	if (!n || count > (BL_POOL_SIZE - grMem.u4Offset) / n)
+	if (!n || grMem.u4Offset > BL_POOL_SIZE ||
+	    count > (BL_POOL_SIZE - grMem.u4Offset) / n)
 		return -ENOSPC;
 	for (i = 0; i < count; ++i) {
 		slots[i].pa = grMem.pucRsvMemBase + grMem.u4Offset;
@@ -128,6 +140,35 @@ static int bl_pool_layout(void)
 	return 0;
 }
 
+/* of_platform_device_create_pdata() already assigns memory-region[0]
+ * on this 4.19 tree, just like the factory Image at +0xdf2c64. The
+ * assignment is not an allocation. Reuse only this exact pool. A
+ * second successful init would add another entry to the OF release
+ * list even if dma_assign_coherent_memory() rejected a replacement. */
+static int bl_pool_attach(struct device *dev, const struct reserved_mem *rmem)
+{
+	int ret;
+
+	if (pool_attached != BL_POOL_NONE)
+		return -EBUSY;
+	if (dev->dma_mem) {
+		if (!rmem->priv || dev->dma_mem != rmem->priv)
+			return -EBUSY;
+		pool_attached = BL_POOL_PLATFORM;
+		return 0;
+	}
+
+	ret = of_reserved_mem_device_init(dev);
+	if (ret)
+		return ret;
+	if (!rmem->priv || dev->dma_mem != rmem->priv) {
+		of_reserved_mem_device_release(dev);
+		return -ENODEV;
+	}
+	pool_attached = BL_POOL_DRIVER;
+	return 0;
+}
+
 static void bl_pool_free(struct device *dev)
 {
 	int i;
@@ -142,47 +183,60 @@ static void bl_pool_free(struct device *dev)
 	}
 	memset(chunks, 0, sizeof(chunks));
 	memset(&grMem, 0, sizeof(grMem));
-	if (pool_attached) {
+	/* The chunks belong to AXI. The original OF assignment does not. */
+	if (pool_attached == BL_POOL_DRIVER)
 		of_reserved_mem_device_release(dev);
-		pool_attached = false;
+	pool_attached = BL_POOL_NONE;
+}
+
+/* Recheck the complete allocation before each cold start, resume and
+ * recovery. No firmware SET is allowed through this path. */
+static int bl_pool_verify(void)
+{
+	u32 i, offset = 0;
+
+	if (!pool_attached || !g_prPlatDev || !grMem.u4Offset ||
+	    grMem.u4Offset > BL_POOL_SIZE || grMem.u4RsvMemSize != BL_POOL_SIZE ||
+	    grMem.pucRsvMemBase != chunks[0].dma ||
+	    grMem.pucRsvMemVirBase != chunks[0].cpu)
+		return -ESTALE;
+	for (i = 0; i < ARRAY_SIZE(chunks); ++i) {
+		const struct bl_pool_chunk *c = &chunks[i];
+
+		if (!c->cpu || c->bytes != bl_chunk_sizes[i] ||
+		    c->dma != grMem.pucRsvMemBase + offset ||
+		    c->cpu != grMem.pucRsvMemVirBase + offset)
+			return -ESTALE;
+		offset += c->bytes;
 	}
+	return mt6877_emi_verify_wlan(&g_prPlatDev->dev, chunks[0].dma, offset);
 }
 
 static int bl_pool_alloc(struct device *dev)
 {
-	static const u32 sizes[] = { 0x800000, 0x400000, 0x200000, 0x100000, 0x20000 };
-	struct device_node *np;
-	struct reserved_mem *rmem;
+	enum bl8000_wlan_stage step = BL_WLAN_POOL_ALLOC;
+	const struct reserved_mem *rmem;
 	u32 i, offset = 0;
 	int ret;
 
-	np = of_parse_phandle(dev->of_node, "memory-region", 0);
-	if (!np)
-		return -ENOENT;
-	rmem = of_reserved_mem_lookup(np);
-	ret = of_device_is_compatible(np, "shared-dma-pool") &&
-	      of_property_read_bool(np, "no-map") &&
-	      !of_property_read_bool(np, "reusable") ? 0 : -EINVAL;
-	of_node_put(np);
-	if (ret || !rmem || rmem->size != BL_POOL_SIZE ||
-	    !IS_ALIGNED(rmem->base, 0x1000000) ||
-	    rmem->base < 0x40000000 || rmem->base > 0xc0000000 - BL_POOL_SIZE)
-		return -ERANGE;
-	ret = of_reserved_mem_device_init(dev);
+	rmem = mt6877_emi_wlan_reservation(dev);
+	if (!rmem)
+		return bl8000_wlan_fail(BL_WLAN_POOL_RESERVE, -EINVAL);
+	ret = bl_pool_attach(dev, rmem);
 	if (ret)
-		return ret;
-	pool_attached = true;
+		return bl8000_wlan_fail(BL_WLAN_POOL_ATTACH, ret);
+	bl8000_wlan_stage(step);
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		goto fail;
 	/* Linux 4.19 allocates power-of-two extents from this exclusive
 	 * no-map pool. Only adjacent CPU and DMA ranges are accepted.
 	 */
-	BUILD_BUG_ON(ARRAY_SIZE(chunks) != ARRAY_SIZE(sizes));
+	BUILD_BUG_ON(ARRAY_SIZE(chunks) != ARRAY_SIZE(bl_chunk_sizes));
 	for (i = 0; i < ARRAY_SIZE(chunks); ++i) {
 		struct bl_pool_chunk *c = &chunks[i];
 
-		c->bytes = sizes[i];
+		c->bytes = bl_chunk_sizes[i];
 		c->cpu = dma_alloc_coherent(dev, c->bytes, &c->dma, GFP_KERNEL);
 		if (!c->cpu) {
 			ret = -ENOMEM;
@@ -198,12 +252,52 @@ static int bl_pool_alloc(struct device *dev)
 	grMem.pucRsvMemBase = chunks[0].dma;
 	grMem.pucRsvMemVirBase = chunks[0].cpu;
 	grMem.u4RsvMemSize = offset;
-	ret = offset == BL_POOL_SIZE ? bl_pool_layout() : -ERANGE;
+	/* OEM mtk_axi_probe .text+0xdbae8: cover the full DT reservation
+	 * before carving descriptors or registering either callback. */
+	step = BL_WLAN_POOL_BIND;
+	bl8000_wlan_stage(step);
+	ret = offset == BL_POOL_SIZE ?
+		mt6877_emi_bind_wlan(dev, chunks[0].dma, offset) : -ERANGE;
+	if (ret)
+		goto fail;
+	step = BL_WLAN_POOL_LAYOUT;
+	bl8000_wlan_stage(step);
+	ret = bl_pool_layout();
 	if (!ret)
 		return 0;
 fail:
+	bl8000_wlan_fail(step, ret);
 	bl_pool_free(dev);
 	return ret;
+}
+
+/* Snapshot assignment and cached EMI evidence in bind -> EMI lock order.
+ * No SMC, DMA operation, or device access. Owner means the current OF
+ * assignment, independently of who installed the EMI rule at boot. */
+int bl8000_wlan_memory_status(char *buf, size_t size)
+{
+	const char *owner;
+	unsigned int i, count = 0;
+	int len;
+
+	if (size < 256)
+		return -ENOSPC;
+	mutex_lock(&axi_bind_lock);
+	owner = pool_attached == BL_POOL_PLATFORM ? "platform" :
+		pool_attached == BL_POOL_DRIVER ? "driver" : "none";
+	for (i = 0; i < ARRAY_SIZE(chunks); i++)
+		if (chunks[i].cpu)
+			count++;
+	len = mt6877_emi_wlan_status(buf, size);
+	if (len > 0 && (size_t)len < size && buf[len - 1] == '\n') {
+		len--;
+		len += scnprintf(buf + len, size - len, " pool=%s chunks=%u\n",
+				 owner, count);
+	} else {
+		len = -EIO;
+	}
+	mutex_unlock(&axi_bind_lock);
+	return len;
 }
 
 static void bl_bind_buf(struct RTMP_DMABUF *buf, struct HIF_MEM *slot, u32 max)
@@ -497,6 +591,9 @@ int hifAxiRemove(void)
 		 * this already released state without replaying remove. */
 		stopped = bl8000_sta_stop_result();
 		probed = false;
+	} else if (probe_unwound) {
+		stopped = bl8000_sta_stop_result();
+		probe_unwound = false;
 	}
 	if (irq_glue || bl_chip()->bus_info->rSwWfdmaInfo.pucIoremapAddr)
 		return bl8000_wlan_fail(BL_WLAN_QUIESCE, -EBUSY);
@@ -521,12 +618,12 @@ int hifAxiRemove(void)
 
 static int hifAxiProbe(void)
 {
-	int ret, stop;
+	int ret;
 
 	if (!g_prPlatDev || !pfWlanProbe || !pfWlanRemove ||
 	    !pool_attached || !csr)
 		return -ENODEV;
-	if (probed || irq_glue || bl8000_wlan_owns_power() ||
+	if (probed || probe_unwound || irq_glue || bl8000_wlan_owns_power() ||
 	    bl8000_wlan_owns_rf())
 		return -EBUSY;
 	bl8000_wlan_begin(BL_WLAN_CAL_FILE);
@@ -538,34 +635,46 @@ static int hifAxiProbe(void)
 		bl8000_wlan_cal_clear();
 		return ret;
 	}
+	bl8000_wlan_stage(BL_WLAN_POOL_VERIFY);
+	ret = bl_pool_verify();
+	if (ret) {
+		bl8000_wlan_fw_release();
+		bl8000_wlan_cal_clear();
+		return bl8000_wlan_fail(BL_WLAN_POOL_VERIFY, ret);
+	}
 	ret = asicConnac2xPwrOnWmMcu(bl_chip());
-	if (ret)
-		goto abort;
+	if (ret) {
+		/* Without a grant the callback owns only the RAM staging.
+		 * After PG, WMT is the sole owner of the remove callback.
+		 */
+		if (!bl8000_wlan_owns_power() && !bl8000_wlan_owns_rf()) {
+			bl8000_wlan_fw_release();
+			bl8000_wlan_cal_clear();
+		}
+		return ret;
+	}
 	bl8000_wlan_stage(BL_WLAN_PROBE);
 	ret = pfWlanProbe(g_prPlatDev, &mt66xx_driver_data_soc5_0);
 	bl8000_wlan_fw_release();
 	if (ret) {
+		probe_unwound = true;
 		if (ret < -MAX_ERRNO || ret > 0)
 			ret = -EIO;
-		bl8000_wlan_fail(BL_WLAN_PROBE, ret);
-		goto abort;
+		return bl8000_wlan_fail(BL_WLAN_PROBE, ret);
 	}
 	probed = true;
+	if (mt6877_emi_wlan_faulted())
+		return bl8000_wlan_fail(BL_WLAN_POOL_FAULT, -EIO);
 	if (READ_ONCE(g_NvramFsm) != NVRAM_STATE_SEND_TO_FW ||
 	    !irq_glue || !irq_glue->u4ReadyFlag ||
-	    !bl_chip()->bus_info->rSwWfdmaInfo.pucIoremapAddr) {
-		ret = bl8000_wlan_fail(BL_WLAN_PROBE, -ENODATA);
-		goto abort;
-	}
+	    !bl_chip()->bus_info->rSwWfdmaInfo.pucIoremapAddr)
+		return bl8000_wlan_fail(BL_WLAN_AXI_READY, -ENODATA);
 	bl8000_wlan_reset_live(true);
 	ret = bl8000_wlan_last_error();
 	if (ret)
-		goto abort;
+		return ret;
 	bl8000_wlan_stage(BL_WLAN_ON);
 	return 0;
-abort:
-	stop = hifAxiRemove();
-	return stop ?: ret;
 }
 
 static int bl_resources(struct platform_device *pdev)
@@ -631,10 +740,13 @@ static int mtk_axi_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, &mt66xx_driver_data_soc5_0);
 	WRITE_ONCE(g_prPlatDev, pdev);
 	ret = conninfra_sub_drv_ops_register(CONNDRV_TYPE_WIFI, &cb);
-	if (ret)
+	if (ret) {
+		bl8000_wlan_fail(BL_WLAN_CONN_CALLBACK, ret);
 		goto clear;
+	}
 	ret = mtk_wcn_wlan_reg(&ops);
 	if (ret) {
+		bl8000_wlan_fail(BL_WLAN_WMT_CALLBACK, ret);
 		conninfra_sub_drv_ops_unregister(CONNDRV_TYPE_WIFI);
 		goto clear;
 	}

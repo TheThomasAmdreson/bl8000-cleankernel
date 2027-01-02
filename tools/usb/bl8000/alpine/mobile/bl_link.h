@@ -29,7 +29,7 @@ struct bl_link {
 };
 
 /*
- * One zeroed object per single-owner (slot, AID, complete trans_id)
+ * One zeroed object per single-owner (slot, anchor AID, complete trans_id)
  * session. Serialize all calls, including across slots sharing a device.
  * Return 0 or negative errno. Call clear after any partial error and keep
  * the object on a failed cleanup. Never copy a receipt to a new session.

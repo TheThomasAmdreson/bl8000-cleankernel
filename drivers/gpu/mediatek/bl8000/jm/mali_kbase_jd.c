@@ -24,6 +24,7 @@
 #include <linux/compat.h>
 #endif
 #include <mali_kbase.h>
+#include <linux/soc/mediatek/bl8000-gbm.h>
 #include <linux/random.h>
 #include <linux/version.h>
 #include <linux/ratelimit.h>
@@ -181,6 +182,11 @@ static void kbase_jd_post_external_resources(struct kbase_jd_atom *katom)
 
 		res_no = katom->nr_extres;
 		while (res_no-- > 0) {
+			struct kbase_mem_phy_alloc *alloc = katom->extres[res_no]->gpu_alloc;
+
+			if (alloc->type == KBASE_MEM_TYPE_IMPORTED_UMM)
+				bl8000_stream_done(alloc->imported.umm.dma_buf,
+						   katom->event_code == BASE_JD_EVENT_DONE);
 			kbase_unmap_external_resource(katom->kctx, katom->extres[res_no]);
 		}
 		kfree(katom->extres);
@@ -294,10 +300,38 @@ static int kbase_jd_pre_external_resources(struct kbase_jd_atom *katom, const st
 			katom->atom_flags |= KBASE_KATOM_FLAG_PROTECTED;
 		}
 
+		/* A GBM framebuffer is the sole external resource of a
+		 * serialized JM pair. Atom 1 renders, atom 2 creates the
+		 * data-dependent sync_file from this context. No persistent
+		 * DMA mapping, soft job or alias may publish a frame. */
+		if (reg->gpu_alloc->type == KBASE_MEM_TYPE_IMPORTED_UMM &&
+		    bl8000_stream_buffer(reg->gpu_alloc->imported.umm.dma_buf) &&
+		    (katom != &katom->kctx->jctx.atoms[1] ||
+		     katom->nr_extres != 1 || !IS_GPU_ATOM(katom) ||
+		     !(user_res->ext_resource & BASE_EXT_RES_ACCESS_EXCLUSIVE) ||
+		     reg->gpu_alloc->imported.umm.current_mapping_usage_count)) {
+			err = -EINVAL;
+			goto failed_loop;
+		}
 		err = kbase_map_external_resource(katom->kctx, reg, current->mm);
 		if (err)
 			goto failed_loop;
 
+#ifdef CONFIG_SYNC_FILE
+		if (reg->gpu_alloc->type == KBASE_MEM_TYPE_IMPORTED_UMM &&
+		    bl8000_stream_buffer(reg->gpu_alloc->imported.umm.dma_buf)) {
+			struct kbase_jd_atom *trigger = &katom->kctx->jctx.atoms[2];
+
+			err = bl8000_stream_job(reg->gpu_alloc->imported.umm.dma_buf,
+						trigger->dma_fence.context,
+						(u32)atomic_read(&trigger->dma_fence.seqno) + 1U,
+						!!(katom->core_req & BASE_JD_REQ_FS));
+			if (err) {
+				kbase_unmap_external_resource(katom->kctx, reg);
+				goto failed_loop;
+			}
+		}
+#endif
 #ifdef CONFIG_MALI_DMA_FENCE
 		if (implicit_sync &&
 		    reg->gpu_alloc->type == KBASE_MEM_TYPE_IMPORTED_UMM) {

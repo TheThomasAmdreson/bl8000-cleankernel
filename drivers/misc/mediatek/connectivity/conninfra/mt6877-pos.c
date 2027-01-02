@@ -394,9 +394,16 @@ static int cn_d_die(struct mt6877_conn *c)
 
 	cn_field(host + 0x1c4, mask, emi);
 	cn_field(host + 0x1d4, mask, 0x1000);
+	cn_field(host + 0x1d8, mask, 0x1000);
+	cn_field(host + 0x1dc, mask, 0x1000);
 	if ((readl(host + 0x1c4) & mask) != emi ||
-	    (readl(host + 0x1d4) & mask) != 0x1000)
+	    (readl(host + 0x1d4) & mask) != 0x1000 ||
+	    (readl(host + 0x1d8) & mask) != 0x1000 ||
+	    (readl(host + 0x1dc) & mask) != 0x1000)
 		return -EIO;
+	dev_info(c->dev, "BL8000 conn EMI remap: base=%#x windows=%#x,%#x,%#x\n",
+		 readl(host + 0x1c4) & mask, readl(host + 0x1d4) & mask,
+		 readl(host + 0x1d8) & mask, readl(host + 0x1dc) & mask);
 
 	/* On a verified cold start only. The 16 KiB local SYSRAM is
 	 * neither the reserved AP memory nor the Wi-Fi DMA pool.

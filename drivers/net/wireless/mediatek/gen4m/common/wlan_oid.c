@@ -900,23 +900,13 @@ wlanoidSetAddKey(IN struct ADAPTER *prAdapter, IN void *pvSetBuffer,
 	}
 	*pu4SetInfoLen = u4SetBufferLen;
 
-	/* Dump PARAM_KEY content. */
-	DBGLOG_LIMITED(RSN, TRACE,
-		"Set: Dump PARAM_KEY content, Len: 0x%08x, BSSID: "
-		MACSTR
-		", KeyIdx: 0x%08x, KeyLen: 0x%08x, Cipher: %d, Material:\n",
-		prNewKey->u4Length, MAC2STR(prNewKey->arBSSID),
-		prNewKey->u4KeyIndex, prNewKey->u4KeyLength,
-		prNewKey->ucCipher);
-	DBGLOG_MEM8(RSN, TRACE, prNewKey->aucKeyMaterial,
-		    prNewKey->u4KeyLength);
-	DBGLOG(RSN, TRACE, "Key RSC:\n");
-	DBGLOG_MEM8(RSN, TRACE, &prNewKey->rKeyRSC, sizeof(uint64_t));
-
+	/* Keep key material and receive counters out of diagnostics. */
 	prGlueInfo = prAdapter->prGlueInfo;
-	prAisSpecBssInfo =
-		aisGetAisSpecBssInfo(prAdapter, prNewKey->ucBssIdx);
+	if (prNewKey->ucBssIdx >= prAdapter->ucHwBssIdNum)
+		return WLAN_STATUS_INVALID_DATA;
 	prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter, prNewKey->ucBssIdx);
+	prAisSpecBssInfo = prBssInfo && IS_BSS_AIS(prBssInfo) ?
+		aisGetAisSpecBssInfo(prAdapter, prNewKey->ucBssIdx) : NULL;
 	if (!prBssInfo) {
 		DBGLOG_LIMITED(REQ, INFO, "BSS Info not exist !!\n");
 		return WLAN_STATUS_SUCCESS;
@@ -949,7 +939,8 @@ wlanoidSetAddKey(IN struct ADAPTER *prAdapter, IN void *pvSetBuffer,
 		if (!prStaRec) {	/* Already disconnected ? */
 			DBGLOG_LIMITED(REQ, INFO,
 				"[wlan] Not set the peer key while disconnect\n");
-			return WLAN_STATUS_SUCCESS;
+			return IS_BSS_AIS(prBssInfo) ? WLAN_STATUS_SUCCESS :
+				WLAN_STATUS_NOT_ACCEPTED;
 		}
 		/* clear fragment cache when rekey */
 		nicRxClearFrag(prAdapter, prStaRec);
@@ -1226,7 +1217,8 @@ wlanoidSetAddKey(IN struct ADAPTER *prAdapter, IN void *pvSetBuffer,
 		       prBssInfo->ucBMCWlanIndexSUsed[prCmdKey->ucKeyId],
 		       prBssInfo->ucBMCWlanIndexS[prCmdKey->ucKeyId]);
 	}
-	prAisSpecBssInfo->ucKeyAlgorithmId = prCmdKey->ucAlgorithmId;
+	if (prAisSpecBssInfo)
+		prAisSpecBssInfo->ucKeyAlgorithmId = prCmdKey->ucAlgorithmId;
 	/* insert into prCmdQueue */
 	kalEnqueueCommand(prGlueInfo, (struct QUE_ENTRY *) prCmdInfo);
 	/* wakeup txServiceThread later */
@@ -2188,7 +2180,8 @@ wlanoidSetCurrentPacketFilter(IN struct ADAPTER *prAdapter,
 	uint32_t u4NewPacketFilter;
 	uint32_t rStatus = WLAN_STATUS_SUCCESS;
 	uint32_t rResult = WLAN_STATUS_FAILURE;
-	struct CMD_RX_PACKET_FILTER rSetRxPacketFilter;
+	/* Command 0x0a sends the entire 0x44-byte object. */
+	struct CMD_RX_PACKET_FILTER rSetRxPacketFilter = {};
 
 	ASSERT(prAdapter);
 	ASSERT(pu4SetInfoLen);
@@ -2230,7 +2223,8 @@ wlanoidSetCurrentPacketFilter(IN struct ADAPTER *prAdapter,
 	if (rStatus == WLAN_STATUS_SUCCESS) {
 		/* Store the packet filter */
 
-		prAdapter->u4OsPacketFilter = u4NewPacketFilter;
+		prAdapter->u4OsPacketFilter = u4NewPacketFilter |
+			(prAdapter->u4OsPacketFilter & PARAM_PACKET_FILTER_P2P_MASK);
 
 		rSetRxPacketFilter.u4RxPacketFilter =
 			prAdapter->u4OsPacketFilter;
@@ -2824,12 +2818,12 @@ uint32_t wlanSendInitCmd(IN struct ADAPTER *prAdapter,
 		    uint8_t *pucInfoBuffer) {
 	struct CMD_INFO *prCmdInfo;
 	struct mt66xx_chip_info *prChipInfo;
-	uint8_t *pucCmfBuf;
+	uint8_t *pucCmfBuf = NULL;
 	uint8_t *aucBuffer;
 	uint8_t ucTC;
 	uint16_t cmd_size;
 	uint32_t u4EventSize;
-	uint32_t u4RxPktLength;
+	uint32_t u4RxPktLength = 0;
 	uint32_t u4Status = WLAN_STATUS_SUCCESS;
 	int8_t ucPortIdx = IMG_DL_STATUS_PORT_IDX;
 	struct INIT_WIFI_EVENT *prInitEvent;
@@ -2838,6 +2832,9 @@ uint32_t wlanSendInitCmd(IN struct ADAPTER *prAdapter,
 	DEBUGFUNC("wlanSendInitCmd");
 
 	/* 1. Allocate CMD Info Packet and its Buffer. */
+	if (u4SetQueryInfoLen > U16_MAX - sizeof(struct INIT_HIF_TX_HEADER) -
+	    sizeof(struct INIT_HIF_TX_HEADER_PENDING_FOR_HW_32BYTES))
+		return WLAN_STATUS_FAILURE;
 	cmd_size = sizeof(struct INIT_HIF_TX_HEADER) +
 		sizeof(struct INIT_HIF_TX_HEADER_PENDING_FOR_HW_32BYTES) +
 		u4SetQueryInfoLen;
@@ -2854,6 +2851,7 @@ uint32_t wlanSendInitCmd(IN struct ADAPTER *prAdapter,
 	aucBuffer = kalMemAlloc(u4EventSize, PHY_MEM_TYPE);
 	if (aucBuffer == NULL) {
 		DBGLOG(INIT, ERROR, "Alloc CMD buffer failed\n");
+		cmdBufFreeCmdInfo(prAdapter, prCmdInfo);
 		return WLAN_STATUS_FAILURE;
 	}
 
@@ -2879,7 +2877,11 @@ uint32_t wlanSendInitCmd(IN struct ADAPTER *prAdapter,
 		&prCmdInfo->ucCmdSeqNum,
 		prCmdInfo->fgSetQuery,
 		&pucCmfBuf, TRUE, 0, S2D_INDEX_CMD_H2N);
-	if (u4SetQueryInfoLen > 0 && pucInfoBuffer != NULL)
+	if (u4SetQueryInfoLen && (!pucCmfBuf || !pucInfoBuffer)) {
+		u4Status = WLAN_STATUS_FAILURE;
+		goto exit;
+	}
+	if (u4SetQueryInfoLen)
 		kalMemCopy(pucCmfBuf, pucInfoBuffer,
 			   u4SetQueryInfoLen);
 
@@ -2927,6 +2929,8 @@ uint32_t wlanSendInitCmd(IN struct ADAPTER *prAdapter,
 						     aucBuffer, u4EventSize,
 						     &u4RxPktLength) !=
 				   WLAN_STATUS_SUCCESS) {
+				u4Status = WLAN_STATUS_FAILURE;
+			} else if (u4RxPktLength != u4EventSize) {
 				u4Status = WLAN_STATUS_FAILURE;
 			} else {
 				prInitEvent = (struct INIT_WIFI_EVENT *)

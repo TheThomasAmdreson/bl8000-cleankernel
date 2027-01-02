@@ -36,6 +36,7 @@ struct bl_hif_hw {
 	void __iomem *side[3];
 	struct regmap *infra;
 	int irq[2];
+	void *pending_wake[2];
 	unsigned int clocks;
 	bool bound;
 };
@@ -47,7 +48,7 @@ int bl_ccif_prepare(struct bl_hif_hw *hw);
 int bl_dpmaif_prepare(struct bl_hif_hw *hw);
 int bl_hif_clocks(struct bl_hif_hw *hw, bool on);
 int bl_hif_request_irq(int irq, irq_handler_t fn, void *data, const char *name);
-void bl_hif_free_irq(int irq, void *data);
+void bl_hif_free_irq(struct bl_hif_hw *hw, unsigned int slot, void *data);
 void bl_hif_fault(unsigned int id, int error);
 bool bl_hif_running(unsigned int id);
 int bl_hif_add(unsigned int id, void *controller, struct ccci_hif_ops *ops);

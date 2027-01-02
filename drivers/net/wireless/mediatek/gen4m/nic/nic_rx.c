@@ -74,6 +74,7 @@
  * Adapted under GPLv2. Factory symbol matches are in the NIC review table.
  */
 #include "precomp.h"
+#include "bl8000_wlan.h"
 #include "que_mgt.h"
 #include "wnm.h"
 
@@ -98,11 +99,11 @@
 
 static PROCESS_RX_MGT_FUNCTION
 apfnProcessRxMgtFrame[MAX_NUM_OF_FC_SUBTYPES] = {
-	NULL,			/* subtype 0000: Association request */
+	aaaFsmRunEventRxAssoc,	/* subtype 0000: Association request */
 	saaFsmRunEventRxAssoc,	/* subtype 0001: Association response */
-	NULL,			/* subtype 0010: Reassociation request */
+	aaaFsmRunEventRxAssoc,	/* subtype 0010: Reassociation request */
 	saaFsmRunEventRxAssoc,	/* subtype 0011: Reassociation response */
-	NULL,			/* subtype 0100: Probe request */
+	bssProcessProbeRequest,	/* subtype 0100: Probe request */
 	scanProcessBeaconAndProbeResp,	/* subtype 0101: Probe response */
 	NULL,			/* subtype 0110: reserved */
 	NULL,			/* subtype 0111: reserved */
@@ -128,6 +129,9 @@ static struct RX_EVENT_HANDLER arEventTable[] = {
 	{EVENT_ID_SLEEPY_INFO, nicEventSleepyNotify},
 	{EVENT_ID_STATISTICS, nicEventStatistics},
 	{EVENT_ID_CH_PRIVILEGE, cnmChMngrHandleChEvent},
+	{EVENT_ID_UPDATE_NOA_PARAMS, nicEventUpdateNoaParams},
+	{EVENT_ID_STA_AGING_TIMEOUT, nicEventStaAgingTimeout},
+	{EVENT_ID_AP_OBSS_STATUS, nicEventApObssStatus},
 	{EVENT_ID_BSS_ABSENCE_PRESENCE, qmHandleEventBssAbsencePresence},
 	{EVENT_ID_STA_CHANGE_PS_MODE, qmHandleEventStaChangePsMode},
 	{EVENT_ID_STA_UPDATE_FREE_QUOTA, qmHandleEventStaUpdateFreeQuota},
@@ -1508,7 +1512,11 @@ static bool bl_event_body_ok(const struct WIFI_EVENT *ev)
 	case EVENT_ID_STA_STATISTICS:
 		return n >= offsetof(struct EVENT_STA_STATISTICS, ucTemperature);
 	case EVENT_ID_CH_PRIVILEGE:
-		return n >= sizeof(struct EVENT_CH_PRIVILEGE);
+		if (n < sizeof(struct EVENT_CH_PRIVILEGE)) {
+			bl8000_join_note(BL_JOIN_CH_BAD, -EMSGSIZE);
+			return false;
+		}
+		return true;
 	case EVENT_ID_STA_CHANGE_PS_MODE:
 		return n >= sizeof(struct EVENT_STA_CHANGE_PS_MODE);
 	case EVENT_ID_STA_UPDATE_FREE_QUOTA:
@@ -1537,8 +1545,11 @@ static bool bl_event_body_ok(const struct WIFI_EVENT *ev)
 		       bar->ucBaNum <= (n - start) / sizeof(bar->rBAR[0]);
 	}
 	case EVENT_ID_UPDATE_NOA_PARAMS:
+		return n >= sizeof(struct EVENT_UPDATE_NOA_PARAMS);
 	case EVENT_ID_STA_AGING_TIMEOUT:
+		return n >= sizeof(struct EVENT_STA_AGING_TIMEOUT);
 	case EVENT_ID_AP_OBSS_STATUS:
+		return n >= sizeof(struct EVENT_AP_OBSS_STATUS);
 	case EVENT_ID_UPDATE_RDD_STATUS:
 	case EVENT_ID_UPDATE_BWCS_STATUS:
 	case EVENT_ID_UPDATE_BCM_DEBUG:
@@ -1687,8 +1698,30 @@ void nicRxProcessMgmtPacket(IN struct ADAPTER *prAdapter,
 	nicRxFillRFB(prAdapter, prSwRfb);
 
 	prWlanHeader = (struct WLAN_MAC_HEADER *) prSwRfb->pvHeader;
+	if (!prWlanHeader || prSwRfb->u2PacketLen < WLAN_MAC_MGMT_HEADER_LEN) {
+		nicRxReturnRFB(prAdapter, prSwRfb);
+		return;
+	}
 	ucSubtype = (*(uint8_t *) (prSwRfb->pvHeader) &
 		     MASK_FC_SUBTYPE) >> OFFSET_OF_FC_SUBTYPE;
+
+	/* The AP SME parses fixed fields before it walks the IE tail. */
+	{
+		static const u8 body_min[16] = {
+			[0] = 4, [1] = 6, [2] = 10, [3] = 6, [5] = 12,
+			[8] = 12, [10] = 2, [11] = 6, [12] = 2, [13] = 2,
+		};
+
+		if (ucSubtype >= ARRAY_SIZE(body_min) ||
+		    prSwRfb->u2PacketLen < WLAN_MAC_MGMT_HEADER_LEN + body_min[ucSubtype] ||
+		    ((ucSubtype == 0 || ucSubtype == 2) &&
+		     (!prAdapter->fgIsP2PRegistered ||
+		      !prAdapter->prGlueInfo->prDevHandler ||
+		      !bl_is_go(prAdapter->prGlueInfo->prDevHandler->ieee80211_ptr->iftype)))) {
+			nicRxReturnRFB(prAdapter, prSwRfb);
+			return;
+		}
+	}
 
 	if (prSwRfb->fgIcvErr) {
 		if (prSwRfb->ucSecMode == CIPHER_SUITE_BIP)
@@ -2469,12 +2502,33 @@ uint32_t nicRxProcessActionFrame(IN struct ADAPTER *
 #endif
 	case CATEGORY_PUBLIC_ACTION:
 		aisFuncValidateRxActionFrame(prAdapter, prSwRfb);
+		if (prAdapter->fgIsP2PRegistered) {
+			rlmProcessPublicAction(prAdapter, prSwRfb);
+			if (prBssInfo)
+				p2pFuncValidateRxActionFrame(prAdapter, prSwRfb,
+					(prBssInfo->ucBssIndex ==
+					prAdapter->ucP2PDevBssIdx),
+					(uint8_t) prBssInfo->u4PrivateData);
+			else
+				p2pFuncValidateRxActionFrame(prAdapter,
+					prSwRfb, TRUE, 0);
+		}
 		break;
 
 	case CATEGORY_HT_ACTION:
 		rlmProcessHtAction(prAdapter, prSwRfb);
 		break;
 	case CATEGORY_VENDOR_SPECIFIC_ACTION:
+		if (prAdapter->fgIsP2PRegistered) {
+			if (prBssInfo)
+				p2pFuncValidateRxActionFrame(prAdapter, prSwRfb,
+					(prBssInfo->ucBssIndex ==
+					prAdapter->ucP2PDevBssIdx),
+					(uint8_t) prBssInfo->u4PrivateData);
+			else
+				p2pFuncValidateRxActionFrame(prAdapter,
+					prSwRfb, TRUE, 0);
+		}
 		break;
 	case CATEGORY_SA_QUERY_ACTION: {
 		struct BSS_INFO *prBssInfo;

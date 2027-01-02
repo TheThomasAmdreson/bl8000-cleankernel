@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# MediaTek Gen4m e98a79d08544. Linux 4.19.191, SOC5_0 AXI, one station.
+# MediaTek Gen4m e98a79d08544. Linux 4.19.191, SOC5_0 AXI, one active role.
 obj-$(CONFIG_MTK_BL8000_WLAN) += bl8000-gen4m.o
 
 gen4m-dir := $(srctree)/$(src)
@@ -50,6 +50,7 @@ bl8000-gen4m-y += chips/soc5_0/soc5_0.o
 bl8000-gen4m-y += common/wlan_lib.o
 bl8000-gen4m-y += common/wlan_oid.o
 bl8000-gen4m-y += mgmt/ais_fsm.o
+bl8000-gen4m-y += mgmt/bl8000_n9.o
 bl8000-gen4m-y += mgmt/ap_selection.o
 bl8000-gen4m-y += mgmt/assoc.o
 bl8000-gen4m-y += mgmt/auth.o
@@ -102,3 +103,20 @@ bl8000-gen4m-y += os/linux/hif/axi/axi.o
 bl8000-gen4m-y += os/linux/hif/common/hal_pdma.o
 bl8000-gen4m-y += os/linux/hif/common/kal_pdma.o
 bl8000-gen4m-y += os/linux/hif/common/sw_wfdma.o
+
+# One active role, shared Gen4m firmware and WMT lifetime.
+bl8000-gen4m-y += mgmt/aaa_fsm.o
+bl8000-gen4m-y += mgmt/p2p_assoc.o
+bl8000-gen4m-y += mgmt/p2p_dev_fsm.o
+bl8000-gen4m-y += mgmt/p2p_dev_state.o
+bl8000-gen4m-y += mgmt/p2p_fsm.o
+bl8000-gen4m-y += mgmt/p2p_func.o
+bl8000-gen4m-y += mgmt/p2p_ie.o
+bl8000-gen4m-y += mgmt/p2p_rlm.o
+bl8000-gen4m-y += mgmt/p2p_rlm_obss.o
+bl8000-gen4m-y += mgmt/p2p_role_fsm.o
+bl8000-gen4m-y += mgmt/p2p_role_state.o
+bl8000-gen4m-y += mgmt/p2p_scan.o
+bl8000-gen4m-y += os/linux/gl_p2p.o
+bl8000-gen4m-y += os/linux/gl_p2p_cfg80211.o
+bl8000-gen4m-y += os/linux/gl_p2p_kal.o

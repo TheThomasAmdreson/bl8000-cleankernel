@@ -33,19 +33,45 @@ static int swtp_request(void)
 					MD_SW_MD1_TX_POWER, 1, 0);
 }
 
+/* Only the two existing board responses may be requested after HS2.
+ * Recheck live battery data / topology on every actual reply. */
+int bl8000_md_system_reply(unsigned int request)
+{
+	struct bl8000_battery_reading bat;
+	u64 now;
+	int ret, i;
+
+	if (request == MD_SW_MD1_TX_POWER_REQ)
+		return swtp_request();
+	if (request != MD_GET_BATTERY_INFO)
+		return -EINVAL;
+	for (i = 0; i < 5; i++) {
+		ret = bl8000_battery_snapshot(&bat);
+		if (ret != -EBUSY)
+			break;
+		usleep_range(10000, 20000);
+	}
+	if (ret)
+		return ret;
+	now = ktime_get_boot_ns();
+	if (!bat.time_ns || bat.time_ns > now ||
+	    now - bat.time_ns > 2 * NSEC_PER_SEC || bat.uv <= 0)
+		return -ESTALE;
+	return ccci_port_send_msg_to_md(MD_SYS1, CCCI_SYSTEM_TX,
+		MD_GET_BATTERY_INFO, bat.uv / 1000, 1);
+}
+
 int bl8000_md_system(struct sk_buff *skb)
 {
 	const struct ccci_header *h = (const struct ccci_header *)skb->data;
-	struct bl8000_battery_reading bat;
 	struct ccci_per_md *p;
-	u64 now;
-	int ret, i;
 
 	switch (h->data[1]) {
 	case MD_WDT_MONITOR:
 		return 0;
 	case MD_SW_MD1_TX_POWER_REQ:
-		return swtp_request();
+	case MD_GET_BATTERY_INFO:
+		return bl8000_md_system_reply(h->data[1]);
 	case MD_SIM_TYPE:
 		p = ccci_get_per_md_data(MD_SYS1);
 		if (!p)
@@ -58,21 +84,6 @@ int bl8000_md_system(struct sk_buff *skb)
 		    ccci_fsm_get_md_state(0) != READY)
 			return -EPROTO;
 		return bl8000_md_scp_ack(h->reserved);
-	case MD_GET_BATTERY_INFO:
-		for (i = 0; i < 5; i++) {
-			ret = bl8000_battery_snapshot(&bat);
-			if (ret != -EBUSY)
-				break;
-			usleep_range(10000, 20000);
-		}
-		if (ret)
-			return ret;
-		now = ktime_get_boot_ns();
-		if (!bat.time_ns || bat.time_ns > now ||
-		    now - bat.time_ns > 2 * NSEC_PER_SEC || bat.uv <= 0)
-			return -ESTALE;
-		return ccci_port_send_msg_to_md(MD_SYS1, CCCI_SYSTEM_TX,
-			MD_GET_BATTERY_INFO, bat.uv / 1000, 1);
 	default:
 		/* Neither the five SWTP EINT nodes nor a SAR table selector
 		 * were found on this board. Do not guess transmitter limits. */

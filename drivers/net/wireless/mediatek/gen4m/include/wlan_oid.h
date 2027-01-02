@@ -118,6 +118,11 @@
 #define PARAM_PACKET_FILTER_BROADCAST           0x00000008
 #define PARAM_PACKET_FILTER_PROMISCUOUS         0x00000020
 #define PARAM_PACKET_FILTER_ALL_LOCAL           0x00000080
+#define PARAM_PACKET_FILTER_P2P_MASK		0xF0000000
+#define PARAM_PACKET_FILTER_PROBE_REQ		0x80000000
+#define PARAM_PACKET_FILTER_ACTION_FRAME	0x40000000
+#define PARAM_PACKET_FILTER_AUTH		0x20000000
+#define PARAM_PACKET_FILTER_ASSOC_REQ		0x10000000
 
 #define PARAM_PACKET_FILTER_SUPPORTED   (PARAM_PACKET_FILTER_DIRECTED | \
 					 PARAM_PACKET_FILTER_MULTICAST | \
@@ -2230,6 +2235,12 @@ wlanoidQueryBT(IN struct ADAPTER *prAdapter,
 
 uint32_t
 wlanoidSetTxPower(IN struct ADAPTER *prAdapter,
+		  IN void *pvSetBuffer,
+		  IN uint32_t u4SetBufferLen,
+		  OUT uint32_t *pu4SetInfoLen);
+
+uint32_t
+wlanoidSetP2pMode(IN struct ADAPTER *prAdapter,
 		  IN void *pvSetBuffer,
 		  IN uint32_t u4SetBufferLen,
 		  OUT uint32_t *pu4SetInfoLen);

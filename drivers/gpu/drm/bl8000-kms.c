@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * BL8000: one verified KMS mode at a time on the live LK display path.
- * Only private, CPU-backed GEM objects are mappable. The fbdev owner keeps
- * the framebuffer console shadow separate from the physical scanout area.
+ * The default software path maps private CPU-backed GEM objects only.
+ * A dedicated boot selects bl8000-direct.c before DRM registration.
+ * One driver owns the card for the full lifetime of the boot.
  */
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -26,14 +27,10 @@
 #define BL_KMS_PITCH	(BL_KMS_WIDTH * 4U)
 #define BL_KMS_SIZE	PAGE_ALIGN(BL_KMS_PITCH * BL_KMS_HEIGHT)
 
-struct bl8000_kms {
-	struct drm_simple_display_pipe pipe;
-	struct drm_connector connector;
-	struct drm_display_mode mode;
-	/* Serialize front-buffer changes, DIRTYFB and restoration of fbdev. */
-	struct mutex lock;
-	struct drm_framebuffer *front;
-};
+#include "bl8000-kms.h"
+#ifdef CONFIG_DRM_BL8000_NATIVE
+#include "bl8000-direct.h"
+#endif
 
 struct bl8000_buffer {
 	struct drm_gem_object gem;
@@ -74,6 +71,16 @@ static int bl_open(struct inode *inode, struct file *file)
 		mutex_unlock(&bl_access);
 		return -EIO;
 	}
+#ifdef CONFIG_DRM_BL8000_NATIVE
+	if (bl8000_native_panel_dark()) {
+		mutex_unlock(&bl_access);
+		return -EHOSTDOWN;
+	}
+	if (bl8000_native_requested() && !capable(CAP_SYS_ADMIN)) {
+		mutex_unlock(&bl_access);
+		return -EACCES;
+	}
+#endif
 #ifdef CONFIG_BL8000_SYSTEM_SLEEP
 	if (bl_pm_active || bl8000_display_ready()) {
 		mutex_unlock(&bl_access);
@@ -100,6 +107,12 @@ int bl8000_kms_rate_begin(void)
 {
 	if (!mutex_trylock(&bl_access))
 		return -EBUSY;
+#ifdef CONFIG_DRM_BL8000_NATIVE
+	if (bl8000_native_requested() && (bl_direct_busy() || bl_direct_allocated())) {
+		mutex_unlock(&bl_access);
+		return -EBUSY;
+	}
+#endif
 	if (bl_files) {
 		mutex_unlock(&bl_access);
 		return -EBUSY;
@@ -116,32 +129,44 @@ int bl8000_kms_rate_begin(void)
 /* Called after dropping the framebuffer and DSI locks. Reprobe both the
  * preferred mode and the connector cache before allowing a new open.
  */
-void bl8000_kms_rate_end(bool changed, bool blocked)
+int bl8000_kms_rate_end(bool changed, bool blocked)
 {
 	struct drm_device *dev = bl_device;
 	struct drm_display_mode mode = { };
 	struct bl8000_kms *kms;
+	int count, ret = 0;
 
 	lockdep_assert_held(&bl_access);
 	if (blocked)
 		bl_unconfirmed = true;
+#ifdef CONFIG_DRM_BL8000_NATIVE
+	if (dev && (blocked || changed) && bl8000_native_requested())
+		bl_direct_rate_changed();
+#endif
 	if (dev && changed && !bl_unconfirmed) {
 		kms = dev->dev_private;
 		if (bl8000_display_mode(&mode)) {
 			bl_unconfirmed = true;
+			ret = -ENOLINK;
 		} else {
 			mode.type = DRM_MODE_TYPE_DRIVER |
 				    DRM_MODE_TYPE_PREFERRED;
 			drm_mode_set_name(&mode);
 			mutex_lock(&dev->mode_config.mutex);
 			kms->mode = mode;
-			drm_helper_probe_single_connector_modes(&kms->connector,
-							 BL_KMS_WIDTH,
-							 BL_KMS_HEIGHT);
+			count = drm_helper_probe_single_connector_modes(&kms->connector,
+								 BL_KMS_WIDTH, BL_KMS_HEIGHT);
+			/* One fixed connector and exactly one preferred mode. A
+			 * failed reprobe must not leave a stale mode accessible. */
+			if (count != 1) {
+				bl_unconfirmed = true;
+				ret = -ESTALE;
+			}
 			mutex_unlock(&dev->mode_config.mutex);
 		}
 	}
 	mutex_unlock(&bl_access);
+	return ret;
 }
 
 static void bl_buffer_free(struct drm_gem_object *obj)
@@ -192,6 +217,10 @@ static int bl_mmap(struct file *file, struct vm_area_struct *vma)
 	struct bl8000_buffer *buf;
 	int ret;
 
+#ifdef CONFIG_DRM_BL8000_NATIVE
+	if (bl8000_native_requested())
+		return bl_direct_mmap(file, vma);
+#endif
 	if (!(vma->vm_flags & VM_SHARED) || (vma->vm_flags & VM_EXEC))
 		return -EINVAL;
 	/* Exact fake offset, size and file access are checked by GEM. */
@@ -217,7 +246,7 @@ close:
 	return ret;
 }
 
-static const struct file_operations bl_fops = {
+const struct file_operations bl_kms_fops = {
 	.owner = THIS_MODULE,
 	.open = bl_open,
 	.release = bl_release,
@@ -446,7 +475,7 @@ static void bl_lastclose(struct drm_device *dev)
 
 static struct drm_driver bl_driver = {
 	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
-	.fops = &bl_fops,
+	.fops = &bl_kms_fops,
 	.lastclose = bl_lastclose,
 	.gem_free_object_unlocked = bl_buffer_free,
 	.gem_vm_ops = &bl_vm_ops,
@@ -464,6 +493,9 @@ static struct drm_driver bl_driver = {
 static int bl_register(struct device *parent)
 {
 	static const u32 formats[] = { DRM_FORMAT_XRGB8888 };
+	const struct drm_simple_display_pipe_funcs *pipe = &bl_pipe_funcs;
+	const struct drm_mode_config_funcs *modes = &bl_mode_funcs;
+	struct drm_driver *driver = &bl_driver;
 	struct bl8000_kms *kms;
 	struct drm_device *dev;
 	int ret;
@@ -485,14 +517,21 @@ static int bl_register(struct device *parent)
 	drm_mode_set_name(&kms->mode);
 	mutex_init(&kms->lock);
 
-	dev = drm_dev_alloc(&bl_driver, parent);
+#ifdef CONFIG_DRM_BL8000_NATIVE
+	if (bl8000_native_requested()) {
+		driver = &bl_direct_driver;
+		pipe = &bl_direct_pipe;
+		modes = &bl_direct_modes;
+	}
+#endif
+	dev = drm_dev_alloc(driver, parent);
 	if (IS_ERR(dev)) {
 		ret = PTR_ERR(dev);
 		goto free;
 	}
 	dev->dev_private = kms;
 	drm_mode_config_init(dev);
-	dev->mode_config.funcs = &bl_mode_funcs;
+	dev->mode_config.funcs = modes;
 	dev->mode_config.min_width = BL_KMS_WIDTH;
 	dev->mode_config.max_width = BL_KMS_WIDTH;
 	dev->mode_config.min_height = BL_KMS_HEIGHT;
@@ -510,7 +549,7 @@ static int bl_register(struct device *parent)
 	 * modifiers would publish an IN_FORMATS blob with an empty mask.
 	 * Advertise only implicit linear XRGB, checked in bl_fb_create().
 	 */
-	ret = drm_simple_display_pipe_init(dev, &kms->pipe, &bl_pipe_funcs,
+	ret = drm_simple_display_pipe_init(dev, &kms->pipe, pipe,
 					   formats, ARRAY_SIZE(formats),
 					   NULL, &kms->connector);
 	if (ret)
@@ -521,8 +560,19 @@ static int bl_register(struct device *parent)
 		ret = -ENOMEM;
 		goto cleanup;
 	}
+#ifdef CONFIG_DRM_BL8000_NATIVE
+	if (bl8000_native_requested()) {
+		ret = bl_direct_init(dev);
+		if (ret)
+			goto cleanup;
+	}
+#endif
 	ret = drm_dev_register(dev, 0);
 	if (!ret) {
+#ifdef CONFIG_DRM_BL8000_NATIVE
+		if (bl8000_native_requested())
+			bl_direct_registered(dev);
+#endif
 		bl_device = dev;
 		return 0;
 	}
@@ -567,6 +617,20 @@ int bl8000_kms_suspend(bool *active)
 		mutex_unlock(&bl_access);
 		return -EBUSY;
 	}
+#ifdef CONFIG_DRM_BL8000_NATIVE
+	if (bl8000_native_requested()) {
+		/* Suspend is permitted only after returning the confirmed
+		 * console slot. Never suspend a DMA writer or re-arm on wake. */
+		if (bl_files || bl_direct_busy() || bl_direct_allocated()) {
+			mutex_unlock(&bl_access);
+			return -EBUSY;
+		}
+		bl_pm_active = true;
+		bl_direct_rate_changed();
+		mutex_unlock(&bl_access);
+		return 0;
+	}
+#endif
 	bl_pm_active = true;
 	mutex_unlock(&bl_access);
 
@@ -594,6 +658,17 @@ int bl8000_kms_resume(bool retained)
 
 	if (!dev)
 		return 0;
+#ifdef CONFIG_DRM_BL8000_NATIVE
+	if (bl8000_native_requested()) {
+		mutex_lock(&bl_access);
+		ret = !bl_pm_active ? -EINVAL : retained ? 0 : -ENOLINK;
+		if (ret)
+			WRITE_ONCE(bl_unconfirmed, true);
+		bl_pm_active = false;
+		mutex_unlock(&bl_access);
+		return ret;
+	}
+#endif
 	if (!state)
 		return -EINVAL;
 	bl_pm_state = NULL;

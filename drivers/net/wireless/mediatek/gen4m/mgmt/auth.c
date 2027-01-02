@@ -267,26 +267,32 @@ void authAddIEChallengeText(IN struct ADAPTER *prAdapter,
  * @retval WLAN_STATUS_SUCCESS   Successfully send frame to TX Module
  */
 /*----------------------------------------------------------------------------*/
-uint32_t authSendAuthFrame(IN struct ADAPTER *prAdapter,
-			   IN struct STA_RECORD *prStaRec,
-			   IN uint16_t u2TransactionSeqNum)
+uint32_t
+authSendAuthFrame(IN struct ADAPTER *prAdapter,
+		  IN struct STA_RECORD *prStaRec,
+		  IN uint8_t ucBssIndex,
+		  IN struct SW_RFB *prFalseAuthSwRfb,
+		  IN uint16_t u2TransactionSeqNum, IN uint16_t u2StatusCode)
 {
+	uint8_t *pucReceiveAddr;
+	uint8_t *pucTransmitAddr;
 	struct MSDU_INFO *prMsduInfo;
 	struct BSS_INFO *prBssInfo;
+	PFN_TX_DONE_HANDLER pfTxDoneHandler = NULL;
 	uint32_t u2EstimatedFrameLen;
 	uint32_t u2EstimatedExtraIELen;
 	uint16_t u2PayloadLen;
+	uint16_t ucAuthAlgNum;
 	uint32_t i;
 
-	/* The active station arm in the factory function uses the Auth
-	 * IE table, full-width kernel pointers and the AIS completion. */
-	if (!prAdapter || !prStaRec || prStaRec->ucBssIndex >= KAL_AIS_NUM ||
-	    !prStaRec->fgIsInUse)
+	if (!prAdapter || ucBssIndex >= prAdapter->ucHwBssIdNum ||
+	    (prStaRec && (!prStaRec->fgIsInUse || prStaRec->ucBssIndex != ucBssIndex)) ||
+	    (!prStaRec && (!prFalseAuthSwRfb || !prFalseAuthSwRfb->pvHeader ||
+			   prFalseAuthSwRfb->u2PacketLen < WLAN_MAC_MGMT_HEADER_LEN + 6)))
 		return WLAN_STATUS_INVALID_DATA;
-	prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter, prStaRec->ucBssIndex);
-	if (!prBssInfo || !IS_BSS_AIS(prBssInfo))
+	prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter, ucBssIndex);
+	if (!prBssInfo || (!IS_BSS_AIS(prBssInfo) && !IS_BSS_P2P(prBssInfo)))
 		return WLAN_STATUS_ADAPTER_NOT_READY;
-
 	/* 4 <1> Allocate a PKT_INFO_T for Authentication Frame */
 	/* Init with MGMT Header Length + Length of Fixed Fields */
 	u2EstimatedFrameLen = (MAC_TX_RESERVED_FIELD +
@@ -309,7 +315,7 @@ uint32_t authSendAuthFrame(IN struct ADAPTER *prAdapter,
 			u2EstimatedExtraIELen +=
 				txAuthIETable[i]
 					.pfnCalculateVariableIELen(
-						prAdapter, prStaRec->ucBssIndex,
+						prAdapter, ucBssIndex,
 						prStaRec);
 		if (u2EstimatedExtraIELen > U16_MAX - u2EstimatedFrameLen)
 			return WLAN_STATUS_INVALID_LENGTH;
@@ -323,16 +329,52 @@ uint32_t authSendAuthFrame(IN struct ADAPTER *prAdapter,
 		DBGLOG(SAA, WARN, "No PKT_INFO_T for sending Auth Frame.\n");
 		return WLAN_STATUS_RESOURCES;
 	}
-	/* 4 <2> Compose Authentication Request frame header and fixed fields
-	 * in MSDU_INfO_T.
+	/* 4 <2> Compose Authentication Request frame header and
+	 * fixed fields in MSDU_INfO_T.
 	 */
-	authComposeAuthFrameHeaderAndFF((uint8_t *)prMsduInfo->prPacket +
-					    MAC_TX_RESERVED_FIELD,
-					    prStaRec->aucMacAddr,
-					    prBssInfo->aucOwnMacAddr,
-					    prStaRec->ucAuthAlgNum,
-					    u2TransactionSeqNum,
-					    STATUS_CODE_RESERVED);
+	if (prStaRec) {
+		prBssInfo =
+		    GET_BSS_INFO_BY_INDEX(prAdapter, prStaRec->ucBssIndex);
+
+		pucTransmitAddr = prBssInfo->aucOwnMacAddr;
+
+		pucReceiveAddr = prStaRec->aucMacAddr;
+
+		ucAuthAlgNum = prStaRec->ucAuthAlgNum;
+
+		switch (u2TransactionSeqNum) {
+		case AUTH_TRANSACTION_SEQ_1:
+		case AUTH_TRANSACTION_SEQ_3:
+			pfTxDoneHandler = saaFsmRunEventTxDone;
+			break;
+
+		case AUTH_TRANSACTION_SEQ_2:
+		case AUTH_TRANSACTION_SEQ_4:
+			pfTxDoneHandler = aaaFsmRunEventTxDone;
+			break;
+		}
+
+	} else {		/* For Error Status Code */
+		struct WLAN_AUTH_FRAME *prFalseAuthFrame;
+
+		prFalseAuthFrame =
+		    (struct WLAN_AUTH_FRAME *)prFalseAuthSwRfb->pvHeader;
+
+		pucTransmitAddr = prFalseAuthFrame->aucDestAddr;
+
+		pucReceiveAddr = prFalseAuthFrame->aucSrcAddr;
+
+		ucAuthAlgNum = prFalseAuthFrame->u2AuthAlgNum;
+
+		u2TransactionSeqNum = (prFalseAuthFrame->u2AuthTransSeqNo + 1);
+	}
+
+	/* Compose Header and some Fixed Fields */
+	authComposeAuthFrameHeaderAndFF((uint8_t *)
+					((unsigned long)(prMsduInfo->prPacket) +
+					 MAC_TX_RESERVED_FIELD), pucReceiveAddr,
+					pucTransmitAddr, ucAuthAlgNum,
+					u2TransactionSeqNum, u2StatusCode);
 
 	u2PayloadLen =
 	    (AUTH_ALGORITHM_NUM_FIELD_LEN +
@@ -345,18 +387,22 @@ uint32_t authSendAuthFrame(IN struct ADAPTER *prAdapter,
 	nicTxSetForceRts(prMsduInfo, TRUE);
 	TX_SET_MMPDU(prAdapter,
 		     prMsduInfo,
-		     prStaRec->ucBssIndex,
-		     prStaRec->ucIndex,
+		     ucBssIndex,
+		     (prStaRec !=
+		      NULL) ? (prStaRec->ucIndex) : (STA_REC_INDEX_NOT_FOUND),
 		     WLAN_MAC_MGMT_HEADER_LEN,
-		     WLAN_MAC_MGMT_HEADER_LEN + u2PayloadLen,
-		     saaFsmRunEventTxDone, MSDU_RATE_MODE_AUTO);
+		     WLAN_MAC_MGMT_HEADER_LEN + u2PayloadLen, pfTxDoneHandler,
+		     MSDU_RATE_MODE_AUTO);
 
+	if ((ucAuthAlgNum == AUTH_ALGORITHM_NUM_SHARED_KEY)
+	    && (u2TransactionSeqNum == AUTH_TRANSACTION_SEQ_3))
+		nicTxConfigPktOption(prMsduInfo, MSDU_OPT_PROTECTED_FRAME,
+				     TRUE);
 	/* 4 <4> Compose IEs in MSDU_INFO_T */
 	for (i = 0; i < ARRAY_SIZE(txAuthIETable);
 	     i++) {
 		if (txAuthIETable[i].pfnAppendIE)
 			txAuthIETable[i].pfnAppendIE(prAdapter, prMsduInfo);
-
 	}
 
 	/* TODO(Kevin):
@@ -367,6 +413,10 @@ uint32_t authSendAuthFrame(IN struct ADAPTER *prAdapter,
 
 	/* 4 <6> Inform TXM  to send this Authentication frame. */
 	nicTxEnqueueMsdu(prAdapter, prMsduInfo);
+
+	DBGLOG(SAA, INFO,
+	       "Send Auth Frame, TranSeq: %d, Status: %d, Seq: %d\n",
+	       u2TransactionSeqNum, u2StatusCode, prMsduInfo->ucTxSeqNum);
 
 	return WLAN_STATUS_SUCCESS;
 }				/* end of authSendAuthFrame() */
@@ -487,6 +537,7 @@ uint32_t authCheckRxAuthFrameTransSeq(IN struct ADAPTER *prAdapter,
 
 	case AUTH_TRANSACTION_SEQ_1:
 	case AUTH_TRANSACTION_SEQ_3:
+		aaaFsmRunEventRxAuth(prAdapter, prSwRfb);
 		break;
 
 	default:

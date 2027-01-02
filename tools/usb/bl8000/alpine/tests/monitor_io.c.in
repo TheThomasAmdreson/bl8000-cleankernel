@@ -287,6 +287,31 @@ static int mock_poll(struct pollfd *p, nfds_t n, int ms)
 	return 2;
 }
 
+static void check_infra_evidence(void)
+{
+	const char *current = "infra_invalid=3 infra_cause=all_ones infra_dcm_boot=reference";
+	char line[180] = "t_ms=1000";
+	char full[12] = "t_ms=1000";
+
+	append_infra_evidence(full, sizeof(full), current, "unavailable");
+	assert(!strcmp(full, "t_ms=1000"));
+	append_infra_evidence(line, sizeof(line), "infra=unavailable", "unavailable");
+	assert(!strcmp(line, "t_ms=1000"));
+	append_infra_evidence(line, sizeof(line), "infra_invalid=3 infra_cause=mapping "
+			      "infra_dcm_boot=PRIVATE", "unavailable");
+	assert(!strcmp(line, "t_ms=1000"));
+	append_infra_evidence(line, sizeof(line), current, "unavailable");
+	assert(!strcmp(line, "t_ms=1000 infra_invalid=3 infra_cause=all_ones "
+			     "infra_dcm_boot=reference"));
+	line[0] = 0;
+	append_infra_evidence(line, sizeof(line), current, "match");
+	assert(!strcmp(line, " infra_dcm_boot=reference"));
+	line[0] = 0;
+	append_infra_evidence(line, sizeof(line), "infra_invalid=0 infra_cause=mapping",
+			      "unavailable");
+	assert(!strcmp(line, " infra_invalid=0 infra_cause=mapping"));
+}
+
 static void check_handoff(void)
 {
 	struct attach_window w = {0};
@@ -337,6 +362,7 @@ int main(void)
 		assert(wants_guard(AUTO, phase, true) == (phase != OPEN));
 		assert(wants_guard(COMPARE, phase, true) == (phase != OPEN));
 	}
+	check_infra_evidence();
 	check_handoff();
 	assert(set_constraint(&o, true) == -ENODEV && vote_fd < 0);
 	char_dev = true;
